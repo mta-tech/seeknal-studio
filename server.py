@@ -588,7 +588,7 @@ def editor_diagnostics(data: dict) -> dict:
     response = {
         "path": relative, "version": version,
         "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-        "index_rev": None, "diagnostics": [], "skipped": [],
+        "index_rev": None, "diagnostics": [], "skipped": [], "targets": [], "symbols": [],
     }
     if not DIAGNOSTICS_LOCK.acquire(timeout=DIAGNOSTICS_WAIT):
         return {**response, "unavailable": "another lint is still running", "elapsed_ms": 0}
@@ -609,6 +609,8 @@ def editor_diagnostics(data: dict) -> dict:
                 diagnostics=value["diagnostics"],
                 skipped=value.get("skipped") if isinstance(value.get("skipped"), list) else [],
                 index_rev=value.get("index_rev"),
+                targets=value.get("targets") if isinstance(value.get("targets"), list) else [],
+                symbols=value.get("symbols") if isinstance(value.get("symbols"), list) else [],
             )
         else:
             detail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]

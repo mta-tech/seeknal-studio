@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 in progress.
+Status: approved 2026-10-31, after one independent review round. M4.1 (hover) done; M4.2 next.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio

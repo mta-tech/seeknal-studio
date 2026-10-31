@@ -257,6 +257,52 @@ function diagnosticSummary(diagnostics) {
   return counts.map((count, index) => count ? `${count} ${["error", "warning", "info"][index]}${count === 1 || index === 2 ? "" : "s"}` : "").filter(Boolean).join(" · ");
 }
 
+// Hover symbols of a lint reply: symbols are [startLine, startChar, endLine, endChar, targetIndex]
+// into shared targets. An unavailable reply has none; a stale reply never replaces them.
+function nextSymbolState(response, current) {
+  if (!diagnosticsResponseCurrent(response, current) || response.unavailable) return { path: current?.path || null, version: null, targets: [], symbols: [] };
+  return { path: current.path, version: current.version, targets: Array.isArray(response.targets) ? response.targets : [], symbols: Array.isArray(response.symbols) ? response.symbols : [] };
+}
+
+// Target of the narrowest symbol containing the position, only from a reply for this exact buffer
+// version. A symbol's end counts (caret right after a word), but one the position is inside wins.
+function symbolAt(symbolState, current, position) {
+  if (!symbolState || !current || symbolState.path !== current.path || symbolState.version !== current.version || !position) return null;
+  let best = null;
+  for (const symbol of symbolState.symbols || []) {
+    if (!Array.isArray(symbol) || symbol.length < 5 || !symbolState.targets[symbol[4]]) continue;
+    const start = { line: symbol[0], character: symbol[1] }, end = { line: symbol[2], character: symbol[3] };
+    if (comparePositions(start, position) > 0 || comparePositions(position, end) > 0) continue;
+    const rank = [comparePositions(position, end) === 0 ? 1 : 0, (end.line - start.line) * 1e6 + end.character - start.character];
+    if (!best || rank[0] < best.rank[0] || (rank[0] === best.rank[0] && rank[1] < best.rank[1])) best = { rank, target: symbolState.targets[symbol[4]] };
+  }
+  return best ? best.target : null;
+}
+
+function symbolHoverText(target) {
+  if (!target || !target.name) return "";
+  const origins = { declared: "declared", inferred: "from SQL", last_run: "from last run" };
+  const list = values => (Array.isArray(values) ? values : []).join(" or ");
+  if (target.kind === "column") {
+    if (target.origin === "ambiguous") return `${target.name}: ambiguous: ${list(target.candidates)}`;
+    const unknown = Array.isArray(target.unknown) ? target.unknown : [];
+    if (target.origin === "unresolved" && unknown.length) {
+      const known = (target.candidates || []).filter(label => !unknown.includes(label));
+      return `${target.name}: ${known.length ? `in ${list(known)}, but ` : "not resolved: "}columns of ${unknown.join(", ")} are unknown`;
+    }
+    if (target.origin === "unresolved") return `${target.name}: not found${target.candidates?.length ? ` in ${list(target.candidates)}` : ""}`;
+    const owner = target.owner ? `${target.owner} (${origins[target.origin] || "columns unknown"})` : "";
+    const also = Array.isArray(target.also) && target.also.length ? `also ${target.also.join(", ")}` : "";
+    return `${target.name}: ${[target.type, owner, also, target.last_run_type && `last run: ${target.last_run_type}`].filter(Boolean).join(" · ")}`;
+  }
+  const columns = Number.isInteger(target.columns) ? `${target.columns} column${target.columns === 1 ? "" : "s"}${origins[target.origin] ? ` (${origins[target.origin]})` : ""}` : "";
+  if (target.kind === "node") return [`node ${target.name}`, target.file, columns].filter(Boolean).join(" · ");
+  if (target.kind === "input") return [`${target.name} → ${target.node}`, target.file].filter(Boolean).join(" · ");
+  if (target.kind === "cte") return [`CTE ${target.name}`, columns].filter(Boolean).join(" · ");
+  if (target.kind === "alias") return target.of ? `alias ${target.name} → ${target.of}` : `alias ${target.name}`;
+  return target.name;
+}
+
 const state = {
   project: null,
   files: [],
@@ -295,7 +341,7 @@ const state = {
   editorFlow: createEditorFlowState(),
   editorPrepareGeneration: { value: 0 },
   editorValidation: null,
-  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true },
+  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null },
 };
 
 const icons = {
@@ -925,13 +971,13 @@ function scheduleDiagnostics(delay = 350) {
   lint.controller?.abort();
   clearTimeout(lint.timer);
   lint.timer = setTimeout(requestDiagnostics, delay);
-  if (lint.path !== state.selectedFile) { renderEditorProblems(); updateDiagnosticStatus(); }
+  if (lint.path !== state.selectedFile) { clearEditorHover(); renderEditorProblems(); updateDiagnosticStatus(); }
 }
 
 async function requestDiagnostics() {
   const lint = state.diagnostics;
   const path = state.selectedFile;
-  if (!lint.supported || !path || !diagnosticsEligible(path)) { setDiagnostics({ path, items: [], unavailable: null }); return; }
+  if (!lint.supported || !path || !diagnosticsEligible(path)) { lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); return; }
   const version = lint.version;
   const controller = new AbortController();
   lint.controller = controller;
@@ -942,13 +988,18 @@ async function requestDiagnostics() {
     // Diagnostics are advisory. A server without the route (older remote Studio) turns them
     // off until the workspace reloads; any other failure is shown like "unavailable".
     if (error.name === "AbortError") return;
-    if (error.status === 404) { lint.supported = false; setDiagnostics({ path, items: [], unavailable: null }); return; }
+    if (error.status === 404) { lint.supported = false; lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); return; }
     response = { path, version, unavailable: error.message || "request failed" };
   } finally {
     if (lint.controller === controller) lint.controller = null;
   }
-  const next = nextDiagnosticsState(lint, response, { path: state.selectedFile, version: lint.version });
-  if (next) setDiagnostics(next);
+  const current = { path: state.selectedFile, version: lint.version };
+  const next = nextDiagnosticsState(lint, response, current);
+  if (next) { lint.symbols = nextSymbolState(response, current); setDiagnostics(next); }
+}
+
+function currentSymbol(position) {
+  return symbolAt(state.diagnostics.symbols, { path: state.selectedFile, version: state.diagnostics.version }, position);
 }
 
 function setDiagnostics({ path, items, unavailable, contentHash = null, stale = false }) {
@@ -961,6 +1012,7 @@ function setDiagnostics({ path, items, unavailable, contentHash = null, stale = 
   updateLineNumbers();
   renderEditorProblems();
   updateDiagnosticStatus();
+  refreshEditorHover();
 }
 
 function renderEditorProblems() {
@@ -998,8 +1050,13 @@ function revealDiagnostic(item) {
 function updateDiagnosticStatus() {
   const editor = $("#code-editor");
   const status = $("#diagnostic-status");
-  const item = diagnosticAt(currentDiagnostics(), offsetToPosition(editor.value, editor.selectionStart));
+  const position = offsetToPosition(editor.value, editor.selectionStart);
+  const item = diagnosticAt(currentDiagnostics(), position);
   const text = item ? `${capitalize(severityName(item.severity))}: ${item.message}` : "";
+  // The symbol under the caret goes to a separate element that is not a live region, so it is never announced.
+  const symbol = $("#symbol-status");
+  const symbolText = item ? "" : symbolHoverText(currentSymbol(position));
+  if (symbol.textContent !== symbolText) { symbol.textContent = symbolText; symbol.hidden = !symbolText; }
   // Only touch the polite live region when the message changes, so caret moves stay quiet.
   if (status.textContent === text) return;
   status.hidden = !item;
@@ -1025,18 +1082,57 @@ function editorMetrics(editor) {
   };
 }
 
+// Diagnostics show at once; symbol info is added below once the pointer rests 300 ms on one character.
 function showDiagnosticTooltip(event) {
-  const tooltip = $("#diagnostic-tooltip");
-  const items = currentDiagnostics();
   const editor = event.currentTarget;
-  const item = items.length ? diagnosticAt(items, pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor))) : null;
-  if (!item) { tooltip.hidden = true; return; }
+  const position = pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor));
+  const lint = state.diagnostics;
+  if (lint.hoverPosition && comparePositions(lint.hoverPosition, position) === 0) return;
+  lint.hoverPosition = position;
+  lint.hoverPoint = { x: event.clientX, y: event.clientY };
+  clearTimeout(lint.hoverTimer);
+  renderEditorTooltip(editor, lint.hoverPoint, diagnosticAt(currentDiagnostics(), position), null);
+  lint.hoverTimer = setTimeout(() => { lint.hoverTimer = null; refreshEditorHover(); }, 300);
+}
+
+// Re-renders a rested pointer hover from the current diagnostics and symbols (e.g. after a new lint reply).
+function refreshEditorHover() {
+  const lint = state.diagnostics;
+  if (!lint.hoverPosition || lint.hoverTimer) return;
+  renderEditorTooltip($("#code-editor"), lint.hoverPoint, diagnosticAt(currentDiagnostics(), lint.hoverPosition), currentSymbol(lint.hoverPosition));
+}
+
+function clearEditorHover() {
+  clearTimeout(state.diagnostics.hoverTimer);
+  Object.assign(state.diagnostics, { hoverTimer: null, hoverPosition: null, hoverPoint: null });
+  $("#diagnostic-tooltip").hidden = true;
+}
+
+function renderEditorTooltip(editor, point, item, target) {
+  const tooltip = $("#diagnostic-tooltip");
+  const text = [item?.message, symbolHoverText(target)].filter(Boolean).join("\n");
+  if (!text) { tooltip.hidden = true; return; }
   const wrap = editor.parentElement.getBoundingClientRect();
-  tooltip.textContent = item.message;
-  tooltip.className = `diagnostic-tooltip diag-${severityName(item.severity)}`;
-  tooltip.style.left = `${Math.min(event.clientX - wrap.left + 12, Math.max(0, wrap.width - 380))}px`;
-  tooltip.style.top = `${event.clientY - wrap.top + 18}px`;
+  tooltip.textContent = text;
+  tooltip.className = item ? `diagnostic-tooltip diag-${severityName(item.severity)}` : "diagnostic-tooltip";
+  tooltip.style.left = `${Math.min(point.x - wrap.left + 12, Math.max(0, wrap.width - 380))}px`;
+  tooltip.style.top = `${point.y - wrap.top + 18}px`;
   tooltip.hidden = false;
+}
+
+// Shift+F12: the hover for the caret, shown there and written once to the polite live region.
+function showCaretHover() {
+  const editor = $("#code-editor");
+  const position = offsetToPosition(editor.value, editor.selectionStart);
+  const item = diagnosticAt(currentDiagnostics(), position);
+  const target = currentSymbol(position);
+  const metrics = editorMetrics(editor);
+  clearEditorHover();
+  renderEditorTooltip(editor, { x: metrics.left + position.character * metrics.charWidth, y: metrics.top + position.line * metrics.lineHeight + metrics.lineHeight / 2 }, item, target);
+  const text = [item && `${capitalize(severityName(item.severity))}: ${item.message}`, symbolHoverText(target)].filter(Boolean).join(". ") || "No information at the cursor";
+  const announcer = $("#editor-announcer");
+  announcer.textContent = "";
+  setTimeout(() => { announcer.textContent = text; }, 50);
 }
 
 function markDirty() {
@@ -3076,9 +3172,11 @@ function bindEvents() {
   $("#code-editor").addEventListener("input", () => { updateLineNumbers(); markDirty(); scheduleDiagnostics(); updateDiagnosticStatus(); });
   for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, updateDiagnosticStatus);
   $("#code-editor").addEventListener("mousemove", showDiagnosticTooltip);
-  $("#code-editor").addEventListener("mouseleave", () => { $("#diagnostic-tooltip").hidden = true; });
-  $("#code-editor").addEventListener("scroll", event => { $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
+  $("#code-editor").addEventListener("mouseleave", clearEditorHover);
+  $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
   $("#code-editor").addEventListener("keydown", event => {
+    if (event.key === "F12" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); showCaretHover(); return; }
+    if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) clearEditorHover();
     if (event.key === "Tab") {
       event.preventDefault();
       const editor = event.currentTarget;
@@ -3245,7 +3343,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary };
+  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

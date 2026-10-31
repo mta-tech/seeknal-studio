@@ -11,12 +11,15 @@ from __future__ import annotations
 import ast
 import bisect
 import difflib
+import gc
 import hashlib
+import itertools
 import json
 import logging
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 import yaml
@@ -32,6 +35,11 @@ INFER_BUDGET = 40  # upstream schemas inferred per lint
 INFER_DEPTH = 12
 MESSAGE_LIMIT = 500
 VALUE_LIMIT = 120
+PATH_LIMIT = 1_000
+MAX_SYMBOLS = 2_000
+MAX_TARGETS = 500
+ANNOTATE_BUDGET = 0.010  # seconds of sqlglot type annotation per lint
+ANNOTATE_NODE_LIMIT = 2_000  # larger statements are not annotated (about 10 ms of annotate_types)
 
 # Copy of seeknal.workflow.validators.SCHEMAS (Seeknal is not imported here;
 # tests/test_diagnostics.py keeps the copy in step with the installed SDK).
@@ -138,7 +146,7 @@ class ProjectIndex:
 
     def __init__(self, project: Path) -> None:
         self.nodes: set[str] = set()
-        # node id -> {"kind", "columns" (declared names or None), "sql", "inputs"}
+        # node id -> {"kind", "columns" (declared names or None), "types", "sql", "inputs", "path"}
         self.meta: dict[str, dict] = {}
         self.incomplete = False
         digest = hashlib.sha256()
@@ -170,16 +178,17 @@ class ProjectIndex:
                 remaining -= info.st_size
                 text = path.read_text(encoding="utf-8")
                 digest.update(f"{path.relative_to(project)}\0{info.st_mtime_ns}\0{info.st_size}\0".encode())
+                relative = path.relative_to(project).as_posix()
                 if path.suffix == ".py":
-                    self._add_python(text)
+                    self._add_python(text, relative)
                 else:
-                    self._add_yaml(text)
+                    self._add_yaml(text, relative)
             except Exception:  # one unreadable or malformed file must not stop the index
                 self.incomplete = True
         self.rev = digest.hexdigest()[:16]
         self.by_lower = {node.lower(): node for node in self.nodes}
 
-    def _add_yaml(self, text: str) -> None:
+    def _add_yaml(self, text: str, path: str) -> None:
         try:
             data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         except yaml.YAMLError:
@@ -192,12 +201,13 @@ class ProjectIndex:
             sql = data.get("transform")
             self.meta[f"{kind}.{name}"] = {
                 "kind": kind, "columns": declared_columns(data.get("columns")),
-                "sql": sql if isinstance(sql, str) else None, "inputs": data.get("inputs"),
+                "types": declared_types(data.get("columns")),
+                "sql": sql if isinstance(sql, str) else None, "inputs": data.get("inputs"), "path": path,
             }
         elif not (isinstance(kind, (str, type(None))) and isinstance(name, (str, type(None)))):
             self.incomplete = True  # a malformed node we cannot name
 
-    def _add_python(self, text: str) -> None:
+    def _add_python(self, text: str, path: str) -> None:
         try:
             tree = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
@@ -218,7 +228,8 @@ class ProjectIndex:
                 else:
                     self.nodes.add(f"{kind}.{name}")
                     self.meta[f"{kind}.{name}"] = {
-                        "kind": kind, "columns": decorator_columns(call), "sql": None, "inputs": None,
+                        "kind": kind, "columns": decorator_columns(call), "types": decorator_types(call),
+                        "sql": None, "inputs": None, "path": path,
                     }
 
     def resolve(self, name: str) -> str | None:
@@ -242,6 +253,29 @@ def declared_columns(value: object) -> list[str] | None:
     else:
         return None
     return names if names and all(isinstance(name, str) for name in names) else None
+
+
+def declared_types(value: object) -> dict[str, str]:
+    """Declared `dtype` per column name, as written."""
+    items = value.items() if isinstance(value, dict) else (
+        [(item.get("name"), item) for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+    )
+    return {
+        name: details["dtype"] for name, details in items
+        if isinstance(name, str) and isinstance(details, dict) and isinstance(details.get("dtype"), str)
+    }
+
+
+def decorator_types(call: ast.Call | None) -> dict[str, str]:
+    """Literal string values of a decorator's `columns={...}`, read as types."""
+    for keyword in call.keywords if call else []:
+        if keyword.arg == "columns" and isinstance(keyword.value, ast.Dict):
+            return {
+                key.value: value.value for key, value in zip(keyword.value.keys, keyword.value.values)
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                and isinstance(value, ast.Constant) and isinstance(value.value, str)
+            }
+    return {}
 
 
 def decorator_columns(call: ast.Call | None) -> list[str] | None:
@@ -270,12 +304,14 @@ def decorator_name(call: ast.Call | None, function_name: str, kind: str) -> str 
 
 def lint(project: Path, relative: str, content: str) -> dict:
     lines = content.split("\n")
+    symbols = Symbols()
     try:
         if relative.endswith(".py"):
             result = {"diagnostics": lint_python(content), "skipped": [], "index_rev": None}
         else:
-            result = lint_yaml(project, relative, content)
+            result = lint_yaml(project, relative, content, symbols)
     except Exception as error:  # advisory: e.g. RecursionError on deeply nested SQL or YAML
+        symbols = Symbols()
         result = {
             "diagnostics": [diagnostic(
                 (0, 0), (0, len(lines[0])), INFO, "unanalysed",
@@ -284,20 +320,100 @@ def lint(project: Path, relative: str, content: str) -> dict:
             "skipped": [{"code": "all", "reason": type(error).__name__}],
             "index_rev": None,
         }
-    result["diagnostics"] = [utf16_range(item, lines) for item in result["diagnostics"][:MAX_DIAGNOSTICS]]
+    column = utf16_columns(lines)
+    result["diagnostics"] = [utf16_range(item, lines, column) for item in result["diagnostics"][:MAX_DIAGNOSTICS]]
+    try:
+        result["targets"], result["symbols"] = symbols.export(lines, column)
+    except Exception:  # hover data is optional and never costs the diagnostics
+        result["targets"], result["symbols"] = [], []
+    if symbols.capped:
+        result["skipped"].append({
+            "code": "symbols", "reason": f"more than {MAX_SYMBOLS} symbols or {MAX_TARGETS} targets; the rest are not shown",
+        })
     return result
 
 
-def utf16_range(item: dict, lines: list[str]) -> dict:
+class Symbols:
+    """Hover targets and the buffer ranges that name them. Targets are shared,
+    so repeated references do not repeat them; only exact ranges are kept."""
+
+    def __init__(self) -> None:
+        self.targets: list[dict] = []
+        self.items: list[tuple] = []
+        self.keys: dict[str, int] = {}
+        self.seen: set[tuple] = set()
+        self.capped = False
+
+    def add(self, start: tuple[int, int], end: tuple[int, int], target: dict | None) -> None:
+        if target is None or (start, end) in self.seen:
+            return
+        key = json.dumps(target, sort_keys=True)
+        index = self.keys.get(key)
+        if index is None:
+            if len(self.targets) >= MAX_TARGETS:
+                self.capped = True
+                return
+            index = self.keys[key] = len(self.targets)
+            self.targets.append(target)
+        if len(self.items) >= MAX_SYMBOLS:
+            self.capped = True
+            return
+        self.seen.add((start, end))
+        self.items.append((start, end, index))
+
+    def export(self, lines: list[str], column) -> tuple[list[dict], list[list[int]]]:
+        def convert(start, end) -> dict:
+            return {"start": {"line": start[0], "character": column(*start)}, "end": {"line": end[0], "character": column(*end)}}
+
+        targets = []
+        for target in self.targets:
+            # Paths and node ids are needed whole to navigate: too long, they are dropped, not clipped.
+            item = {
+                key: [clip(value) for value in values[:10]] if isinstance(values, list) else
+                values if isinstance(values, int) else clip(values)
+                for key, values in target.items() if key != "range" and not (
+                    (key in {"file", "node"} or (key == "name" and target.get("kind") == "node"))
+                    and len(values) > PATH_LIMIT
+                )
+            }
+            if "range" in target:
+                item["range"] = convert(*target["range"])
+            targets.append(item)
+        symbols = []
+        for start, end, index in self.items:
+            converted = convert(start, end)
+            symbols.append([converted["start"]["line"], converted["start"]["character"],
+                            converted["end"]["line"], converted["end"]["character"], index])
+        return targets, symbols
+
+
+def utf16_range(item: dict, lines: list[str], column=None) -> dict:
     """Convert code-point characters to UTF-16 code units (the LSP default and
     what the browser editor indexes by)."""
+    column = column or utf16_columns(lines)
     for end in ("start", "end"):
         position = item["range"][end]
-        line = lines[position["line"]] if 0 <= position["line"] < len(lines) else ""
-        prefix = line[:position["character"]]
-        if any(ord(character) > 0xFFFF for character in prefix):
-            position["character"] += sum(ord(character) > 0xFFFF for character in prefix)
+        position["character"] = column(position["line"], position["character"])
     return item
+
+
+def utf16_columns(lines: list[str]):
+    """Code-point column -> UTF-16 column, with one offset table per non-ASCII
+    line, so converting many positions on a long line stays linear."""
+    tables: dict[int, list[int] | None] = {}
+
+    def column(line: int, character: int) -> int:
+        text = lines[line] if 0 <= line < len(lines) else ""
+        if line not in tables:
+            tables[line] = None if text.isascii() else list(
+                itertools.accumulate((2 if ord(item) > 0xFFFF else 1 for item in text), initial=0)
+            )
+        table = tables[line]
+        if table is None or character <= 0:
+            return character
+        return table[min(character, len(text))] + max(0, character - len(text))
+
+    return column
 
 
 def lint_python(content: str) -> list[dict]:
@@ -352,7 +468,7 @@ def expanded_size(root: yaml.Node, limit: int) -> int | None:
     return sizes[id(root)]
 
 
-def lint_yaml(project: Path, relative: str, content: str) -> dict:
+def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> dict:
     lines = content.split("\n")
     result = {"diagnostics": [], "skipped": [], "index_rev": None}
     loader = yaml.SafeLoader(content)
@@ -397,6 +513,7 @@ def lint_yaml(project: Path, relative: str, content: str) -> dict:
         return result
     index = ProjectIndex(project)
     result["index_rev"] = index.rev
+    schemas = SchemaResolver(project, index)
     severity = WARNING if index.incomplete else ERROR
     for raw, node in inputs.refs:
         ref = raw.removeprefix("ref:")
@@ -407,9 +524,14 @@ def lint_yaml(project: Path, relative: str, content: str) -> dict:
                 did_you_mean(f"Unknown node '{clip(ref)}' in inputs", suggestions), suggestions,
             ))
     if sql_entry is not None:
-        diagnostics, skipped = check_sql(sql_entry, lines, inputs, index, severity, data["kind"], project)
+        label = f"{data['kind']}.{data['name']}" if isinstance(data.get("name"), str) else "this node"
+        diagnostics, skipped = check_sql(sql_entry, lines, inputs, index, severity, data["kind"], schemas, symbols, label)
         result["diagnostics"].extend(diagnostics)
         result["skipped"].extend(skipped)
+    for raw, node in inputs.refs:
+        resolved = index.resolve(raw.removeprefix("ref:"))
+        if resolved and node is not None:
+            symbols.add(*node_range(node), schemas.node_target(resolved))
     return result
 
 
@@ -469,13 +591,14 @@ class Inputs:
 
     def __init__(self, form: str | None, refs: list[tuple[str, yaml.Node | None]], names: list[str],
                  notes: list[dict], count: int = 0, positions: list[str | None] | None = None,
-                 mapping: dict[str, str] | None = None) -> None:
+                 mapping: dict[str, str] | None = None, entries: dict | None = None) -> None:
         self.form, self.refs, self.names, self.notes = form, refs, names, notes
         self.lookup = {raw for raw, _ in refs} if form == "list" else set()
         self.declared = {raw.removeprefix("ref:").lower() for raw, _ in refs}
         self.count = count  # input_N views exist for N < count (list form only)
         self.positions = positions or []  # node behind input_N, when the executor can create it
         self.mapping = mapping or {}  # $name -> node (mapping form)
+        self.entries = entries or {}  # list position or mapping name -> buffer range of its inputs entry
 
 
 def item_position(item: object) -> str | None:
@@ -527,12 +650,21 @@ def read_inputs(entry: tuple | None) -> Inputs:
     ]
     if form == "list":
         positions = [item_position(yaml_scalar_mapping(item)) for item in node.value]
-        return Inputs(form, refs, names, notes, len(node.value), positions)
+        entries = {
+            position: (node_range(item)[0], (item.value[-1][1].end_mark.line, item.value[-1][1].end_mark.column))
+            if isinstance(item, yaml.MappingNode) and item.value else node_range(item)
+            for position, item in enumerate(node.value)
+        }
+        return Inputs(form, refs, names, notes, len(node.value), positions, None, entries)
     mapping = {
         name: value.value.removeprefix("ref:") for name, value in zip(names, values)
         if isinstance(value, yaml.ScalarNode) and isinstance(value.value, str)
     }
-    return Inputs(form, refs, names, notes, 0, None, mapping)
+    entries = {
+        item_key.value: node_range(item_key) for item_key, _ in node.value
+        if isinstance(item_key, yaml.ScalarNode) and isinstance(item_key.value, str)
+    } if form == "mapping" else {}
+    return Inputs(form, refs, names, notes, 0, None, mapping, entries)
 
 
 def yaml_scalar_mapping(node: yaml.Node) -> dict | None:
@@ -637,10 +769,16 @@ def mask_sql(sql: str, names: list[str]) -> tuple[str, list[tuple[str, int, int]
     return masked, refs, masked_spans, placeholders
 
 
+LITERAL_TOKENS: set = set()  # sqlglot token types of literals, filled on first parse
+
+
 def parse_sql(sql: str):
-    """Parse with sqlglot (DuckDB dialect), recording each table's source span."""
+    """Parse with sqlglot (DuckDB dialect), recording the source span of each
+    table, column, column qualifier and single-token identifier (CTE names,
+    aliases and AS projections)."""
     from sqlglot import exp
     from sqlglot.dialects.duckdb import DuckDB
+    from sqlglot.tokens import TokenType
 
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -648,12 +786,32 @@ def parse_sql(sql: str):
         def _parse_column(self):
             start = self._index
             result = super()._parse_column()
-            tokens = self._tokens[start:self._index]
+            # Names are matched in order (db, qualifier, column), skipping literals,
+            # so `status->>'status'` marks the column, not the string.
+            tokens = [token for token in self._tokens[start:self._index] if token.token_type not in LITERAL_TOKENS]
             for column in result.find_all(exp.Column) if result is not None else []:
-                name = column.name.lower()
-                token = next((token for token in reversed(tokens) if token.text.lower() == name), None)
-                if token is not None and "span" not in column.meta:
-                    column.meta["span"] = (token.start, token.end + 1)
+                if "span" in column.meta:
+                    continue
+                position, found = 0, {}
+                for part in ("db", "table", "this"):
+                    text = column.text(part).lower() if part != "this" else column.name.lower()
+                    if not text:
+                        continue
+                    index = next((index for index in range(position, len(tokens)) if tokens[index].text.lower() == text), None)
+                    if index is None:
+                        break
+                    found[part], position = tokens[index], index + 1
+                if "this" in found:
+                    column.meta["span"] = (found["this"].start, found["this"].end + 1)
+                    if "table" in found:
+                        column.meta["qualifier_span"] = (found["table"].start, found["table"].end + 1)
+            return result
+
+        def _parse_id_var(self, *args, **kwargs):
+            token = self._curr
+            result = super()._parse_id_var(*args, **kwargs)
+            if isinstance(result, exp.Identifier) and token is not None and self._prev is token:
+                result.meta.setdefault("span", (token.start, token.end + 1))
             return result
 
         def _parse_table_parts(self, *args, **kwargs):
@@ -665,6 +823,12 @@ def parse_sql(sql: str):
             return table
 
     dialect = DuckDB()
+    if not LITERAL_TOKENS:
+        LITERAL_TOKENS.update({
+            TokenType.STRING, TokenType.NUMBER, TokenType.NATIONAL_STRING, TokenType.RAW_STRING,
+            TokenType.BIT_STRING, TokenType.HEX_STRING, TokenType.BYTE_STRING, TokenType.HEREDOC_STRING,
+            TokenType.UNICODE_STRING,
+        })
     return [tree for tree in SpanParser(dialect=dialect).parse(dialect.tokenize(sql), sql) if tree is not None]
 
 
@@ -705,8 +869,8 @@ def sqlglot_error_offset(error: Exception, sql: str) -> int | None:
     return sum(len(item) + 1 for item in sql_lines[:line]) + min(start, len(sql_lines[line]))
 
 
-def check_sql(entry: tuple, lines: list[str], inputs: Inputs, index: ProjectIndex,
-              severity: int, kind: str, project: Path) -> tuple[list[dict], list[dict]]:
+def check_sql(entry: tuple, lines: list[str], inputs: Inputs, index: ProjectIndex, severity: int, kind: str,
+              schemas: "SchemaResolver", symbols: Symbols, label: str) -> tuple[list[dict], list[dict]]:
     """Syntax for every kind's SQL; table rules only where they mirror the
     executor. TransformExecutor resolves ref(), input_N, __THIS__ and $name.
     FeatureGroupExecutor runs the SQL as written against a view named
@@ -720,6 +884,11 @@ def check_sql(entry: tuple, lines: list[str], inputs: Inputs, index: ProjectInde
     masked, ref_calls, masked_spans, placeholders = mask_sql(sql, inputs.names if kind == "transform" else [])
     if kind == "transform":
         diagnostics = check_ref_calls(ref_calls, inputs, index, locator, severity)
+        for name, start, end in ref_calls:
+            node = index.resolve(name.removeprefix("ref:"))
+            begin, finish, exact = locator.range(start, end)
+            if node and exact:
+                symbols.add(begin, finish, schemas.node_target(node))
     else:
         diagnostics = [
             diagnostic(*locator.range(start, end)[:2], ERROR, "ref-not-resolved",
@@ -742,7 +911,7 @@ def check_sql(entry: tuple, lines: list[str], inputs: Inputs, index: ProjectInde
         return diagnostics, [{"code": "tables", "reason": "sqlglot could not parse the SQL"}]
     diagnostics.extend(check_tables(statements, masked_spans, inputs, index, locator, severity))
     tables = TableResolver(statements, inputs, index, placeholders)
-    diagnostics.extend(check_columns(statements, tables, SchemaResolver(project, index), locator, masked_spans))
+    diagnostics.extend(check_columns(statements, tables, schemas, locator, masked_spans, symbols, label))
     return diagnostics, []
 
 
@@ -950,10 +1119,14 @@ class TableResolver:
 
 class Schema:
     """Column names of a node or query scope ("" marks an unnamed position),
-    where they came from, and whether a miss against them is certain."""
+    where they came from, and whether a miss against them is certain. Each
+    position also has an info dict: "origin", and where known "type",
+    "last_run_type", or "via" (the info of the column it passes through)."""
 
-    def __init__(self, names: list[str] | None, origin: str | None, complete: bool = False) -> None:
+    def __init__(self, names: list[str] | None, origin: str | None, complete: bool = False,
+                 columns: list[dict] | None = None) -> None:
         self.names, self.origin, self.complete = names, origin, complete
+        self.columns = columns if columns is not None or names is None else [{"origin": origin} for _ in names]
 
     def usable(self) -> "Schema":
         """Unknown when any position is unnamed."""
@@ -970,8 +1143,21 @@ class Source:
     def __init__(self, schema: Schema, label: str, node: str | None = None, table=None) -> None:
         schema = schema.usable()
         self.names, self.origin, self.complete = schema.names, schema.origin, schema.complete
+        self.columns = schema.columns
         self.label, self.node, self.table = label, node, table
         self.lowered = {name.lower() for name in self.names} if self.names is not None else None
+        self.info = {
+            name.lower(): info for name, info in reversed(list(zip(self.names, schema.columns)))
+        } if self.names is not None else {}
+
+
+def info_type(info: dict | None) -> str | None:
+    """A column's type, following pass-through columns."""
+    for _ in range(100):
+        if info is None or info.get("type"):
+            return info.get("type") if info else None
+        info = info.get("via")
+    return None
 
 
 def weakest(origins) -> str | None:
@@ -988,6 +1174,8 @@ class SchemaResolver:
         self.memo: dict[str, Schema] = {}
         self.active: set[str] = set()
         self.budget = INFER_BUDGET
+        self.annotate_spent = 0.0
+        self.types: dict[str, object] = {}
 
     def schema(self, node: str, depth: int = 0) -> Schema:
         if node in self.memo:
@@ -997,8 +1185,27 @@ class SchemaResolver:
         meta = self.index.meta.get(node, {})
         result = UNKNOWN
         if meta.get("columns"):
-            last_run = last_run_columns(self.project, node)
-            result = Schema(last_run, "last_run") if last_run else Schema(meta["columns"], "declared")
+            # Declared names keep their declared type and origin; the last run only adds its type.
+            types = meta.get("types") or {}
+            declared = {name.lower(): types.get(name) for name in meta["columns"]}
+            last_run = last_run_schema(self.project, node)
+            if last_run:
+                columns = []
+                for name, run_type in last_run:
+                    if name.lower() not in declared:
+                        columns.append({"origin": "last_run", **({"type": run_type} if run_type else {})})
+                        continue
+                    info, written = {"origin": "declared"}, declared[name.lower()]
+                    if written:
+                        info["type"] = written
+                    if run_type and not self.same_type(written, run_type):
+                        info["last_run_type"] = run_type
+                    columns.append(info)
+                result = Schema([name for name, _ in last_run], "last_run", columns=columns)
+            else:
+                result = Schema(meta["columns"], "declared", columns=[
+                    {"origin": "declared", **({"type": types[name]} if types.get(name) else {})} for name in meta["columns"]
+                ])
         elif meta.get("kind") == "transform" and meta.get("sql") and self.budget > 0:
             self.budget -= 1
             self.active.add(node)
@@ -1007,10 +1214,43 @@ class SchemaResolver:
             finally:
                 self.active.discard(node)
         if result.names is None and not meta.get("columns"):
-            last_run = last_run_columns(self.project, node)
-            result = Schema(last_run, "last_run") if last_run else UNKNOWN
+            last_run = last_run_schema(self.project, node)
+            result = Schema([name for name, _ in last_run], "last_run", columns=[
+                {"origin": "last_run", **({"type": run_type} if run_type else {})} for _, run_type in last_run
+            ]) if last_run else UNKNOWN
         self.memo[node] = result
         return result
+
+    def data_type(self, text: str | None):
+        """sqlglot type for a type name, or None when it does not parse (e.g. float64)."""
+        from sqlglot import exp
+
+        if not text:
+            return None
+        if text not in self.types:
+            try:
+                self.types[text] = exp.DataType.build(text, dialect="duckdb")
+            except Exception:
+                self.types[text] = None
+        return self.types[text]
+
+    def same_type(self, written: str | None, other: str) -> bool:
+        if not written:
+            return False
+        built, built_other = self.data_type(written), self.data_type(other)
+        return written.upper() == other.upper() or (built is not None and built == built_other)
+
+    def node_target(self, node: str) -> dict:
+        meta = self.index.meta.get(node, {})
+        target = {"kind": "node", "name": node}
+        if meta.get("path"):
+            target["file"] = meta["path"]
+        schema = self.schema(node).usable()
+        if schema.names is not None:
+            # Declared wins, as for its columns, even when a last-run schema is read.
+            declared = meta.get("columns")
+            target["columns"], target["origin"] = (len(declared), "declared") if declared else (len(schema.names), schema.origin)
+        return target
 
     def infer(self, sql: str, inputs: Inputs, depth: int) -> Schema:
         """Output columns of an upstream transform's final query."""
@@ -1031,7 +1271,13 @@ class SchemaResolver:
 
 
 def last_run_columns(project: Path, node: str) -> list[str] | None:
-    """Top-level column names from the Parquet footer of the node's last-run
+    """Top-level column names of the node's last-run output."""
+    columns = last_run_schema(project, node)
+    return [name for name, _ in columns] if columns else None
+
+
+def last_run_schema(project: Path, node: str) -> list[tuple[str, str | None]] | None:
+    """Top-level (name, DuckDB type) from the Parquet footer of the node's last-run
     output (the same files engine_bridge.preview reads); row data is never read."""
     kind, _, name = node.partition(".")
     if not name or kind in {"", ".", ".."} or any(character in node for character in "/\\\0"):
@@ -1043,7 +1289,7 @@ def last_run_columns(project: Path, node: str) -> list[str] | None:
     ):
         descriptor = open_inside(root, parts)
         if descriptor is not None:
-            return parquet_columns(descriptor)
+            return parquet_schema_columns(descriptor)
     return None
 
 
@@ -1072,7 +1318,12 @@ PARQUET_ELEMENT_LIMIT = 100_000
 
 
 def parquet_columns(source: Path | int) -> list[str] | None:
-    """Top-level column names via DuckDB's parquet_schema(), which reads only
+    columns = parquet_schema_columns(source)
+    return [name for name, _ in columns] if columns else None
+
+
+def parquet_schema_columns(source: Path | int) -> list[tuple[str, str | None]] | None:
+    """Top-level (name, duckdb_type) via DuckDB's parquet_schema(), which reads only
     the footer. A path is opened first without following symlinks or blocking
     (a FIFO is rejected); an already-open descriptor is taken over. DuckDB
     reads it through /dev/fd/N on a separate connection that may access that
@@ -1101,7 +1352,7 @@ def parquet_columns(source: Path | int) -> list[str] | None:
             connection.execute("SET enable_external_access = false")
             connection.execute("SET lock_configuration = true")
             rows = connection.execute(
-                "SELECT name, num_children FROM parquet_schema(?)", [handle],
+                "SELECT name, num_children, duckdb_type FROM parquet_schema(?)", [handle],
             ).fetchmany(PARQUET_ELEMENT_LIMIT + 1)
         finally:
             connection.close()
@@ -1111,18 +1362,20 @@ def parquet_columns(source: Path | int) -> list[str] | None:
         os.close(descriptor)
     if len(rows) > PARQUET_ELEMENT_LIMIT:
         return None
-    return top_level_names([(name, children or 0) for name, children in rows])
+    return top_level_names([(name, children or 0, kind) for name, children, kind in rows])
 
 
-def top_level_names(elements: list[tuple[str | None, int]]) -> list[str] | None:
-    """Children of the root schema element; nested groups are skipped as subtrees."""
-    if not elements or any(not isinstance(children, int) or children < 0 for _, children in elements):
+def top_level_names(elements: list[tuple]) -> list[tuple[str, str | None]] | None:
+    """(name, type) of the children of the root schema element; nested groups
+    are skipped as subtrees."""
+    if not elements or any(not isinstance(children, int) or children < 0 for _, children, *_ in elements):
         return None
     names, position = [], 1
     for _ in range(elements[0][1]):
         if position >= len(elements) or not isinstance(elements[position][0], str):
             return None
-        names.append(elements[position][0])
+        kind = elements[position][2] if len(elements[position]) > 2 else None
+        names.append((elements[position][0], kind if isinstance(kind, str) and kind else None))
         pending = elements[position][1]
         position += 1
         while pending:
@@ -1134,14 +1387,16 @@ def top_level_names(elements: list[tuple[str | None, int]]) -> list[str] | None:
 
 
 def analyse_scopes(scopes: list, tables: TableResolver, schemas: SchemaResolver,
-                   depth: int = 0) -> tuple[dict, dict]:
-    """Sources of every scope and the output schema of every scope, innermost
-    first (the order traverse_scope yields)."""
+                   depth: int = 0) -> tuple[dict, dict, dict]:
+    """Sources of every scope, the output schema of every scope, innermost
+    first (the order traverse_scope yields), and the column info of every
+    named select item ({id: (projection, info)})."""
     from sqlglot import exp
     from sqlglot.optimizer.scope import Scope
 
     sources: dict[int, dict[str, Source]] = {}
     outputs: dict[int, Schema] = {}
+    projections: dict[int, tuple] = {}
     for scope in scopes:
         found = {}
         for alias, value in scope.sources.items():
@@ -1153,8 +1408,75 @@ def analyse_scopes(scopes: list, tables: TableResolver, schemas: SchemaResolver,
             else:
                 found[alias.lower()] = Source(UNKNOWN, alias or "the subquery")
         sources[id(scope)] = found
-        outputs[id(scope)] = renamed_output(scope, scope_output(scope, found, outputs))
-    return sources, outputs
+        outputs[id(scope)] = renamed_output(scope, scope_output(scope, sources, outputs, projections))
+    annotate_outputs(scopes, sources, projections, schemas)
+    return sources, outputs, projections
+
+
+def annotate_outputs(scopes: list, sources: dict, projections: dict, schemas: SchemaResolver) -> None:
+    """Types of computed select items from sqlglot's annotate_types, run on a
+    copy of the tree whose node tables are renamed to typed schema entries and
+    whose owned unqualified columns get their owner's qualifier (sqlglot types
+    only qualified columns). No qualify(). A statement over ANNOTATE_NODE_LIMIT
+    nodes is not annotated, and none starts once ANNOTATE_BUDGET is spent (one
+    call may still overrun it). The collector is paused meanwhile, so a full
+    collection is not billed to it."""
+    from sqlglot import exp
+    from sqlglot.optimizer.annotate_types import annotate_types
+    from sqlglot.schema import MappingSchema
+
+    pending = [(projection, info) for projection, info in projections.values() if info_type(info) is None]
+    if not scopes or not pending or schemas.annotate_spent >= ANNOTATE_BUDGET:
+        return
+    if any(count >= ANNOTATE_NODE_LIMIT for count, _ in zip(itertools.count(), scopes[-1].expression.walk())):
+        return
+    collecting = gc.isenabled()
+    gc.disable()
+    started = time.perf_counter()
+    try:
+        root = scopes[-1].expression
+        clone = root.copy()
+        pairs = dict(zip(map(id, root.walk()), clone.walk()))
+        typed: dict[str, dict] = {}
+        for scope in scopes:
+            found = sources[id(scope)]
+            for alias, value in scope.sources.items():
+                source = found.get(alias.lower())
+                copy = pairs.get(id(value))
+                if not isinstance(value, exp.Table) or copy is None or source is None or source.names is None:
+                    continue
+                columns = {}
+                for name, info in zip(source.names, source.columns):
+                    data_type = schemas.data_type(info_type(info))
+                    if data_type is not None:
+                        columns.setdefault(name, data_type)
+                if not columns or not isinstance(value.this, exp.Identifier):
+                    continue
+                name = f"__studio_t{len(typed)}"
+                typed[name] = columns
+                if not copy.alias:
+                    copy.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
+                copy.set("this", exp.to_identifier(name))
+                copy.set("db", None)
+                copy.set("catalog", None)
+            chain = scope_chain(scope)
+            for column in scope.columns:
+                if column.table or id(column) not in pairs:
+                    continue
+                owner = column_owner(column, chain, sources)
+                if owner and owner[0] == "source":
+                    pairs[id(column)].set("table", exp.to_identifier(owner[2]))
+        annotate_types(clone, schema=MappingSchema(typed, dialect="duckdb"))
+        for projection, info in pending:
+            data_type = getattr(pairs.get(id(projection)), "type", None)
+            if data_type is not None and not data_type.is_type(exp.DataType.Type.UNKNOWN, exp.DataType.Type.NULL):
+                info["type"] = data_type.sql(dialect="duckdb")
+    except Exception:  # types are optional: an expression sqlglot cannot annotate leaves them unknown
+        pass
+    finally:
+        schemas.annotate_spent += time.perf_counter() - started
+        if collecting:
+            gc.enable()
 
 
 def renamed_output(scope, schema: Schema) -> Schema:
@@ -1165,10 +1487,12 @@ def renamed_output(scope, schema: Schema) -> Schema:
     renamed = parent.alias_column_names if isinstance(parent, (exp.Subquery, exp.CTE)) else []
     if not renamed or schema.names is None:
         return schema
-    return Schema(list(renamed) + schema.names[len(renamed):], schema.origin, schema.complete)
+    names = list(renamed) + schema.names[len(renamed):]
+    columns = schema.columns[:len(names)] + [{"origin": "inferred"} for _ in names[len(schema.columns):]]
+    return Schema(names, schema.origin, schema.complete, columns)
 
 
-def scope_output(scope, sources: dict[str, Source], outputs: dict) -> Schema:
+def scope_output(scope, sources: dict, outputs: dict, projections: dict) -> Schema:
     from sqlglot import exp
 
     expression = scope.expression
@@ -1180,54 +1504,83 @@ def scope_output(scope, sources: dict[str, Source], outputs: dict) -> Schema:
             return branches[0]  # positional set operations take the first branch's names
         if any(branch.usable().names is None for branch in branches):
             return UNKNOWN
-        merged = {name.lower(): name for branch in reversed(branches) for name in reversed(branch.names)}
-        return Schema(list(merged.values())[::-1], weakest(branch.origin for branch in branches),
-                      all(branch.complete for branch in branches))
+        merged = {
+            name.lower(): (name, info) for branch in reversed(branches)
+            for name, info in zip(reversed(branch.names), reversed(branch.columns))
+        }
+        items = list(merged.values())[::-1]
+        return Schema([name for name, _ in items], weakest(branch.origin for branch in branches),
+                      all(branch.complete for branch in branches), [info for _, info in items])
     if not isinstance(expression, exp.Select) or expression.find(exp.Pivot):
         alias = expression.args.get("alias") if isinstance(expression, exp.Unnest) else None
         columns = [column.name for column in alias.columns] if alias is not None and alias.columns else None
         return Schema(columns, "inferred", True) if columns else UNKNOWN
-    names, origins, complete = [], ["inferred"], True
-    selected = [sources.get(alias.lower()) for alias in scope.selected_sources]
+    found = sources[id(scope)]
+    names, infos, origins, complete = [], [], ["inferred"], True
+    selected = [found.get(alias.lower()) for alias in scope.selected_sources]
     for projection in expression.expressions:
         star = projection if isinstance(projection, exp.Star) else (
             projection.this if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star) else None
         )
         if star is None:
             names.append(projection.alias_or_name)  # "" for unnamed expressions
+            infos.append(projection_info(projection, scope, sources))
+            projections[id(projection)] = (projection, infos[-1])
             continue
-        expanded = [sources.get(projection.table.lower())] if isinstance(projection, exp.Column) else selected
-        star_names = expand_star(star, expanded)
-        if star_names is None:
+        expanded = [found.get(projection.table.lower())] if isinstance(projection, exp.Column) else selected
+        star_columns = expand_star(star, expanded)
+        if star_columns is None:
             return UNKNOWN  # SELECT * expands only over known schemas and modelled modifiers
-        names.extend(star_names)
+        names.extend(name for name, _ in star_columns)
+        infos.extend(info for _, info in star_columns)
         origins += ["last_run" if source.origin == "last_run" else "inferred" for source in expanded]
         complete = complete and all(source.complete for source in expanded)
-    return Schema(names, weakest(origins), complete)
+    return Schema(names, weakest(origins), complete, infos)
 
 
-def expand_star(star, expanded: list) -> list[str] | None:
-    """Columns of *, t.* with EXCLUDE, REPLACE and RENAME; None when unknown."""
+def projection_info(projection, scope, sources: dict) -> dict:
+    """A select item's column info; a plain column passes its owner's through."""
+    from sqlglot import exp
+
+    inner = projection.this if isinstance(projection, exp.Alias) else projection
+    info = {"origin": "inferred"}
+    if isinstance(inner, exp.Column) and isinstance(inner.this, exp.Identifier):
+        try:
+            owner = column_owner(inner, scope_chain(scope), sources)
+        except Exception:
+            owner = None
+        if owner and owner[0] == "source" and owner[3].info.get(inner.name.lower()):
+            info["via"] = owner[3].info[inner.name.lower()]
+    return info
+
+
+def expand_star(star, expanded: list) -> list[tuple[str, dict]] | None:
+    """(name, info) columns of *, t.* with EXCLUDE, REPLACE and RENAME; None when unknown."""
     from sqlglot import exp
 
     if not expanded or any(source is None or source.names is None for source in expanded):
         return None
     if set(key for key, value in star.args.items() if value) - {"except", "replace", "rename"}:
         return None
-    names = [name for source in expanded for name in source.names]
-    lowered = {name.lower() for name in names}
+    columns = [item for source in expanded for item in zip(source.names, source.columns)]
+    lowered = {name.lower() for name, _ in columns}
     excluded = {column.name.lower() for column in star.args.get("except") or []}
     renames = {}
     for item in star.args.get("rename") or []:
         if not isinstance(item, exp.Alias) or not isinstance(item.this, exp.Column) or not item.alias:
             return None
         renames[item.this.name.lower()] = item.alias
+    replaced = set()
     for item in star.args.get("replace") or []:
         if not isinstance(item, exp.Alias) or item.alias.lower() not in lowered:
             return None  # REPLACE must name an existing column
+        replaced.add(item.alias.lower())
     if not set(renames) <= lowered:
         return None
-    return [renames.get(name.lower(), name) for name in names if name.lower() not in excluded]
+    return [
+        (renames.get(name.lower(), name), {"origin": "inferred"} if name.lower() in replaced else {"origin": "inferred", "via": info})
+        for name, info in columns if name.lower() not in excluded
+    ]
 
 
 def scope_chain(scope) -> list:
@@ -1270,7 +1623,8 @@ def ignored_column(column) -> bool:
 
 
 def check_columns(statements: list, tables: TableResolver, schemas: SchemaResolver,
-                  locator: SqlLocator, masked_spans: list[tuple[int, int]]) -> list[dict]:
+                  locator: SqlLocator, masked_spans: list[tuple[int, int]],
+                  symbols: Symbols | None = None, label: str = "this node") -> list[dict]:
     from sqlglot import exp
     from sqlglot.optimizer.scope import traverse_scope
 
@@ -1280,7 +1634,13 @@ def check_columns(statements: list, tables: TableResolver, schemas: SchemaResolv
             scopes = traverse_scope(statement) or []
         except Exception:  # a statement sqlglot cannot scope is not checked
             continue
-        sources, _ = analyse_scopes(scopes, tables, schemas)
+        sources, outputs, projections = analyse_scopes(scopes, tables, schemas)
+        names = SymbolNames(statement, scopes, outputs, projections, tables, schemas, locator, masked_spans, label)
+        if symbols is not None:
+            try:
+                names.declarations(symbols)
+            except Exception:  # hover data is optional and never costs a diagnostic
+                pass
         owners = {}
         for scope in scopes:
             for column in scope.columns:
@@ -1293,6 +1653,11 @@ def check_columns(statements: list, tables: TableResolver, schemas: SchemaResolv
             ):
                 continue  # template and $name placeholders are not real columns
             chain = scope_chain(scope)
+            if symbols is not None:
+                try:
+                    names.column(symbols, column, chain, sources)
+                except Exception:
+                    pass
             candidates = column_sources(column, chain, sources)
             if candidates is None:
                 continue
@@ -1327,6 +1692,246 @@ def check_columns(statements: list, tables: TableResolver, schemas: SchemaResolv
             "its column references are not checked",
         ))
     return diagnostics
+
+
+def column_owner(column, chain: list, sources: dict) -> tuple | None:
+    """Owner of a column reference: ("source", scope, alias, source, also) for
+    a qualified column, the one table in scope that has it (when no other has
+    unknown columns), or the left table of the USING / NATURAL join that joins
+    every table having it (the others in `also`); ("alias", scope, projection)
+    for a reused select alias; ("ambiguous" | "unresolved",
+    candidates, labels whose columns are unknown) otherwise. None when it
+    cannot be told: an unknown qualifier or a struct field, as for diagnostics."""
+    from sqlglot import exp
+
+    chain = [scope for scope in chain if id(scope) in sources]
+    if column.catalog:
+        return None
+    name = column.name.lower()
+    if column.table:
+        qualifier, schema = column.table.lower(), column.db.lower()
+        for scope in chain:
+            source = sources[id(scope)].get(qualifier)
+            if source is None:
+                continue
+            if schema and (source.table is None or source.table.alias or source.table.db.lower() != schema):
+                return None
+            if source.lowered is None or name in source.lowered:
+                return ("source", scope, column.table, source, [])
+            if any(item.lowered is None or qualifier in item.lowered for item in selected_sources(chain, sources)):
+                return None
+            return ("unresolved", [source.label], [])
+        return None
+    for scope in chain:
+        selected = [(alias, sources[id(scope)].get(alias.lower())) for alias in scope.selected_sources]
+        selected = [(alias, source) for alias, source in selected if source is not None]
+        shared = {source.label for _, source in selected if sum(item.label == source.label for _, item in selected) > 1}
+
+        def label(alias: str, source: Source) -> str:
+            return f"{source.label} ({alias})" if source.label in shared else source.label
+
+        matching = [(alias, source) for alias, source in selected if source.lowered is not None and name in source.lowered]
+        unknown = [label(alias, source) for alias, source in selected if source.lowered is None]
+        if len(selected) == 1 and unknown:
+            return ("source", scope, *selected[0], [])
+        if matching and unknown:
+            return ("unresolved", list(dict.fromkeys([label(*item) for item in matching] + unknown)), unknown)
+        if len(matching) == 1:
+            return ("source", scope, *matching[0], [])
+        if matching:
+            # Tables merged on this name by USING / NATURAL: each such join adds its own
+            # table to the one earlier table having the name (or the group already merged).
+            joined, order = set(), [alias.lower() for alias in scope.selected_sources]
+            having = {alias.lower() for alias, _ in matching}
+            for join in scope.expression.args.get("joins") or [] if isinstance(scope.expression, exp.Select) else []:
+                right = join.this.alias_or_name.lower()
+                if right in order and (
+                    (join.args.get("method") or "").upper() == "NATURAL"
+                    or name in {item.name.lower() for item in join.args.get("using") or []}
+                ):
+                    left = {alias for alias in order[:order.index(right)] if alias in having}
+                    if len(left) > 1 and not left <= joined:
+                        break  # DuckDB rejects USING when several left tables have the name
+                    joined |= left | ({right} if right in having else set())
+            else:
+                if having <= joined:
+                    also = list(dict.fromkeys(label(*item) for item in matching[1:]))
+                    return ("source", scope, *matching[0], also)
+            return ("ambiguous", list(dict.fromkeys(label(*item) for item in matching)), [])
+        if unknown:
+            return ("unresolved", unknown, unknown)
+    # DuckDB resolves select aliases after table columns, also from a subquery (innermost first).
+    for scope in chain:
+        if isinstance(scope.expression, exp.Select):
+            for projection in scope.expression.expressions:
+                if isinstance(projection, exp.Alias) and projection.alias.lower() == name:
+                    return ("alias", scope, projection)
+    return ("unresolved", list(dict.fromkeys(source.label for source in selected_sources(chain, sources))), [])
+
+
+class SymbolNames:
+    """Hover targets for the tables, CTEs, aliases and columns of one statement."""
+
+    def __init__(self, statement, scopes: list, outputs: dict, projections: dict, tables: TableResolver,
+                 schemas: SchemaResolver, locator: SqlLocator, masked_spans: list, label: str) -> None:
+        from sqlglot import exp
+
+        self.statement, self.outputs, self.projections = statement, outputs, projections
+        self.tables, self.schemas, self.locator, self.masked, self.label = tables, schemas, locator, masked_spans, label
+        self.by_expression = {id(scope.expression): scope for scope in scopes}
+        self.ctes = {}
+        for cte in statement.find_all(exp.CTE):
+            self.ctes.setdefault(cte.alias_or_name.lower(), cte)
+
+    def range(self, span) -> tuple | None:
+        """Exact buffer range of SQL offsets outside template placeholders, else None."""
+        if span is None or (
+            span not in self.tables.placeholders and any(start < span[1] and span[0] < end for start, end in self.masked)
+        ):
+            return None
+        begin, finish, exact = self.locator.range(*span)
+        return (begin, finish) if exact else None
+
+    def add(self, symbols: Symbols, span, target: dict | None) -> None:
+        found = self.range(span)
+        if found is not None and target is not None:
+            symbols.add(*found, target)
+
+    def with_range(self, target: dict, span) -> dict:
+        found = self.range(span)
+        return {**target, "range": found} if found else target
+
+    def cte_target(self, cte) -> dict:
+        target = {"kind": "cte", "name": cte.alias_or_name}
+        output = self.outputs.get(id(self.by_expression.get(id(cte.this))), UNKNOWN).usable()
+        if output.names is not None:
+            target["columns"] = len(output.names)
+        alias = cte.args.get("alias")
+        return self.with_range(target, alias.this.meta.get("span") if alias is not None and alias.this else None)
+
+    def table_target(self, table) -> dict | None:
+        """What a table reference stands for: a CTE, an input view or a node."""
+        if not table.db and table.name.lower() in self.ctes and table.name.lower() not in self.tables.created:
+            return self.cte_target(self.ctes[table.name.lower()])
+        node = self.tables.node(table)
+        if node is None:
+            return None
+        inputs, placeholder = self.tables.inputs, self.tables.placeholders.get(table.meta.get("span"))
+        entry, written = None, table.name
+        if placeholder and placeholder[0] == "input":
+            entry, written = inputs.entries.get(placeholder[1]), f"${placeholder[1]}"
+        elif placeholder is None and not table.db and table.name.lower() == "__this__":
+            entry = inputs.entries.get(0)
+        elif placeholder is None and not table.db and INPUT_ALIAS.fullmatch(table.name):
+            entry = inputs.entries.get(int(INPUT_ALIAS.fullmatch(table.name).group(1)))
+        else:
+            return self.schemas.node_target(node)
+        target = {"kind": "input", "name": written, "node": node}
+        if self.schemas.index.meta.get(node, {}).get("path"):
+            target["file"] = self.schemas.index.meta[node]["path"]
+        return {**target, "range": entry} if entry else target
+
+    def declaration_target(self, item) -> dict | None:
+        """Target of a FROM item (a table or subquery) as its alias or name refers to it."""
+        from sqlglot import exp
+
+        alias = item.args.get("alias")
+        if alias is None or not alias.name:
+            return self.table_target(item) if isinstance(item, exp.Table) else None
+        target = {"kind": "alias", "name": alias.name}
+        named = self.table_target(item) if isinstance(item, exp.Table) else None
+        if named is not None:
+            target["of"] = named.get("node") or named["name"]
+        elif isinstance(item, exp.Subquery):
+            target["of"] = "the subquery"
+        return self.with_range(target, alias.this.meta.get("span") if alias.this else None)
+
+    def scope_label(self, scope) -> str:
+        from sqlglot import exp
+
+        node = scope.expression
+        while isinstance(node.parent, exp.Union):
+            node = node.parent
+        if isinstance(node.parent, exp.CTE):
+            return node.parent.alias_or_name
+        if isinstance(node.parent, exp.Subquery):
+            return node.parent.alias or "the subquery"
+        return self.label
+
+    def projection_target(self, scope, projection) -> dict:
+        from sqlglot import exp
+
+        target = {"kind": "column", "name": projection.alias, "origin": "inferred"}
+        top = scope.expression
+        while isinstance(top.parent, exp.Union):
+            top = top.parent
+        first = top
+        while isinstance(first, exp.Union):
+            first = first.this
+        # A positional set operation takes its names from the first branch only.
+        if first is scope.expression or any(
+            isinstance(node, exp.Union) and node.args.get("by_name") for node in (top, *top.find_all(exp.Union))
+        ):
+            target["owner"] = self.scope_label(scope)
+        kind = info_type(self.projections.get(id(projection), (None, None))[1])
+        if kind:
+            target["type"] = kind
+        return self.with_range(target, projection.args["alias"].meta.get("span"))
+
+    def declarations(self, symbols: Symbols) -> None:
+        from sqlglot import exp
+
+        created = set()
+        for create in self.statement.find_all(exp.Create):
+            created.add(id(create.this.this if isinstance(create.this, exp.Schema) else create.this))
+        for table in self.statement.find_all(exp.Table):
+            if id(table) in created or not isinstance(table.this, exp.Identifier):
+                continue
+            self.add(symbols, table.meta.get("span"), self.table_target(table))
+            alias = table.args.get("alias")
+            if alias is not None and alias.this:
+                self.add(symbols, alias.this.meta.get("span"), self.declaration_target(table))
+        for subquery in self.statement.find_all(exp.Subquery):
+            alias = subquery.args.get("alias")
+            if alias is not None and alias.this:
+                self.add(symbols, alias.this.meta.get("span"), self.declaration_target(subquery))
+        for cte in self.statement.find_all(exp.CTE):
+            alias = cte.args.get("alias")
+            if alias is not None and alias.this:
+                self.add(symbols, alias.this.meta.get("span"), self.cte_target(cte))
+        for scope in self.by_expression.values():
+            if isinstance(scope.expression, exp.Select):
+                for projection in scope.expression.expressions:
+                    if isinstance(projection, exp.Alias) and projection.args.get("alias") is not None:
+                        self.add(symbols, projection.args["alias"].meta.get("span"), self.projection_target(scope, projection))
+
+    def column(self, symbols: Symbols, column, chain: list, sources: dict) -> None:
+        owner = column_owner(column, chain, sources)
+        if owner is None:
+            return
+        if owner[0] == "source":
+            source, also = owner[3], owner[4]
+            info = source.info.get(column.name.lower())
+            target = {"kind": "column", "name": column.name, "owner": source.label}
+            if info is not None:
+                target["origin"] = info["origin"]
+                if info_type(info):
+                    target["type"] = info_type(info)
+                if info.get("last_run_type"):
+                    target["last_run_type"] = info["last_run_type"]
+            if also:
+                target["also"] = also
+            if column.table:
+                item = next((node for alias, (node, _) in owner[1].selected_sources.items()
+                             if alias.lower() == owner[2].lower()), None)
+                self.add(symbols, column.meta.get("qualifier_span"), self.declaration_target(item) if item is not None else None)
+        elif owner[0] == "alias":
+            target = self.projection_target(owner[1], owner[2])
+        else:
+            target = {"kind": "column", "name": column.name, "origin": owner[0], "candidates": owner[1]}
+            if owner[2]:
+                target["unknown"] = owner[2]
+        self.add(symbols, column.meta.get("span"), target)
 
 
 def selected_sources(chain: list, sources: dict) -> list[Source]:

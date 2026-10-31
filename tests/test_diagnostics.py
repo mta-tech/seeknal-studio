@@ -45,6 +45,39 @@ def copy_demo(destination: Path) -> Path:
     return project
 
 
+def copy_demo_with_target(destination: Path) -> Path:
+    """The demo with a last-run output for source.orders, as in the running app
+    (demo/target/ is not in git, so the Parquet file is written here)."""
+    import pyarrow as arrow
+    import pyarrow.parquet as parquet
+
+    project = copy_demo(destination)
+    (project / "target" / "intermediate").mkdir()
+    parquet.write_table(arrow.table({
+        "order_id": ["o1"], "customer_id": ["c1"], "amount": arrow.array([10], arrow.int64()),
+        "status": ["paid"], "ordered_at": arrow.array([0], arrow.date32()),
+    }), project / "target" / "intermediate" / "source_orders.parquet")
+    return project
+
+
+def hover(result: dict, content: str, needle: str, occurrence: int = 0, offset: int = 0) -> dict | None:
+    """Target of the narrowest symbol containing the character `offset` into the
+    given occurrence of `needle` (positions in UTF-16 code units, as the editor)."""
+    index = -1
+    for _ in range(occurrence + 1):
+        index = content.index(needle, index + 1)
+    index += offset
+    line = content.count("\n", 0, index)
+    text = content[content.rfind("\n", 0, index) + 1:index]
+    character = len(text) + sum(ord(item) > 0xFFFF for item in text)
+    found = [
+        symbol for symbol in result["symbols"]
+        if (symbol[0], symbol[1]) <= (line, character) < (symbol[2], symbol[3])
+    ]
+    found.sort(key=lambda symbol: (symbol[2] - symbol[0], symbol[3] - symbol[1]))
+    return result["targets"][found[0][4]] if found else None
+
+
 def tree_state(project: Path) -> dict[str, tuple[int, int]]:
     return {
         path.relative_to(project).as_posix(): (path.stat().st_mtime_ns, path.stat().st_size)
@@ -700,6 +733,365 @@ class ColumnTests(unittest.TestCase):
         self.assertEqual([(2, "unknown-column", 22, 27, "declared", "amount")], self.line(result))
 
 
+class SymbolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.project = copy_demo(Path(cls.temporary.name))
+        seeknal = cls.project / "seeknal"
+        (seeknal / "sources" / "scored.yml").write_text(
+            "kind: source\nname: scored\nsource: csv\ntable: data/s.csv\n"
+            "columns:\n  id: {dtype: integer}\n  score: {dtype: float64}\n"
+        )
+        (seeknal / "sources" / "logged.yml").write_text("kind: source\nname: logged\nsource: csv\ntable: data/l.csv\n")
+        (seeknal / "sources" / "partial.yml").write_text(
+            "kind: source\nname: partial\nsource: csv\ntable: data/p.csv\ncolumns:\n  id: {dtype: string}\n"
+        )
+        import pyarrow as arrow
+        import pyarrow.parquet as parquet
+
+        output = cls.project / "target" / "intermediate"
+        output.mkdir(parents=True)
+        parquet.write_table(arrow.table({"event_id": [1], "event_at": ["2026-01-01"]}), output / "source_logged.parquet")
+        parquet.write_table(arrow.table({"id": ["a"], "extra": [1]}), output / "source_partial.parquet")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def sql(self, sql: str, inputs: tuple[str, ...] = ("source.orders", "source.customers")) -> tuple[dict, str]:
+        header = "kind: transform\nname: x\ninputs:\n" + "".join(f"  - ref: {ref}\n" for ref in inputs)
+        content = header + "transform: |\n" + "".join(f"  {line}\n" for line in sql.split("\n"))
+        return studio_lint.lint(self.project, "seeknal/transforms/x.yml", content), content
+
+    def test_each_table_form_ctes_and_aliases(self):
+        result, content = self.sql(
+            "WITH paid AS (SELECT order_id, amount FROM source.orders)\n"
+            "SELECT p.amount FROM paid AS p JOIN source_customers c ON true JOIN input_0 ON true "
+            "JOIN ref('source.orders') r ON true"
+        )
+        self.assertEqual([], result["diagnostics"])
+        orders = {"kind": "node", "name": "source.orders", "file": "seeknal/sources/orders.yml", "columns": 5, "origin": "declared"}
+        self.assertEqual(orders, hover(result, content, "source.orders", 0))  # inputs entry
+        self.assertEqual(orders, hover(result, content, "source.orders", 2))  # schema.name in SQL
+        self.assertEqual(orders, hover(result, content, "ref('source.orders')", 0, 2))
+        self.assertEqual("source.customers", hover(result, content, "source_customers")["name"])
+        self.assertEqual(
+            {"kind": "input", "name": "input_0", "node": "source.orders", "file": "seeknal/sources/orders.yml",
+             "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 22}}},
+            hover(result, content, "input_0"),
+        )
+        paid = {"kind": "cte", "name": "paid", "columns": 2,
+                "range": {"start": {"line": 6, "character": 7}, "end": {"line": 6, "character": 11}}}
+        self.assertEqual(paid, hover(result, content, "paid", 0))
+        self.assertEqual(paid, hover(result, content, "paid", 1))
+        alias = {"kind": "alias", "name": "p", "of": "paid",
+                 "range": {"start": {"line": 7, "character": 31}, "end": {"line": 7, "character": 32}}}
+        self.assertEqual(alias, hover(result, content, "p.amount"))
+        self.assertEqual(alias, hover(result, content, "AS p", 0, 3))
+        self.assertEqual("source.customers", hover(result, content, " c ON", 0, 1)["of"])
+        self.assertEqual("source.orders", hover(result, content, " r ON", 0, 1)["of"])
+        self.assertEqual(
+            {"kind": "column", "name": "amount", "owner": "p", "origin": "inferred", "type": "integer"},
+            hover(result, content, "p.amount", 0, 2),
+        )
+        this, content = self.sql("SELECT amount FROM __THIS__", ("source.orders",))
+        self.assertEqual(
+            {"kind": "input", "name": "__THIS__", "node": "source.orders", "file": "seeknal/sources/orders.yml",
+             "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 22}}},
+            hover(this, content, "__THIS__"),
+        )
+        self.assertEqual("source.orders", hover(this, content, "amount")["owner"])
+        mapping = "kind: transform\nname: x\ninputs:\n  o: ref:source.orders\ntransform: SELECT t.amount FROM $o t\n"
+        result = studio_lint.lint(self.project, "seeknal/transforms/x.yml", mapping)
+        self.assertEqual(
+            {"kind": "input", "name": "$o", "node": "source.orders", "file": "seeknal/sources/orders.yml",
+             "range": {"start": {"line": 3, "character": 2}, "end": {"line": 3, "character": 3}}},
+            hover(result, mapping, "$o"),
+        )
+        self.assertEqual("source.orders", hover(result, mapping, "t.amount", 0, 2)["owner"])
+
+    def test_column_owners(self):
+        result, content = self.sql("SELECT o.amount, segment, customer_id FROM source.orders o JOIN source.customers c USING (customer_id)")
+        self.assertEqual(
+            {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer"},
+            hover(result, content, "amount"),
+        )
+        self.assertEqual("source.customers", hover(result, content, "segment")["owner"])
+        self.assertEqual(
+            {"kind": "column", "name": "customer_id", "owner": "source.orders", "origin": "declared", "type": "string",
+             "also": ["source.customers"]},
+            hover(result, content, "customer_id"),
+        )
+        natural, content = self.sql("SELECT customer_id FROM source.customers NATURAL JOIN source.orders")
+        self.assertEqual(("source.customers", ["source.orders"]), (hover(natural, content, "customer_id")["owner"], hover(natural, content, "customer_id")["also"]))
+        # USING merges only the tables of that join; another table having the name makes it ambiguous.
+        chained, content = self.sql(
+            "SELECT customer_id FROM source.orders o LEFT JOIN source.customers c USING (customer_id) "
+            "JOIN source.customers c2 ON true"
+        )
+        self.assertEqual(
+            ["source.orders", "source.customers (c)", "source.customers (c2)"], hover(chained, content, "customer_id")["candidates"],
+        )
+        # USING with several earlier tables having the name is rejected by DuckDB: ambiguous.
+        several, content = self.sql(
+            "SELECT customer_id FROM source.orders o JOIN source.customers c ON true "
+            "JOIN source.customers c2 USING (customer_id)"
+        )
+        self.assertEqual("ambiguous", hover(several, content, "customer_id")["origin"])
+        both, content = self.sql(
+            "SELECT customer_id FROM source.orders o JOIN source.customers c USING (customer_id) "
+            "JOIN source.customers c2 USING (customer_id)"
+        )
+        self.assertEqual(["source.customers (c)", "source.customers (c2)"], hover(both, content, "customer_id")["also"])
+        # A single match is not certain while another table's columns are unknown.
+        for sql in ("SELECT amount FROM source.orders o JOIN source.raw r ON true",
+                    "SELECT amount FROM source.orders o, LATERAL (SELECT * FROM read_csv('x.csv')) l"):
+            with self.subTest(sql):
+                result, content = self.sql(sql, ("source.orders", "source.raw"))
+                target = hover(result, content, "amount")
+                self.assertEqual(("unresolved", "source.orders"), (target["origin"], target["candidates"][0]))
+                self.assertEqual(1, len(target["unknown"]))
+                self.assertNotIn("owner", target)
+        unknown, content = self.sql("SELECT foo FROM source.raw r, source.orders o", ("source.raw", "source.orders"))
+        self.assertEqual(
+            {"kind": "column", "name": "foo", "origin": "unresolved", "candidates": ["r"], "unknown": ["r"]},
+            hover(unknown, content, "foo"),
+        )
+        ambiguous, content = self.sql("SELECT customer_id FROM source.orders o JOIN source.customers c ON o.customer_id = c.customer_id")
+        self.assertEqual(
+            {"kind": "column", "name": "customer_id", "origin": "ambiguous", "candidates": ["source.orders", "source.customers"]},
+            hover(ambiguous, content, "customer_id"),
+        )
+        missing, content = self.sql("SELECT nope FROM source.orders")
+        self.assertEqual(["unknown-column"], [item["code"] for item in missing["diagnostics"]])
+        self.assertEqual(
+            {"kind": "column", "name": "nope", "origin": "unresolved", "candidates": ["source.orders"]},
+            hover(missing, content, "nope"),
+        )
+        reused, content = self.sql("SELECT amount * 2 AS doubled FROM source.orders WHERE doubled > 1")
+        doubled = {"kind": "column", "name": "doubled", "owner": "transform.x", "origin": "inferred", "type": "INT",
+                   "range": {"start": {"line": 6, "character": 23}, "end": {"line": 6, "character": 30}}}
+        self.assertEqual(doubled, hover(reused, content, "doubled", 0))
+        self.assertEqual(doubled, hover(reused, content, "doubled", 1))
+        # DuckDB also resolves an outer select alias inside a subquery, after table columns.
+        for sql in ("SELECT amount AS z, (SELECT z FROM source.customers) AS inner_z FROM source.orders",
+                    "SELECT amount AS z FROM source.orders WHERE z IN (SELECT z FROM source.customers)"):
+            with self.subTest(sql):
+                outer, content = self.sql(sql)
+                self.assertEqual([], outer["diagnostics"])
+                target = hover(outer, content, "SELECT z", 0, 7)
+                self.assertEqual(("z", "transform.x", "integer"), (target["name"], target["owner"], target["type"]))
+        struct, content = self.sql("SELECT amount.x FROM source.orders AS amount")
+        self.assertEqual("alias", hover(struct, content, "amount", 1)["kind"])
+        self.assertIsNone(hover(struct, content, "amount.x", 0, 7))  # a struct field has no owner
+
+    def test_nested_scopes_and_union(self):
+        result, content = self.sql(
+            "SELECT d.total FROM (SELECT customer_id, sum(amount) AS total FROM source.orders GROUP BY ALL) d"
+        )
+        self.assertEqual(
+            {"kind": "column", "name": "total", "owner": "d", "origin": "inferred", "type": "BIGINT"},
+            hover(result, content, "d.total", 0, 2),
+        )
+        self.assertEqual("the subquery", hover(result, content, ") d", 0, 2)["of"])
+        self.assertEqual("source.orders", hover(result, content, "amount")["owner"])
+        correlated, content = self.sql(
+            "SELECT o.order_id FROM source.orders o WHERE EXISTS (\n"
+            "SELECT 1 FROM source.customers c WHERE c.customer_id = o.customer_id AND segment <> status)"
+        )
+        self.assertEqual("source.orders", hover(correlated, content, "status")["owner"])
+        self.assertEqual("source.customers", hover(correlated, content, "segment")["owner"])
+        union, content = self.sql(
+            "WITH u AS (SELECT order_id, amount FROM source.orders UNION ALL SELECT customer_id, 1 FROM source.customers)\n"
+            "SELECT u.amount FROM u"
+        )
+        self.assertEqual(
+            {"kind": "column", "name": "amount", "owner": "u", "origin": "inferred", "type": "integer"},
+            hover(union, content, "u.amount", 0, 2),
+        )
+        by_name, content = self.sql(
+            "WITH u AS (SELECT order_id FROM source.orders UNION ALL BY NAME SELECT segment FROM source.customers)\n"
+            "SELECT u.segment FROM u"
+        )
+        self.assertEqual("string", hover(by_name, content, "u.segment", 0, 2)["type"])
+        # A positional UNION is named by its first branch; later branch aliases have no owner.
+        positional, content = self.sql("SELECT order_id AS a FROM source.orders UNION ALL SELECT 1 AS b FROM source.customers")
+        self.assertEqual("transform.x", hover(positional, content, "AS a", 0, 3)["owner"])
+        self.assertNotIn("owner", hover(positional, content, "AS b", 0, 3))
+
+    def test_types_from_each_origin(self):
+        result, content = self.sql(
+            "SELECT s.score, s.id, s.id + 1 AS next, s.score * 2 AS doubled FROM source.scored s", ("source.scored",),
+        )
+        self.assertEqual([], result["diagnostics"])
+        # A dtype sqlglot cannot build is still shown as written; only types computed from it are lost.
+        self.assertEqual(("float64", "declared"), (hover(result, content, "s.score", 0, 2)["type"], hover(result, content, "s.score", 0, 2)["origin"]))
+        self.assertEqual("integer", hover(result, content, "s.id", 0, 2)["type"])
+        self.assertEqual("INT", hover(result, content, "next")["type"])
+        self.assertNotIn("type", hover(result, content, "doubled"))
+        logged, content = self.sql("SELECT l.event_id FROM source.logged l", ("source.logged",))
+        self.assertEqual(
+            {"kind": "column", "name": "event_id", "owner": "source.logged", "origin": "last_run", "type": "BIGINT"},
+            hover(logged, content, "event_id"),
+        )
+        partial, content = self.sql("SELECT p.id, p.extra FROM source.partial p", ("source.partial",))
+        # Declared wins; the last-run type is added only when it differs (string and VARCHAR do not).
+        self.assertEqual(
+            {"kind": "column", "name": "id", "owner": "source.partial", "origin": "declared", "type": "string"},
+            hover(partial, content, "p.id", 0, 2),
+        )
+        self.assertEqual(("last_run", "BIGINT"), (hover(partial, content, "extra")["origin"], hover(partial, content, "extra")["type"]))
+        inferred, content = self.sql("SELECT l.lifetime_value, l.customer_id FROM transform.customer_ltv l", ("transform.customer_ltv",))
+        self.assertEqual(
+            {"kind": "column", "name": "lifetime_value", "owner": "transform.customer_ltv", "origin": "inferred", "type": "BIGINT"},
+            hover(inferred, content, "lifetime_value"),
+        )
+        self.assertEqual("string", hover(inferred, content, "customer_id")["type"])
+        self.assertEqual(
+            {"kind": "node", "name": "transform.customer_ltv", "file": "seeknal/transforms/customer_ltv.yml", "columns": 5, "origin": "inferred"},
+            hover(inferred, content, "transform.customer_ltv", 1),
+        )
+
+    def test_column_ranges_skip_literals(self):
+        result, content = self.sql("SELECT status->>'status' AS s FROM source.orders")
+        self.assertEqual("source.orders", hover(result, content, "status")["owner"])
+        self.assertIsNone(hover(result, content, "'status'", 0, 2))
+        # The M3 diagnostic marks the column, not the string literal with the same text.
+        typo, content = self.sql("SELECT statu->>'statu' AS s FROM source.orders")
+        self.assertEqual(
+            [(2, "unknown-column", 6, 9, 6, 14)], brief(typo),
+        )
+
+    def test_long_single_line_sql_stays_linear(self):
+        sql = "SELECT '" + "x" * 150_000 + "' AS pad, " + ", ".join(f"amount AS a{index}" for index in range(1000))
+        content = "kind: transform\nname: x\ninputs:\n  - ref: source.orders\ntransform: " + sql + ", nope FROM source.orders\n"
+        started = time.perf_counter()
+        result = studio_lint.lint(self.project, "seeknal/transforms/x.yml", content)
+        self.assertLess(time.perf_counter() - started, 1.5)
+        self.assertEqual(["unknown-column"], [item["code"] for item in result["diagnostics"]])
+        self.assertTrue(result["symbols"])
+
+    def test_symbol_export_failure_keeps_diagnostics(self):
+        original = studio_lint.Symbols.export
+        studio_lint.Symbols.export = lambda self, lines, column: 1 / 0
+        try:
+            result, _ = self.sql("SELECT nope FROM source.orders")
+        finally:
+            studio_lint.Symbols.export = original
+        self.assertEqual((["unknown-column"], [], []), ([item["code"] for item in result["diagnostics"]], result["targets"], result["symbols"]))
+
+    def test_large_statements_are_not_annotated(self):
+        small, content = self.sql("SELECT " + ", ".join(f"amount + {index} AS a{index}" for index in range(50)) + " FROM source.orders")
+        self.assertEqual("INT", hover(small, content, "AS a7", 0, 3)["type"])
+        large, content = self.sql("SELECT " + ", ".join(f"amount + {index} AS a{index}" for index in range(400)) + " FROM source.orders")
+        self.assertNotIn("type", hover(large, content, "AS a7", 0, 3))
+        self.assertEqual("integer", hover(large, content, "amount")["type"])
+
+    def test_type_annotation_is_skipped_past_its_budget(self):
+        original = studio_lint.ANNOTATE_BUDGET
+        studio_lint.ANNOTATE_BUDGET = 0
+        try:
+            result, content = self.sql("SELECT s.id + 1 AS next, s.id FROM source.scored s", ("source.scored",))
+        finally:
+            studio_lint.ANNOTATE_BUDGET = original
+        self.assertNotIn("type", hover(result, content, "next"))
+        self.assertEqual("integer", hover(result, content, "s.id", 0, 2)["type"])
+
+    def test_inexact_ranges_produce_no_symbols(self):
+        for transform in (">\n  SELECT o.amount FROM\n  source.orders o\n", '"SELECT amount FROM source.orders"\n'):
+            with self.subTest(transform):
+                content = "kind: transform\nname: x\ninputs:\n  - ref: source.orders\ntransform: " + transform
+                result = studio_lint.lint(self.project, "seeknal/transforms/x.yml", content)
+                self.assertEqual([[3, 9, 3, 22, 0]], result["symbols"])
+                self.assertEqual("node", result["targets"][0]["kind"])
+        templated, content = self.sql("SELECT amount AS {{ name }} FROM source.orders")
+        self.assertIsNone(hover(templated, content, "{{ name }}", 0, 3))
+        self.assertEqual("source.orders", hover(templated, content, "amount")["owner"])
+
+    def test_non_bmp_characters_shift_symbol_positions(self):
+        result, content = self.sql("SELECT '😀' AS e, o.amount FROM source.orders o")
+        self.assertIn([6, 22, 6, 28, result["targets"].index(hover(result, content, "amount"))], result["symbols"])
+        self.assertEqual("source.orders", hover(result, content, "amount")["owner"])
+        self.assertEqual({"start": {"line": 6, "character": 17}, "end": {"line": 6, "character": 18}}, hover(result, content, "AS e", 0, 3)["range"])
+
+    def test_symbol_and_target_caps(self):
+        sql = "SELECT " + ", ".join(f"amount AS a{index}" for index in range(40)) + " FROM source.orders"
+        full, full_content = self.sql(sql)
+        originals = (studio_lint.MAX_SYMBOLS, studio_lint.MAX_TARGETS)
+        try:
+            studio_lint.MAX_SYMBOLS = 10
+            capped, _ = self.sql(sql)
+            self.assertEqual(10, len(capped["symbols"]))
+            studio_lint.MAX_SYMBOLS, studio_lint.MAX_TARGETS = originals[0], 3
+            few, _ = self.sql(sql)
+            self.assertEqual(3, len(few["targets"]))
+            self.assertTrue(all(symbol[4] < 3 for symbol in few["symbols"]))
+        finally:
+            studio_lint.MAX_SYMBOLS, studio_lint.MAX_TARGETS = originals
+        self.assertNotIn("symbols", [item["code"] for item in full["skipped"]])
+        for result in (capped, few):
+            self.assertIn("symbols", [item["code"] for item in result["skipped"]])
+            self.assertEqual(full["diagnostics"], result["diagnostics"])
+        long_name = "a" * 5000
+        clipped, _ = self.sql(f"SELECT amount AS {long_name} FROM source.orders")
+        self.assertTrue(all(len(target["name"]) <= studio_lint.VALUE_LIMIT for target in clipped["targets"]))
+        # File paths are never clipped (navigation needs them whole); a path past the limit is dropped.
+        original = studio_lint.PATH_LIMIT
+        studio_lint.PATH_LIMIT = 10
+        try:
+            dropped, content = self.sql("SELECT amount FROM source.orders")
+        finally:
+            studio_lint.PATH_LIMIT = original
+        self.assertEqual({"kind": "node", "columns": 5, "origin": "declared"}, hover(dropped, content, "source.orders", 1))
+        self.assertEqual("seeknal/sources/orders.yml", hover(full, full_content, "source.orders", 1)["file"])
+
+    def test_python_and_unparsed_files_have_no_symbols(self):
+        python = studio_lint.lint(self.project, "seeknal/pipelines/a.py", "x = 1\n")
+        self.assertEqual(([], []), (python["targets"], python["symbols"]))
+        broken = studio_lint.lint(self.project, "seeknal/transforms/x.yml", "kind: transform\nname: x: y\n")
+        self.assertEqual(([], []), (broken["targets"], broken["symbols"]))
+
+
+class HoverAcceptanceTests(unittest.TestCase):
+    """M4.1: `amount` in the demo's clean_orders transform, which reads source.orders."""
+
+    def amount(self, project: Path) -> dict:
+        content = (project / CLEAN_ORDERS).read_text()
+        result = studio_lint.lint(project, CLEAN_ORDERS, content)
+        self.assertEqual([], result["diagnostics"])
+        return hover(result, content, "o.amount", 0, 2)
+
+    def test_with_last_run_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = copy_demo_with_target(Path(temporary))
+            before = tree_state(project)
+            self.assertEqual(
+                {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared",
+                 "type": "integer", "last_run_type": "BIGINT"},
+                self.amount(project),
+            )
+            self.assertEqual(before, tree_state(project))
+            content = (project / CLEAN_ORDERS).read_text()
+            # The node keeps its declared origin although its columns are read from the last run.
+            node = hover(studio_lint.lint(project, CLEAN_ORDERS, content), content, "source.orders")
+            self.assertEqual(("declared", 5), (node["origin"], node["columns"]))
+            (project / "target" / "intermediate" / "source_orders.parquet").unlink()
+            import pyarrow as arrow
+            import pyarrow.parquet as parquet
+
+            parquet.write_table(arrow.table({"order_id": ["o"], "amount": [1]}), project / "target" / "intermediate" / "source_orders.parquet")
+            node = hover(studio_lint.lint(project, CLEAN_ORDERS, content), content, "source.orders")
+            self.assertEqual(("declared", 5), (node["origin"], node["columns"]))  # the declared count, not the last run's
+
+    def test_without_last_run_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(
+                {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer"},
+                self.amount(copy_demo(Path(temporary))),
+            )
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -828,6 +1220,24 @@ class DiagnosticsRouteTests(unittest.TestCase):
         finally:
             snapshot.unlink()
         self.assertEqual((200, []), (status, result["diagnostics"]))
+
+    def test_symbols_are_passed_through(self):
+        content = (self.project / CLEAN_ORDERS).read_text()
+        status, result = self.post({"path": CLEAN_ORDERS, "content": content, "version": 8})
+        self.assertEqual((200, []), (status, result["diagnostics"]))
+        self.assertEqual("source.orders", hover(result, content, "o.amount", 0, 2)["owner"])
+        original = self.server.BRIDGE
+        try:
+            self.server.BRIDGE = self.fake_bridge(
+                "import json\nprint(json.dumps({'diagnostics': [], 'targets': {'x': 1}, 'symbols': 'junk'}))\n"
+            )
+            status, result = self.post({"path": CLEAN_ORDERS, "content": content, "version": 9})
+            self.assertEqual((200, [], []), (status, result["targets"], result["symbols"]))
+            self.server.BRIDGE = self.fake_bridge("import sys\nsys.exit('bridge exploded')\n")
+            status, result = self.post({"path": CLEAN_ORDERS, "content": content, "version": 10})
+            self.assertEqual(([], []), (result["targets"], result["symbols"]))
+        finally:
+            self.server.BRIDGE = original
 
     def test_bridge_failure_and_timeout_report_unavailable(self):
         original = (self.server.BRIDGE, self.server.DIAGNOSTICS_TIMEOUT)

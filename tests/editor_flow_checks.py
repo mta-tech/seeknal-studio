@@ -196,6 +196,63 @@ class EditorFlowChecks(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_symbol_lookup_and_hover_text(self):
+        script = r"""
+          const assert = require('node:assert/strict');
+          const { nextSymbolState, symbolAt, symbolHoverText } = require('./app.js');
+          const at = (line, character) => ({ line, character });
+          const current = { path: 'seeknal/transforms/a.yml', version: 4 };
+          const amount = { kind: 'column', name: 'amount', type: 'integer', last_run_type: 'BIGINT', owner: 'source.orders', origin: 'declared' };
+          const alias = { kind: 'alias', name: 'o', of: 'source.orders' };
+          const reply = { path: current.path, version: 4, diagnostics: [], targets: [amount, alias], symbols: [[9, 4, 9, 5, 1], [9, 6, 9, 12, 0], [3, 0, 5, 2, 1], [3, 1, 3, 3, 9], 'junk'] };
+          const symbols = nextSymbolState(reply, current);
+          assert.deepEqual(symbols, { path: current.path, version: 4, targets: reply.targets, symbols: reply.symbols });
+
+          // Inside a symbol, at its end (caret after the word), the narrower one, never past it.
+          assert.equal(symbolAt(symbols, current, at(9, 8)), amount);
+          assert.equal(symbolAt(symbols, current, at(9, 12)), amount);
+          assert.equal(symbolAt(symbols, current, at(9, 5)), alias);
+          assert.equal(symbolAt(symbols, current, at(9, 13)), null);
+          assert.equal(symbolAt(symbols, current, at(4, 7)), alias);
+          assert.equal(symbolAt(symbols, current, at(3, 2)), alias);  // a symbol whose target is missing is ignored
+
+          // Symbols from an older reply, another file or an unavailable reply are never used.
+          assert.equal(symbolAt(symbols, { ...current, version: 5 }, at(9, 8)), null);
+          assert.equal(symbolAt(symbols, { ...current, path: 'seeknal/transforms/b.yml' }, at(9, 8)), null);
+          assert.equal(symbolAt(nextSymbolState({ ...reply, version: 3 }, current), current, at(9, 8)), null);
+          assert.equal(symbolAt(nextSymbolState({ ...reply, unavailable: 'busy' }, current), current, at(9, 8)), null);
+          assert.deepEqual(nextSymbolState({ path: current.path, version: 4, diagnostics: [] }, current).symbols, []);
+          assert.equal(symbolAt(null, current, at(9, 8)), null);
+
+          assert.equal(symbolHoverText(amount), 'amount: integer · source.orders (declared) · last run: BIGINT');
+          assert.equal(symbolHoverText({ ...amount, last_run_type: undefined }), 'amount: integer · source.orders (declared)');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'customer_id', type: 'string', owner: 'source.orders', origin: 'declared', also: ['source.customers'] }),
+            'customer_id: string · source.orders (declared) · also source.customers');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'total', type: 'BIGINT', owner: 'paid', origin: 'inferred' }), 'total: BIGINT · paid (from SQL)');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'x', owner: 'source.raw' }), 'x: source.raw (columns unknown)');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'segment', origin: 'ambiguous', candidates: ['source.orders', 'source.customers'] }),
+            'segment: ambiguous: source.orders or source.customers');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'nope', origin: 'unresolved', candidates: ['p'] }), 'nope: not found in p');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'foo', origin: 'unresolved', candidates: ['m'], unknown: ['m'] }), 'foo: not resolved: columns of m are unknown');
+          assert.equal(symbolHoverText({ kind: 'column', name: 'amount', origin: 'unresolved', candidates: ['source.orders', 'm'], unknown: ['m'] }),
+            'amount: in source.orders, but columns of m are unknown');
+          assert.equal(symbolHoverText({ kind: 'node', name: 'source.orders', file: 'seeknal/sources/orders.yml', columns: 5, origin: 'last_run' }),
+            'node source.orders · seeknal/sources/orders.yml · 5 columns (from last run)');
+          assert.equal(symbolHoverText({ kind: 'input', name: 'input_0', node: 'source.orders', file: 'seeknal/sources/orders.yml' }),
+            'input_0 → source.orders · seeknal/sources/orders.yml');
+          assert.equal(symbolHoverText({ kind: 'cte', name: 'paid', columns: 1 }), 'CTE paid · 1 column');
+          assert.equal(symbolHoverText(alias), 'alias o → source.orders');
+          assert.equal(symbolHoverText(null), '');
+        """
+        result = subprocess.run(
+            ["node", "-e", script],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
