@@ -290,6 +290,8 @@ function symbolHoverText(target) {
       const known = (target.candidates || []).filter(label => !unknown.includes(label));
       return `${target.name}: ${known.length ? `in ${list(known)}, but ` : "not resolved: "}columns of ${unknown.join(", ")} are unknown`;
     }
+    // A declared column the last run lacks still has its declared definition (as the diagnostic says).
+    if (target.origin === "unresolved" && target.path && target.owner) return `${target.name}: declared but not in the last run output of ${target.owner}`;
     if (target.origin === "unresolved") return `${target.name}: not found${target.candidates?.length ? ` in ${list(target.candidates)}` : ""}`;
     const owner = target.owner ? `${target.owner} (${origins[target.origin] || "columns unknown"})` : "";
     const also = Array.isArray(target.also) && target.also.length ? `also ${target.also.join(", ")}` : "";
@@ -301,6 +303,45 @@ function symbolHoverText(target) {
   if (target.kind === "cte") return [`CTE ${target.name}`, columns].filter(Boolean).join(" · ");
   if (target.kind === "alias") return target.of ? `alias ${target.name} → ${target.of}` : `alias ${target.name}`;
   return target.name;
+}
+
+// Go to definition from a position, with the same version gating as hover: {path, range} (a target's
+// range is in this buffer unless it names another file in `path`), {reason} for a symbol without one,
+// or null when there is no symbol.
+function definitionFor(symbolState, current, position) {
+  const target = symbolAt(symbolState, current, position);
+  if (!target) return null;
+  const start = target.range?.start, end = target.range?.end;
+  const valid = [start?.line, start?.character, end?.line, end?.character].every(value => Number.isInteger(value) && value >= 0);
+  if (!valid || (target.path !== undefined && (typeof target.path !== "string" || !target.path))) {
+    return { reason: target.reason || `No definition for ${target.name || "this symbol"}` };
+  }
+  return { path: target.path || current.path, range: { start, end } };
+}
+
+function isMacPlatform(nav) {
+  return /Mac|iPhone|iPad/i.test(nav?.userAgentData?.platform || nav?.platform || "");
+}
+
+// F12 goes to the definition; back is Ctrl+- on macOS and Alt+Left elsewhere (Ctrl+- zooms out there).
+function navigationKey(event, mac) {
+  const { key, shiftKey, ctrlKey, altKey, metaKey } = event;
+  if (key === "F12" && !shiftKey && !ctrlKey && !altKey && !metaKey) return "definition";
+  if (mac ? key === "-" && ctrlKey && !altKey && !metaKey : key === "ArrowLeft" && altKey && !ctrlKey && !metaKey && !shiftKey) return "back";
+  return null;
+}
+
+// Cmd+click on macOS (Ctrl+click opens the context menu there), Ctrl+click elsewhere.
+function isDefinitionClick(event, mac) {
+  return event.button === 0 && !event.altKey && !event.shiftKey && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+}
+
+// One step back: a jump remembers where it left from (path, selection, scroll); going back
+// restores it once, with the selection clamped to the buffer as it is now.
+function backSelection(back, length) {
+  const clamp = value => Math.min(Math.max(Number.isInteger(value) ? value : 0, 0), length);
+  const start = clamp(back.start), end = clamp(back.end);
+  return { start: Math.min(start, end), end: Math.max(start, end) };
 }
 
 const state = {
@@ -341,7 +382,8 @@ const state = {
   editorFlow: createEditorFlowState(),
   editorPrepareGeneration: { value: 0 },
   editorValidation: null,
-  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null },
+  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null, pendingDefinition: null },
+  definitionBack: null,
 };
 
 const icons = {
@@ -977,7 +1019,7 @@ function scheduleDiagnostics(delay = 350) {
 async function requestDiagnostics() {
   const lint = state.diagnostics;
   const path = state.selectedFile;
-  if (!lint.supported || !path || !diagnosticsEligible(path)) { lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); return; }
+  if (!lint.supported || !path || !diagnosticsEligible(path)) { lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); dropPendingDefinition(); return; }
   const version = lint.version;
   const controller = new AbortController();
   lint.controller = controller;
@@ -988,14 +1030,14 @@ async function requestDiagnostics() {
     // Diagnostics are advisory. A server without the route (older remote Studio) turns them
     // off until the workspace reloads; any other failure is shown like "unavailable".
     if (error.name === "AbortError") return;
-    if (error.status === 404) { lint.supported = false; lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); return; }
+    if (error.status === 404) { lint.supported = false; lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); dropPendingDefinition(); return; }
     response = { path, version, unavailable: error.message || "request failed" };
   } finally {
     if (lint.controller === controller) lint.controller = null;
   }
   const current = { path: state.selectedFile, version: lint.version };
   const next = nextDiagnosticsState(lint, response, current);
-  if (next) { lint.symbols = nextSymbolState(response, current); setDiagnostics(next); }
+  if (next) { lint.symbols = nextSymbolState(response, current); setDiagnostics(next); resumePendingDefinition(); }
 }
 
 function currentSymbol(position) {
@@ -1038,13 +1080,126 @@ function renderEditorProblems() {
 }
 
 function revealDiagnostic(item) {
+  revealPosition(item.range.start);
+}
+
+function revealPosition(position) {
   const editor = $("#code-editor");
-  const offset = positionToOffset(editor.value, item.range.start);
+  const offset = positionToOffset(editor.value, position);
   editor.focus({ preventScroll: true });
   editor.setSelectionRange(offset, offset);
   const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 21;
-  editor.scrollTop = Math.max(0, item.range.start.line * lineHeight - editor.clientHeight / 3);
+  editor.scrollTop = Math.max(0, position.line * lineHeight - editor.clientHeight / 3);
   updateDiagnosticStatus();
+}
+
+// What go to definition, back and Cmd/Ctrl+click act on; the Node checks pass a stub.
+function definitionContext() {
+  const editor = $("#code-editor");
+  return {
+    lint: state.diagnostics, nav: state, editor, mac: isMacPlatform(navigator),
+    selectedFile: () => state.selectedFile,
+    eligible: path => state.diagnostics.supported && diagnosticsEligible(path),
+    openFile, reveal: revealPosition, setStatus, status: () => $("#status-message").textContent, updateStatus: updateDiagnosticStatus,
+    requestLint: () => { clearTimeout(state.diagnostics.timer); requestDiagnostics(); },
+    later: callback => setTimeout(callback, 0),
+    pointer: event => pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor)),
+  };
+}
+
+function symbolsCurrent(lint, path) {
+  return Boolean(lint.symbols && lint.symbols.path === path && lint.symbols.version === lint.version);
+}
+
+const LOOKING_UP = "Looking up the definition…";
+
+// Go to the definition of the symbol at the position, from a lint reply for this exact buffer only.
+// While that reply is pending, an immediate lint is asked for and the jump is made from its reply if
+// the caret has not moved meanwhile (wait: false is that second try, which never waits again).
+async function goToDefinition(position, { wait = true, pointer = false } = {}, ctx = definitionContext()) {
+  const { lint, editor } = ctx, path = ctx.selectedFile();
+  if (!path) return;
+  if (!symbolsCurrent(lint, path)) {
+    if (!wait || !ctx.eligible(path)) { ctx.setStatus("Go to definition is not available for this file"); return; }
+    const pending = { path, version: lint.version, position, caret: editor.selectionStart };
+    lint.pendingDefinition = pending;
+    // A click moves the caret after this handler; compare against where it lands.
+    if (pointer) ctx.later(() => { pending.caret = editor.selectionStart; });
+    if (!lint.controller) ctx.requestLint();
+    ctx.setStatus(LOOKING_UP);
+    return;
+  }
+  const found = definitionFor(lint.symbols, { path, version: lint.version }, position);
+  if (!found || found.reason) { ctx.setStatus(found ? found.reason : "No definition at the cursor"); return; }
+  const origin = { path, start: editor.selectionStart, end: editor.selectionEnd, scrollTop: editor.scrollTop, scrollLeft: editor.scrollLeft };
+  if (found.path !== path) {
+    try {
+      await ctx.openFile(found.path);  // asks first when the buffer has unsaved changes
+    } catch (error) {
+      ctx.setStatus(`Could not open ${found.path}: ${error.message || error}`); return;
+    }
+    if (ctx.selectedFile() !== found.path) return;  // cancelled or failed: stay put
+  }
+  ctx.nav.definitionBack = origin;
+  ctx.reveal(found.range.start);
+}
+
+function resumePendingDefinition(ctx = definitionContext()) {
+  const { lint } = ctx, pending = lint.pendingDefinition;
+  lint.pendingDefinition = null;
+  if (!pending) return;
+  if (pending.path !== ctx.selectedFile() || pending.version !== lint.version || ctx.editor.selectionStart !== pending.caret) {
+    if (ctx.status() === LOOKING_UP) ctx.setStatus("");  // only our own message; a newer one stays
+    return;
+  }
+  goToDefinition(pending.position, { wait: false }, ctx);
+}
+
+// A lint that ends without a reply for this buffer (unsupported file, older server) ends the wait too.
+function dropPendingDefinition(ctx = definitionContext()) {
+  if (!ctx.lint.pendingDefinition) return;
+  ctx.lint.pendingDefinition = null;
+  if (ctx.status() === LOOKING_UP) ctx.setStatus("Go to definition is not available for this file");
+}
+
+async function goBackFromDefinition(ctx = definitionContext()) {
+  const back = ctx.nav.definitionBack;
+  if (!back) { ctx.setStatus("No earlier position to go back to"); return; }
+  if (back.path !== ctx.selectedFile()) {
+    try {
+      await ctx.openFile(back.path);
+    } catch (error) {
+      ctx.setStatus(`Could not open ${back.path}: ${error.message || error}`); return;
+    }
+    if (ctx.selectedFile() !== back.path) return;  // cancelled or failed: the back position is kept
+  }
+  ctx.nav.definitionBack = null;
+  const { editor } = ctx;
+  const { start, end } = backSelection(back, editor.value.length);
+  editor.focus({ preventScroll: true });
+  editor.setSelectionRange(start, end);
+  editor.scrollTop = back.scrollTop || 0;
+  editor.scrollLeft = back.scrollLeft || 0;
+  ctx.updateStatus();
+}
+
+// Cmd/Ctrl+click: only a click on a symbol with a definition is taken over; any other click keeps
+// placing the caret and selecting as usual. While a lint is pending, only a point that had a symbol
+// in the previous reply waits for the new one.
+function definitionClick(event, ctx = definitionContext()) {
+  if (!isDefinitionClick(event, ctx.mac)) return;
+  const { lint } = ctx, path = ctx.selectedFile();
+  const position = ctx.pointer(event);
+  if (!symbolsCurrent(lint, path)) {
+    const previous = lint.symbols && lint.symbols.path === path ? symbolAt(lint.symbols, { path, version: lint.symbols.version }, position) : null;
+    if (previous) goToDefinition(position, { pointer: true }, ctx);
+    return;
+  }
+  const found = definitionFor(lint.symbols, { path, version: lint.version }, position);
+  if (!found) return;
+  if (found.reason) { ctx.setStatus(found.reason); return; }
+  event.preventDefault();
+  goToDefinition(position, {}, ctx);
 }
 
 function updateDiagnosticStatus() {
@@ -3173,9 +3328,17 @@ function bindEvents() {
   for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, updateDiagnosticStatus);
   $("#code-editor").addEventListener("mousemove", showDiagnosticTooltip);
   $("#code-editor").addEventListener("mouseleave", clearEditorHover);
+  $("#code-editor").addEventListener("mousedown", event => definitionClick(event));
   $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
   $("#code-editor").addEventListener("keydown", event => {
     if (event.key === "F12" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); showCaretHover(); return; }
+    const navigation = navigationKey(event, isMacPlatform(navigator));
+    if (navigation) {
+      event.preventDefault(); clearEditorHover();
+      if (navigation === "definition") goToDefinition(offsetToPosition(event.currentTarget.value, event.currentTarget.selectionStart));
+      else goBackFromDefinition();
+      return;
+    }
     if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) clearEditorHover();
     if (event.key === "Tab") {
       event.preventDefault();
@@ -3343,7 +3506,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText };
+  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

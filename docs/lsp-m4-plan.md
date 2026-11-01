@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 (hover) done; M4.2 next.
+Status: approved 2026-10-31, after one independent review round. M4.1 (hover) and M4.2 (go to definition) done; M4.3 next.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio
@@ -159,9 +159,40 @@ references do not repeat paths:
 ```
 Each symbol is `[startLine, startChar, endLine, endChar, targetIndex]`. An ambiguous or
 unresolved target has `origin` `"ambiguous"` or `"unresolved"`, `candidates`, and no
-`path` or `range`. At most 2,000
+`path` or `range`, except a declared column the last run lacks: it stays `"unresolved"`
+(as its diagnostic, "declared but not in the last run output of …") but has `owner` (the
+declaring node) and the `path` and `range` of its declared key. At most 2,000
 symbols and 500 targets; strings are clipped like diagnostic messages. When capped, a
 `skipped` entry says so.
+
+A target's definition (as built in M4.2) is its `range`: without `path` it is in this
+buffer (CTE and alias declarations, `inputs` entries, CTE / subquery select items); with
+`path` it is in that project file, already in that file's UTF-16 units (a node's `name:`
+value or Python decorator name, a declared column key, an upstream select item). `file`
+stays the node's file for hover. A path too long to send is dropped with its range. A
+target without a definition may carry a short `reason` for the status line:
+```json
+{"kind": "column", "name": "late", "owner": "source.orders", "origin": "last_run",
+ "reason": "known from last run only"}
+{"kind": "column", "name": "customer_id", "origin": "ambiguous",
+ "candidates": ["source.orders", "source.customers"],
+ "reason": "ambiguous: source.orders or source.customers"}
+```
+Other reasons: `selected with * in <node>`, `no exact position in <path>` (e.g. folded
+SQL), `<path> could not be read`, `<node> is not looked up (more than 50 files)` or
+`(lookup budget spent)` (50 ms or 2 MB of upstream reads per lint), each with a
+`definitions` entry in `skipped`. An unknown node whose file the index skipped (matched by
+the file's top-level `kind:` and `name:` lines, or its stem when unnamed) says so,
+e.g. "(seeknal/x.yml was not indexed: nesting deeper than 500 levels)". A declared column the last run lacks still goes to its
+declared key. YAML nested deeper than 500 `[`/`{` levels is never parsed (libyaml is
+quadratic in that depth and crashes the process past about 60,000 levels): the index skips
+such a file like an unreadable one, and as the buffer it gets one `yaml-too-deep` warning.
+Upstream files are composed (not constructed) with the C safe loader when available;
+positions come from `mark.index` over the file as `/api/file` serves it (`\r\n` and a
+lone `\r` become `\n`, a BOM is kept although libyaml's marks skip it), split at `\n`
+only, since YAML also breaks lines at U+0085, U+2028 and U+2029. Only positions are
+cached, per process, least recently used out first, keyed by inode, size, mtime and ctime.
+Buffer diagnostics still use YAML's line marks.
 
 `POST /api/completion` reply:
 ```json

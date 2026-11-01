@@ -423,10 +423,44 @@ class LintTests(unittest.TestCase):
     def test_deep_nesting_reports_info_instead_of_failing(self):
         for content in (
             TRANSFORM + "  SELECT " + "(" * 3000 + "1" + ")" * 3000 + "\n",
-            "a: " + "[" * 5000 + "]" * 5000 + "\n",
+            "a: " + "[" * 500 + "]" * 500 + "\n",  # within YAML_FLOW_DEPTH, past Python's recursion limit
         ):
             result = self.lint(content)
             self.assertEqual([(3, "unanalysed", 0, 0, 0, len(content.split("\n")[0]))], brief(result))
+        # Deeper YAML is never handed to a parser: one diagnostic at the first bracket past the limit.
+        result = self.lint("a: " + "[" * 5000 + "]" * 5000 + "\n")
+        self.assertEqual([(2, "yaml-too-deep", 0, 503, 0, 504)], brief(result))
+
+    def test_unknown_nodes_name_the_file_the_index_skipped(self):
+        deep = "[" * 600 + "]" * 600  # past YAML_FLOW_DEPTH, still harmless to libyaml
+        with tempfile.TemporaryDirectory() as temporary:
+            project = copy_demo(Path(temporary))
+            files = {
+                # The node id comes from kind: and name:, not from the file name.
+                "sources/legacy_file.yml": f"kind: source\nname: events\nsource: csv\ntable: d.csv\nparams: {deep}\n",
+                "transforms/customers.yml": f"kind: transform\nname: 'customers'  # quoted\ntransform: SELECT 1\nparams: {deep}\n",
+                # No name: line: the stem, still of the kind found.
+                "sources/unnamed.yml": f"kind: source\nsource: csv\nparams: {deep}\n",
+            }
+            for relative, content in files.items():
+                (project / "seeknal" / relative).write_text(content)
+
+            def message(ref: str) -> str:
+                result = studio_lint.lint(project, "seeknal/transforms/x.yml", f"kind: transform\nname: x\ninputs:\n  - ref: {ref}\n")
+                return result["diagnostics"][0]["message"] if result["diagnostics"] else ""
+
+            note = f"was not indexed: nesting deeper than {studio_lint.YAML_FLOW_DEPTH} levels)"
+            self.assertIn(f"(seeknal/sources/legacy_file.yml {note}", message("source.events"))
+            self.assertNotIn("not indexed", message("source.legacy_file"))
+            self.assertIn(f"(seeknal/transforms/customers.yml {note}", message("transform.customers"))
+            self.assertEqual("", message("source.customers"))  # the demo's own source.customers, not the skipped transform
+            self.assertNotIn("not indexed", message("feature_group.customers"))  # same name, another kind
+            self.assertIn(f"(seeknal/sources/unnamed.yml {note}", message("source.unnamed"))
+            self.assertNotIn("not indexed", message("transform.unnamed"))
+            # The kind_name table form in SQL gets the same hint.
+            result = studio_lint.lint(project, "seeknal/transforms/x.yml",
+                                      "kind: transform\nname: x\ninputs:\n  - ref: source.orders\ntransform: SELECT 1 FROM source_events\n")
+            self.assertIn(f"(seeknal/sources/legacy_file.yml {note}", result["diagnostics"][0]["message"])
 
     def test_duckdb_parse_session_has_no_external_access(self):
         import duckdb
@@ -470,6 +504,8 @@ class ColumnTests(unittest.TestCase):
             "sources/logged.yml": "kind: source\nname: logged\nsource: csv\ntable: data/logged.csv\n",
             "sources/partial.yml": "kind: source\nname: partial\nsource: csv\ntable: data/p.csv\n"
                                    "columns:\n  id: {dtype: string}\n",
+            "sources/staged.yml": "kind: source\nname: staged\nsource: csv\ntable: data/s.csv\n"
+                                  "columns:\n  id: {dtype: string}\n  dropped: {dtype: string}\n",
             "sources/linked.yml": "kind: source\nname: linked\nsource: csv\ntable: data/l.csv\n",
             "sources/folder.yml": "kind: source\nname: folder\nsource: csv\ntable: data/f.csv\n",
             "sources/junk.yml": "kind: source\nname: junk\nsource: csv\ntable: data/j.csv\n",
@@ -488,6 +524,8 @@ class ColumnTests(unittest.TestCase):
         parquet.write_table(arrow.table({"event_id": [1], "event_at": ["2026-01-01"]}), output / "source_logged.parquet")
         # Declared columns list only `id`; the last run proves `id` and `extra` exist.
         parquet.write_table(arrow.table({"id": ["a"], "extra": [1]}), output / "source_partial.parquet")
+        # `dropped` is declared, but the last run predates it.
+        parquet.write_table(arrow.table({"id": ["a"]}), output / "source_staged.parquet")
         outside = Path(cls.temporary.name) / "outside.parquet"
         parquet.write_table(arrow.table({"secret": [1]}), outside)
         (output / "source_linked.parquet").symlink_to(outside)
@@ -603,8 +641,20 @@ class ColumnTests(unittest.TestCase):
 
     def test_last_run_schema_wins_over_declared_columns(self):
         result = self.sql("SELECT p.id, p.extra, p.nope FROM source.partial p", ("source.partial",))
-        self.assertEqual([(2, "unknown-column", 26, 30, "last_run", None)], self.line(result))
-        self.assertIn("(from last run)", result["diagnostics"][0]["message"])
+        # Described as declared, as hover describes the node, while the last run supplies the names.
+        self.assertEqual([(2, "unknown-column", 26, 30, "declared", None)], self.line(result))
+        self.assertEqual("Column 'nope' is not in the declared columns of source.partial", result["diagnostics"][0]["message"])
+
+    def test_declared_column_missing_from_the_last_run(self):
+        result = self.sql("SELECT s.dropped, s.nope FROM source.staged s", ("source.staged",))
+        # Severities as before (the last run is not complete); the wording says which list lacks the name.
+        self.assertEqual([(2, "unknown-column", 11, 18, "last_run", None), (2, "unknown-column", 22, 26, "declared", None)],
+                         self.line(result))
+        self.assertEqual(
+            ["Column 'dropped' is declared but not in the last run output of source.staged",
+             "Column 'nope' is not in the declared columns of source.staged"],
+            [item["message"] for item in result["diagnostics"]],
+        )
 
     def test_parquet_footer_reader_matches_pyarrow(self):
         import pyarrow as arrow
@@ -771,7 +821,8 @@ class SymbolTests(unittest.TestCase):
             "JOIN ref('source.orders') r ON true"
         )
         self.assertEqual([], result["diagnostics"])
-        orders = {"kind": "node", "name": "source.orders", "file": "seeknal/sources/orders.yml", "columns": 5, "origin": "declared"}
+        orders = {"kind": "node", "name": "source.orders", "file": "seeknal/sources/orders.yml", "columns": 5, "origin": "declared",
+                  "path": "seeknal/sources/orders.yml", "range": {"start": {"line": 1, "character": 6}, "end": {"line": 1, "character": 12}}}
         self.assertEqual(orders, hover(result, content, "source.orders", 0))  # inputs entry
         self.assertEqual(orders, hover(result, content, "source.orders", 2))  # schema.name in SQL
         self.assertEqual(orders, hover(result, content, "ref('source.orders')", 0, 2))
@@ -792,7 +843,8 @@ class SymbolTests(unittest.TestCase):
         self.assertEqual("source.customers", hover(result, content, " c ON", 0, 1)["of"])
         self.assertEqual("source.orders", hover(result, content, " r ON", 0, 1)["of"])
         self.assertEqual(
-            {"kind": "column", "name": "amount", "owner": "p", "origin": "inferred", "type": "integer"},
+            {"kind": "column", "name": "amount", "owner": "p", "origin": "inferred", "type": "integer",
+             "range": {"start": {"line": 6, "character": 33}, "end": {"line": 6, "character": 39}}},  # the CTE's select item
             hover(result, content, "p.amount", 0, 2),
         )
         this, content = self.sql("SELECT amount FROM __THIS__", ("source.orders",))
@@ -814,13 +866,14 @@ class SymbolTests(unittest.TestCase):
     def test_column_owners(self):
         result, content = self.sql("SELECT o.amount, segment, customer_id FROM source.orders o JOIN source.customers c USING (customer_id)")
         self.assertEqual(
-            {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer"},
+            {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer",
+             "path": "seeknal/sources/orders.yml", "range": {"start": {"line": 10, "character": 2}, "end": {"line": 10, "character": 8}}},
             hover(result, content, "amount"),
         )
         self.assertEqual("source.customers", hover(result, content, "segment")["owner"])
         self.assertEqual(
             {"kind": "column", "name": "customer_id", "owner": "source.orders", "origin": "declared", "type": "string",
-             "also": ["source.customers"]},
+             "also": ["source.customers"], "path": "seeknal/sources/orders.yml", "range": {"start": {"line": 8, "character": 2}, "end": {"line": 8, "character": 13}}},
             hover(result, content, "customer_id"),
         )
         natural, content = self.sql("SELECT customer_id FROM source.customers NATURAL JOIN source.orders")
@@ -853,20 +906,24 @@ class SymbolTests(unittest.TestCase):
                 self.assertEqual(("unresolved", "source.orders"), (target["origin"], target["candidates"][0]))
                 self.assertEqual(1, len(target["unknown"]))
                 self.assertNotIn("owner", target)
+                self.assertNotIn("path", target)  # no definition while uncertain
         unknown, content = self.sql("SELECT foo FROM source.raw r, source.orders o", ("source.raw", "source.orders"))
         self.assertEqual(
-            {"kind": "column", "name": "foo", "origin": "unresolved", "candidates": ["r"], "unknown": ["r"]},
+            {"kind": "column", "name": "foo", "origin": "unresolved", "candidates": ["r"], "unknown": ["r"],
+             "reason": "columns of r are unknown"},
             hover(unknown, content, "foo"),
         )
         ambiguous, content = self.sql("SELECT customer_id FROM source.orders o JOIN source.customers c ON o.customer_id = c.customer_id")
         self.assertEqual(
-            {"kind": "column", "name": "customer_id", "origin": "ambiguous", "candidates": ["source.orders", "source.customers"]},
+            {"kind": "column", "name": "customer_id", "origin": "ambiguous", "candidates": ["source.orders", "source.customers"],
+             "reason": "ambiguous: source.orders or source.customers"},
             hover(ambiguous, content, "customer_id"),
         )
         missing, content = self.sql("SELECT nope FROM source.orders")
         self.assertEqual(["unknown-column"], [item["code"] for item in missing["diagnostics"]])
         self.assertEqual(
-            {"kind": "column", "name": "nope", "origin": "unresolved", "candidates": ["source.orders"]},
+            {"kind": "column", "name": "nope", "origin": "unresolved", "candidates": ["source.orders"],
+             "reason": "not found in source.orders"},
             hover(missing, content, "nope"),
         )
         reused, content = self.sql("SELECT amount * 2 AS doubled FROM source.orders WHERE doubled > 1")
@@ -891,7 +948,7 @@ class SymbolTests(unittest.TestCase):
             "SELECT d.total FROM (SELECT customer_id, sum(amount) AS total FROM source.orders GROUP BY ALL) d"
         )
         self.assertEqual(
-            {"kind": "column", "name": "total", "owner": "d", "origin": "inferred", "type": "BIGINT"},
+            {"kind": "column", "name": "total", "owner": "d", "origin": "inferred", "type": "BIGINT", "range": {"start": {"line": 6, "character": 58}, "end": {"line": 6, "character": 63}}},
             hover(result, content, "d.total", 0, 2),
         )
         self.assertEqual("the subquery", hover(result, content, ") d", 0, 2)["of"])
@@ -907,7 +964,7 @@ class SymbolTests(unittest.TestCase):
             "SELECT u.amount FROM u"
         )
         self.assertEqual(
-            {"kind": "column", "name": "amount", "owner": "u", "origin": "inferred", "type": "integer"},
+            {"kind": "column", "name": "amount", "owner": "u", "origin": "inferred", "type": "integer", "range": {"start": {"line": 6, "character": 30}, "end": {"line": 6, "character": 36}}},
             hover(union, content, "u.amount", 0, 2),
         )
         by_name, content = self.sql(
@@ -932,24 +989,28 @@ class SymbolTests(unittest.TestCase):
         self.assertNotIn("type", hover(result, content, "doubled"))
         logged, content = self.sql("SELECT l.event_id FROM source.logged l", ("source.logged",))
         self.assertEqual(
-            {"kind": "column", "name": "event_id", "owner": "source.logged", "origin": "last_run", "type": "BIGINT"},
+            {"kind": "column", "name": "event_id", "owner": "source.logged", "origin": "last_run", "type": "BIGINT",
+             "reason": "known from last run only"},
             hover(logged, content, "event_id"),
         )
         partial, content = self.sql("SELECT p.id, p.extra FROM source.partial p", ("source.partial",))
         # Declared wins; the last-run type is added only when it differs (string and VARCHAR do not).
         self.assertEqual(
-            {"kind": "column", "name": "id", "owner": "source.partial", "origin": "declared", "type": "string"},
+            {"kind": "column", "name": "id", "owner": "source.partial", "origin": "declared", "type": "string",
+             "path": "seeknal/sources/partial.yml", "range": {"start": {"line": 5, "character": 2}, "end": {"line": 5, "character": 4}}},
             hover(partial, content, "p.id", 0, 2),
         )
         self.assertEqual(("last_run", "BIGINT"), (hover(partial, content, "extra")["origin"], hover(partial, content, "extra")["type"]))
         inferred, content = self.sql("SELECT l.lifetime_value, l.customer_id FROM transform.customer_ltv l", ("transform.customer_ltv",))
         self.assertEqual(
-            {"kind": "column", "name": "lifetime_value", "owner": "transform.customer_ltv", "origin": "inferred", "type": "BIGINT"},
+            {"kind": "column", "name": "lifetime_value", "owner": "transform.customer_ltv", "origin": "inferred", "type": "BIGINT",
+             "path": "seeknal/transforms/customer_ltv.yml", "range": {"start": {"line": 8, "character": 19}, "end": {"line": 8, "character": 33}}},
             hover(inferred, content, "lifetime_value"),
         )
         self.assertEqual("string", hover(inferred, content, "customer_id")["type"])
         self.assertEqual(
-            {"kind": "node", "name": "transform.customer_ltv", "file": "seeknal/transforms/customer_ltv.yml", "columns": 5, "origin": "inferred"},
+            {"kind": "node", "name": "transform.customer_ltv", "file": "seeknal/transforms/customer_ltv.yml", "columns": 5, "origin": "inferred",
+             "path": "seeknal/transforms/customer_ltv.yml", "range": {"start": {"line": 1, "character": 6}, "end": {"line": 1, "character": 18}}},
             hover(inferred, content, "transform.customer_ltv", 1),
         )
 
@@ -1068,7 +1129,7 @@ class HoverAcceptanceTests(unittest.TestCase):
             before = tree_state(project)
             self.assertEqual(
                 {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared",
-                 "type": "integer", "last_run_type": "BIGINT"},
+                 "type": "integer", "last_run_type": "BIGINT", "path": "seeknal/sources/orders.yml", "range": {"start": {"line": 10, "character": 2}, "end": {"line": 10, "character": 8}}},
                 self.amount(project),
             )
             self.assertEqual(before, tree_state(project))
@@ -1087,9 +1148,289 @@ class HoverAcceptanceTests(unittest.TestCase):
     def test_without_last_run_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(
-                {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer"},
+                {"kind": "column", "name": "amount", "owner": "source.orders", "origin": "declared", "type": "integer",
+                 "path": "seeknal/sources/orders.yml", "range": {"start": {"line": 10, "character": 2}, "end": {"line": 10, "character": 8}}},
                 self.amount(copy_demo(Path(temporary))),
             )
+
+
+def at(line: int, start: int, end: int) -> dict:
+    return {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}}
+
+
+class DefinitionTests(unittest.TestCase):
+    """M4.2: where each symbol is defined, in this buffer or in another project file."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.project = copy_demo(Path(cls.temporary.name))
+        files = {
+            "sources/listed.yml": "kind: source\nname: listed\nsource: csv\ntable: data/l.csv\n"
+                                  "columns:\n  - name: id\n    dtype: string\n  - total\n",
+            # Non-BMP characters before the definitions on the same line shift UTF-16 columns.
+            "sources/wide.yml": "kind: source\nname: wide\nsource: csv\ntable: data/w.csv\n"
+                                'columns: {"😀": {dtype: string}, amount: {dtype: integer}}\n',
+            "transforms/wide_sql.yml": "kind: transform\nname: wide_sql\ninputs:\n  - ref: source.orders\n"
+                                       "transform: SELECT '😀' AS e, amount AS total, status FROM source.orders\n",
+            "transforms/starred.yml": "kind: transform\nname: starred\ninputs:\n  - ref: source.orders\n"
+                                      "transform: SELECT * FROM source.orders\n",
+            "transforms/folded.yml": "kind: transform\nname: folded\ninputs:\n  - ref: source.orders\n"
+                                     "transform: >\n  SELECT amount AS total\n  FROM source.orders\n",
+            # Indexed, but not composed for definitions: aliases expanding past YAML_NODE_LIMIT.
+            # Only its definitions are lost. (Deeper nesting than YAML_FLOW_DEPTH is not even
+            # indexed; see BridgeTests.test_deep_flow_nesting_is_not_parsed.)
+            "sources/bomb.yml": "kind: source\nname: bomb\nsource: csv\ntable: data/b.csv\ncolumns:\n  amount: {dtype: integer}\n"
+                                "params:\n  a: &a [" + ", ".join(["x"] * 10) + "]\n"
+                                + "".join(f"  {name}: &{name} [" + ", ".join([f"*{previous}"] * 10) + "]\n"
+                                          for previous, name in zip("abcd", "bcde")),
+            # YAML also breaks lines at U+0085 and U+2028; the editor does not. (/api/file turns
+            # the lone \r into a line break, so the editor does see that one.)
+            "sources/breaks.yml": 'kind: source\ndescription: "a\u2028b\x85c\rd"\nname: breaks\nsource: csv\n'
+                                  "table: data/b.csv\ncolumns:\n  amount: {dtype: integer}\n",
+            # A BOM (kept by /api/file, skipped by libyaml's marks) and old-Mac \r line ends.
+            "sources/bom.yml": "\ufeffkind: source\nname: bom\nsource: csv\ntable: data/b.csv\ncolumns:\n  ba: {dtype: string}\n",
+            "sources/cr.yml": "kind: source\rname: cr\rsource: csv\rtable: data/c.csv\rcolumns:\r  ca: {dtype: string}\r",
+            "transforms/cr_sql.yml": "kind: transform\r\nname: cr_sql\r\ninputs:\r\n  - ref: source.orders\r\n"
+                                     "transform: |\r\n  SELECT amount AS total\r\n  FROM source.orders\r\n",
+            "transforms/breaks_sql.yml": 'kind: transform\nname: breaks_sql\ndescription: "a\u2028b"\n'
+                                         "inputs:\n  - ref: source.orders\ntransform: |\n  SELECT amount AS total\n  FROM source.orders\n",
+            "pipelines/typed.py": "from seeknal.pipeline import source\n\n\n"
+                                  "@source(name='typed', columns={'😀': 'string', 'id': 'string'})\n"
+                                  "def typed(ctx):\n    return None\n",
+        }
+        for relative, content in files.items():
+            (cls.project / "seeknal" / relative).parent.mkdir(parents=True, exist_ok=True)
+            (cls.project / "seeknal" / relative).write_bytes(content.encode("utf-8"))
+        # Links to node files outside the project: neither a linked file nor a linked folder is read.
+        outside = Path(cls.temporary.name) / "outside"
+        outside.mkdir()
+        (outside / "linked.yml").write_text("kind: source\nname: linked\nsource: csv\ntable: data/x.csv\n")
+        (cls.project / "seeknal" / "sources" / "linked.yml").symlink_to(outside / "linked.yml")
+        (cls.project / "seeknal" / "folder").symlink_to(outside, target_is_directory=True)
+        import pyarrow as arrow
+        import pyarrow.parquet as parquet
+
+        output = cls.project / "target" / "intermediate"
+        output.mkdir(parents=True)
+        # Declared order_id and amount were re-run; declared status was not; `late` is not declared.
+        parquet.write_table(arrow.table({"order_id": ["o"], "amount": [1], "late": [1]}), output / "source_orders.parquet")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def setUp(self):
+        studio_lint.DEFINITION_CACHE.clear()
+
+    def sql(self, sql: str, inputs: tuple[str, ...] = ("source.orders", "source.customers")) -> tuple[dict, str]:
+        header = "kind: transform\nname: x\ninputs:\n" + "".join(f"  - ref: {ref}\n" for ref in inputs)
+        content = header + "transform: |\n" + "".join(f"  {line}\n" for line in sql.split("\n"))
+        return studio_lint.lint(self.project, "seeknal/transforms/x.yml", content), content
+
+    def definition(self, result: dict, content: str, needle: str, occurrence: int = 0, offset: int = 0) -> tuple:
+        target = hover(result, content, needle, occurrence, offset)
+        self.assertIsNotNone(target, needle)
+        return target.get("path"), target.get("range"), target.get("reason")
+
+    def test_refs_go_to_the_node_name_line(self):
+        result, content = self.sql(
+            "SELECT 1 FROM source.orders JOIN ref('source.customers') ON true JOIN source_orders ON true"
+        )
+        orders = ("seeknal/sources/orders.yml", at(1, 6, 12), None)
+        self.assertEqual(orders, self.definition(result, content, "source.orders"))  # inputs entry
+        self.assertEqual(orders, self.definition(result, content, "source.orders", 1))  # kind.name table
+        self.assertEqual(orders, self.definition(result, content, "source_orders"))  # kind_name table
+        self.assertEqual(("seeknal/sources/customers.yml", at(1, 6, 15), None),
+                         self.definition(result, content, "ref('source.customers')", 0, 2))
+        python, content = self.sql("SELECT t.id FROM source.typed t", ("source.typed",))
+        # Python nodes: the decorator name, and the literal `columns={...}` key (after a non-BMP key).
+        self.assertEqual(("seeknal/pipelines/typed.py", at(3, 1, 7), None), self.definition(python, content, "source.typed"))
+        self.assertEqual(("seeknal/pipelines/typed.py", at(3, 47, 51), None), self.definition(python, content, "t.id", 0, 2))
+
+    def test_declared_columns_go_to_their_key(self):
+        result, content = self.sql(
+            "SELECT o.amount, l.id, l.total, w.amount FROM source.orders o, source.listed l, source.wide w",
+            ("source.orders", "source.listed", "source.wide"),
+        )
+        self.assertEqual([], result["diagnostics"])
+        # Declared wins over the last run that source.orders has.
+        self.assertEqual(("seeknal/sources/orders.yml", at(10, 2, 8), None), self.definition(result, content, "o.amount", 0, 2))
+        self.assertEqual(("seeknal/sources/listed.yml", at(5, 10, 12), None), self.definition(result, content, "l.id", 0, 2))
+        self.assertEqual(("seeknal/sources/listed.yml", at(7, 4, 9), None), self.definition(result, content, "l.total", 0, 2))
+        self.assertEqual(("seeknal/sources/wide.yml", at(4, 33, 39), None), self.definition(result, content, "w.amount", 0, 2))
+        # Columns only the last run has get no definition.
+        late, content = self.sql("SELECT late FROM source.orders", ("source.orders",))
+        self.assertEqual((None, None, "known from last run only"), self.definition(late, content, "late"))
+        # Declared wins: a declared column the last run lacks still goes to its key, and its
+        # diagnostic says it is declared but not in the last run.
+        status, content = self.sql("SELECT o.status FROM source.orders o", ("source.orders",))
+        self.assertEqual(("seeknal/sources/orders.yml", at(12, 2, 8), None), self.definition(status, content, "o.status", 0, 2))
+        self.assertEqual(("unresolved", "source.orders"), (hover(status, content, "o.status", 0, 2)["origin"], hover(status, content, "o.status", 0, 2)["owner"]))
+        self.assertEqual(["Column 'status' is declared but not in the last run output of source.orders"],
+                         [item["message"] for item in status["diagnostics"]])
+
+    def test_definition_cache(self):
+        orders = self.project / "seeknal" / "sources" / "orders.yml"
+        first, read = studio_lint.read_node_file(self.project, "seeknal/sources/orders.yml")
+        self.assertGreater(read, 0)
+        again, read = studio_lint.read_node_file(self.project, "seeknal/sources/orders.yml")
+        self.assertIs(first, again)  # a real hit: nothing read, the same positions
+        self.assertEqual(0, read)
+        original, info = orders.read_text(), orders.stat()
+        try:
+            # Same size and, restored with utime, the same mtime: the inode change time still differs.
+            orders.write_text(original.replace("amount:", "XXXXXX:").replace("status:", "amount:").replace("XXXXXX:", "status:"))
+            os.utime(orders, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertEqual((info.st_size, info.st_mtime_ns), (orders.stat().st_size, orders.stat().st_mtime_ns))
+            edited, read = studio_lint.read_node_file(self.project, "seeknal/sources/orders.yml")
+            self.assertIsNot(first, edited)
+            self.assertGreater(read, 0)
+            self.assertEqual((at(10, 2, 8), at(12, 2, 8)), (first.columns["amount"], edited.columns["amount"]))
+            # An edit that moves a line is seen by the next lint.
+            orders.write_text("# moved\n" + original)
+            moved, content = self.sql("SELECT amount FROM source.orders", ("source.orders",))
+            self.assertEqual(("seeknal/sources/orders.yml", at(11, 2, 8), None), self.definition(moved, content, "amount"))
+        finally:
+            orders.write_text(original)
+        original_limit = studio_lint.DEFINITION_CACHE_LIMIT
+        studio_lint.DEFINITION_CACHE_LIMIT = 2
+        try:
+            for path in ("seeknal/sources/orders.yml", "seeknal/sources/customers.yml", "seeknal/sources/listed.yml"):
+                studio_lint.read_node_file(self.project, path)
+            studio_lint.read_node_file(self.project, "seeknal/sources/customers.yml")  # recently used: kept
+            studio_lint.read_node_file(self.project, "seeknal/sources/wide.yml")
+        finally:
+            studio_lint.DEFINITION_CACHE_LIMIT = original_limit
+        self.assertEqual(["seeknal/sources/customers.yml", "seeknal/sources/wide.yml"], [key[1] for key in studio_lint.DEFINITION_CACHE])
+
+    def test_upstream_sql_columns_go_to_their_select_item(self):
+        result, content = self.sql(
+            "SELECT w.total, w.status, s.amount, f.total FROM transform.wide_sql w, transform.starred s, transform.folded f",
+            ("transform.wide_sql", "transform.starred", "transform.folded"),
+        )
+        # In a single-line SQL after a non-BMP character: `total` (an alias) and `status` (a column).
+        self.assertEqual(("seeknal/transforms/wide_sql.yml", at(4, 39, 44), None), self.definition(result, content, "w.total", 0, 2))
+        self.assertEqual(("seeknal/transforms/wide_sql.yml", at(4, 46, 52), None), self.definition(result, content, "w.status", 0, 2))
+        self.assertEqual((None, None, "selected with * in transform.starred"), self.definition(result, content, "s.amount", 0, 2))
+        # Folded SQL does not map 1:1 onto the file: no inexact range.
+        self.assertEqual((None, None, "no exact position in seeknal/transforms/folded.yml"),
+                         self.definition(result, content, "f.total", 0, 2))
+        demo, content = self.sql("SELECT customer_id FROM transform.clean_orders", ("transform.clean_orders",))
+        self.assertEqual(("seeknal/transforms/clean_orders.yml", at(6, 6, 17), None), self.definition(demo, content, "customer_id"))
+
+    def test_in_buffer_definitions(self):
+        result, content = self.sql(
+            "WITH paid AS (SELECT amount AS paid_amount FROM source.orders)\n"
+            "SELECT p.paid_amount, i.amount FROM paid p JOIN input_0 i ON true JOIN __THIS__ ON true",
+            ("source.orders",),
+        )
+        self.assertEqual((None, at(5, 7, 11), None), self.definition(result, content, "FROM paid p", 0, 5))  # CTE
+        self.assertEqual((None, at(6, 43, 44), None), self.definition(result, content, "p.paid"))  # alias
+        self.assertEqual((None, at(5, 33, 44), None), self.definition(result, content, "p.paid_amount", 0, 2))  # CTE item
+        self.assertEqual((None, at(3, 4, 22), None), self.definition(result, content, "input_0"))  # its inputs entry
+        self.assertEqual((None, at(3, 4, 22), None), self.definition(result, content, "__THIS__"))
+        mapping = "kind: transform\nname: x\ninputs:\n  o: ref:source.orders\ntransform: SELECT 1 FROM $o\n"
+        self.assertEqual((None, at(3, 2, 3), None), self.definition(studio_lint.lint(self.project, "seeknal/transforms/x.yml", mapping), mapping, "$o"))
+
+    def test_ambiguous_and_unresolved_columns_have_reasons(self):
+        result, content = self.sql("SELECT id, nope FROM source.listed l JOIN source.typed t ON true", ("source.listed", "source.typed"))
+        self.assertEqual((None, None, "ambiguous: source.listed or source.typed"), self.definition(result, content, "id"))
+        self.assertEqual((None, None, "not found in source.listed or source.typed"), self.definition(result, content, "nope"))
+
+    def test_an_unreadable_upstream_file_loses_only_its_definitions(self):
+        for node in ("bomb",):
+            with self.subTest(node):
+                sql = f"SELECT d.amount, d.amout, o.amount FROM source.{node} d, source.orders o"
+                result, content = self.sql(sql, (f"source.{node}", "source.orders"))
+                self.assertEqual(["unknown-column"], [item["code"] for item in result["diagnostics"]])
+                self.assertEqual(f"source.{node}", hover(result, content, "d.amount", 0, 2)["owner"])
+                unreadable = (None, None, f"seeknal/sources/{node}.yml could not be read")
+                self.assertEqual(unreadable, self.definition(result, content, "d.amount", 0, 2))
+                self.assertEqual(unreadable, self.definition(result, content, f"source.{node}"))
+                self.assertEqual(("seeknal/sources/orders.yml", at(10, 2, 8), None), self.definition(result, content, "o.amount", 0, 2))
+                # The same lint with a readable file gives the same diagnostics.
+                path = self.project / "seeknal" / "sources" / f"{node}.yml"
+                original = path.read_text()
+                try:
+                    path.write_text(original.split("params:")[0])
+                    readable, _ = self.sql(sql, (f"source.{node}", "source.orders"))
+                finally:
+                    path.write_text(original)
+                self.assertEqual(readable["diagnostics"], result["diagnostics"])
+                self.assertEqual(("seeknal/sources/" + f"{node}.yml", at(5, 2, 8), None), self.definition(readable, content, "d.amount", 0, 2))
+        # Paths outside seeknal/ or not .yml, and linked files or folders, are never read.
+        for path in ("seeknal/../seeknal_project.yml", "target/x.yml", "seeknal/sources/orders.yaml", ".seeknal/drafts/a.yml",
+                     "seeknal/sources/linked.yml", "seeknal/folder/linked.yml"):
+            self.assertEqual((None, 0), studio_lint.read_node_file(self.project, path), path)
+        linked, content = self.sql("SELECT 1 FROM source.linked", ("source.linked",))
+        self.assertEqual(["unknown-node", "unknown-table"], [item["code"] for item in linked["diagnostics"]])  # never indexed
+
+    def test_line_breaks_yaml_counts_but_the_editor_does_not(self):
+        result, content = self.sql("SELECT b.amount, s.total FROM source.breaks b, transform.breaks_sql s",
+                                   ("source.breaks", "transform.breaks_sql"))
+        self.assertEqual(("seeknal/sources/breaks.yml", at(3, 6, 12), None), self.definition(result, content, "source.breaks"))
+        self.assertEqual(("seeknal/sources/breaks.yml", at(7, 2, 8), None), self.definition(result, content, "b.amount", 0, 2))
+        self.assertEqual(("seeknal/transforms/breaks_sql.yml", at(6, 19, 24), None), self.definition(result, content, "s.total", 0, 2))
+
+    def test_bom_and_carriage_returns_follow_the_served_text(self):
+        result, content = self.sql("SELECT b.ba, c.ca, s.total FROM source.bom b, source.cr c, transform.cr_sql s",
+                                   ("source.bom", "source.cr", "transform.cr_sql"))
+        self.assertEqual([], result["diagnostics"])
+        # Positions in the text /api/file serves: the BOM is the first character of line 0.
+        self.assertEqual(("seeknal/sources/bom.yml", at(1, 6, 9), None), self.definition(result, content, "source.bom"))
+        self.assertEqual(("seeknal/sources/bom.yml", at(5, 2, 4), None), self.definition(result, content, "b.ba", 0, 2))
+        self.assertEqual(("seeknal/sources/cr.yml", at(1, 6, 8), None), self.definition(result, content, "source.cr"))
+        self.assertEqual(("seeknal/sources/cr.yml", at(5, 2, 4), None), self.definition(result, content, "c.ca", 0, 2))
+        self.assertEqual(("seeknal/transforms/cr_sql.yml", at(5, 19, 24), None), self.definition(result, content, "s.total", 0, 2))
+
+    def test_renamed_columns_go_to_the_column_list(self):
+        result, content = self.sql(
+            "WITH r(n) AS (SELECT amount FROM source.orders)\nSELECT r.n, d.m FROM r, (SELECT amount FROM source.orders) AS d(m)",
+            ("source.orders",),
+        )
+        self.assertEqual((None, at(5, 9, 10), None), self.definition(result, content, "r.n", 0, 2))
+        self.assertEqual((None, at(6, 66, 67), None), self.definition(result, content, "d.m", 0, 2))
+        self.assertEqual("integer", hover(result, content, "r.n", 0, 2)["type"])  # the type still passes through
+
+    def test_definition_lookups_have_a_time_and_byte_budget(self):
+        sql = "SELECT o.amount, c.segment, o.amout FROM source.orders o, source.customers c"
+        full, content = self.sql(sql)
+        for name, value, read in (("DEFINITION_BUDGET", 0, 0), ("DEFINITION_BYTES", 1, 1)):
+            with self.subTest(name):
+                studio_lint.DEFINITION_CACHE.clear()
+                original = getattr(studio_lint, name)
+                setattr(studio_lint, name, value)
+                try:
+                    result, _ = self.sql(sql)
+                finally:
+                    setattr(studio_lint, name, original)
+                self.assertEqual(full["diagnostics"], result["diagnostics"])
+                self.assertEqual(read, sum("path" in target for target in result["targets"] if target["kind"] == "node"))
+                self.assertIn("source.customers is not looked up (lookup budget spent)",
+                              [target.get("reason") for target in result["targets"]])
+                self.assertIn({"code": "definitions", "reason": "lookup budget spent; the rest have no definition"}, result["skipped"])
+
+    def test_at_most_fifty_files_are_read(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = copy_demo(Path(temporary))
+            for number in range(55):
+                (project / "seeknal" / "sources" / f"s{number:02}.yml").write_text(
+                    f"kind: source\nname: s{number:02}\nsource: csv\ntable: data/s.csv\n"
+                )
+            content = "kind: transform\nname: x\ninputs:\n" + "".join(f"  - ref: source.s{number:02}\n" for number in range(55))
+            original = studio_lint.DEFINITION_BUDGET
+            studio_lint.DEFINITION_BUDGET = 60  # only the file cap is tested; a loaded machine must not hit the time budget
+            try:
+                result = studio_lint.lint(project, "seeknal/transforms/x.yml", content)
+            finally:
+                studio_lint.DEFINITION_BUDGET = original
+        self.assertEqual([], result["diagnostics"])
+        nodes = [target for target in result["targets"] if target["kind"] == "node"]
+        self.assertEqual(55, len(nodes))
+        self.assertEqual(50, sum("path" in target for target in nodes))
+        self.assertEqual(["source.s50 is not looked up (more than 50 files)"], [target["reason"] for target in nodes if "path" not in target][:1])
+        self.assertIn("definitions", [item["code"] for item in result["skipped"]])
 
 
 class BridgeTests(unittest.TestCase):
@@ -1120,6 +1461,36 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([], self.bridge("seeknal/pipelines/evil.py", node.read_text())["diagnostics"])
         self.assertFalse(marker.exists())
         self.assertEqual(before, tree_state(self.project))
+
+    def test_deep_flow_nesting_is_not_parsed(self):
+        # libyaml is quadratic on deep [ / { nesting and crashes the process from about 60,000
+        # levels, so the lint runs in the bridge subprocess: a crash fails this test, not the run.
+        deep = "[" * 70_000 + "]" * 70_000
+        (self.project / "seeknal" / "sources" / "deep.yml").write_text(
+            f"kind: source\nname: deep\nsource: csv\ntable: data/d.csv\nparams: {deep}\n"
+        )
+        content = (self.project / CLEAN_ORDERS).read_text().replace("  - ref: source.customers\n", "  - ref: source.deep\n")
+        started = time.perf_counter()
+        result = self.bridge(CLEAN_ORDERS, content)
+        # The deep file is skipped like an unreadable one: the index is incomplete, so its node is
+        # unknown with a warning, while every other check still runs (source.customers is joined
+        # but no longer listed in inputs).
+        self.assertEqual([(2, "unknown-node"), (2, "not-in-inputs")],
+                         [(item["severity"], item["code"]) for item in result["diagnostics"]])
+        # The message names the skipped file, so the node is not just "unknown".
+        self.assertTrue(result["diagnostics"][0]["message"].startswith(
+            "Unknown node 'source.deep' in inputs (seeknal/sources/deep.yml was not indexed: "
+            f"nesting deeper than {studio_lint.YAML_FLOW_DEPTH} levels)"), result["diagnostics"][0]["message"])
+        self.assertEqual("source.orders", hover(result, content, "o.amount", 0, 2)["owner"])
+        # As the buffer: one diagnostic at the bracket past the limit, nothing parsed.
+        buffer = f"kind: source\nname: deep\nsource: csv\ntable: data/d.csv\nparams: {deep}\n"
+        result = self.bridge("seeknal/sources/deep.yml", buffer)
+        self.assertEqual(
+            [(2, "yaml-too-deep", 4, 8 + studio_lint.YAML_FLOW_DEPTH, 4, 9 + studio_lint.YAML_FLOW_DEPTH)], brief(result),
+        )
+        self.assertEqual(f"YAML nesting deeper than {studio_lint.YAML_FLOW_DEPTH} levels is not checked",
+                         result["diagnostics"][0]["message"])
+        self.assertLess(time.perf_counter() - started, 10)
 
     def test_bridge_lint_latency(self):
         content = (self.project / CLEAN_ORDERS).read_text()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import collections
 import difflib
 import gc
 import hashlib
@@ -40,6 +41,11 @@ MAX_SYMBOLS = 2_000
 MAX_TARGETS = 500
 ANNOTATE_BUDGET = 0.010  # seconds of sqlglot type annotation per lint
 ANNOTATE_NODE_LIMIT = 2_000  # larger statements are not annotated (about 10 ms of annotate_types)
+DEFINITION_FILES = 50  # upstream node files read per lint to locate definitions
+DEFINITION_BUDGET = 0.050  # seconds of upstream file reading per lint; none starts past it
+DEFINITION_BYTES = 2_000_000  # bytes of upstream files read per lint
+DEFINITION_CACHE_LIMIT = 500  # files whose definition positions are kept in the process
+YAML_FLOW_DEPTH = 500  # deeper [ / { nesting is never parsed (libyaml is quadratic, then crashes)
 
 # Copy of seeknal.workflow.validators.SCHEMAS (Seeknal is not imported here;
 # tests/test_diagnostics.py keeps the copy in step with the installed SDK).
@@ -97,6 +103,8 @@ COMMON_KEYS = {
 }
 PYTHON_DECORATORS = {"source", "transform", "feature_group", "second_order_aggregation"}
 # Same pattern as Seeknal's TransformExecutor._REF_PATTERN.
+# A top-level `kind:` or `name:` line with a plain or quoted single-word value.
+TOP_LEVEL_FIELD = re.compile(r"""^(kind|name):[ \t]+(['"]?)([\w.-]+)\2[ \t]*(?:#.*)?$""", re.MULTILINE)
 REF_PATTERN = re.compile(r"""ref\(\s*['"]([^'"]+)['"]\s*\)""")
 INPUT_ALIAS = re.compile(r"input_(\d+)", re.IGNORECASE)
 DUCKDB_NEAR = re.compile(r'at or near "(.*)"$')
@@ -149,6 +157,8 @@ class ProjectIndex:
         # node id -> {"kind", "columns" (declared names or None), "types", "sql", "inputs", "path"}
         self.meta: dict[str, dict] = {}
         self.incomplete = False
+        # (kind or None, lowercased name) -> (path, why it was not indexed), for reasons worth naming
+        self.skipped: dict[tuple[str | None, str], tuple[str, str]] = {}
         digest = hashlib.sha256()
         root = project / "seeknal"
         files = []
@@ -189,6 +199,16 @@ class ProjectIndex:
         self.by_lower = {node.lower(): node for node in self.nodes}
 
     def _add_yaml(self, text: str, path: str) -> None:
+        if flow_too_deep(text) is not None:
+            self.incomplete = True  # skipped like an unreadable file: libyaml would hang or crash on it
+            # Its node id from the top-level kind: / name: lines (never parsed); the stem when unnamed.
+            found = {}
+            for key, _, value in TOP_LEVEL_FIELD.findall(text):
+                found.setdefault(key, value)
+            kind = found.get("kind") if found.get("kind") in SCHEMAS else None
+            name = found.get("name") or Path(path).stem
+            self.skipped.setdefault((kind, name.lower()), (path, f"nesting deeper than {YAML_FLOW_DEPTH} levels"))
+            return
         try:
             data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         except yaml.YAMLError:
@@ -213,6 +233,7 @@ class ProjectIndex:
         except (SyntaxError, ValueError, RecursionError):
             self.incomplete = True
             return
+        lines = None
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -226,14 +247,38 @@ class ProjectIndex:
                 if name is None:
                     self.incomplete = True
                 else:
+                    lines = lines or text.split("\n")
                     self.nodes.add(f"{kind}.{name}")
                     self.meta[f"{kind}.{name}"] = {
                         "kind": kind, "columns": decorator_columns(call), "types": decorator_types(call),
                         "sql": None, "inputs": None, "path": path,
+                        # Definitions: the decorator name, and each literal `columns={...}` key.
+                        "definition": python_range(lines, target),
+                        "column_definitions": {
+                            key.value.lower(): python_range(lines, key)
+                            for keyword in (call.keywords if call else []) if keyword.arg == "columns"
+                            and isinstance(keyword.value, ast.Dict)
+                            for key in reversed(keyword.value.keys)
+                            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                        },
                     }
 
     def resolve(self, name: str) -> str | None:
         return self.by_lower.get(name.lower())
+
+    def not_indexed(self, name: str) -> str:
+        """Why a node (kind.name, or the kind_name table form) may be unknown: the
+        index skipped the file declaring it (or, when unnamed, named after it)."""
+        if not self.skipped:
+            return ""
+        kind, _, bare = name.lower().partition(".")
+        if not bare:
+            kind = next((item for item in sorted(SCHEMAS, key=len, reverse=True) if kind.startswith(f"{item}_")), None)
+            if kind is None:
+                return ""
+            bare = name.lower()[len(kind) + 1:]
+        found = self.skipped.get((kind, bare)) or self.skipped.get((None, bare))
+        return f" ({found[0]} was not indexed: {found[1]})" if found else ""
 
     def suggest(self, name: str, extra: tuple[str, ...] = ()) -> list[str]:
         lowered = name.lower()
@@ -302,6 +347,20 @@ def decorator_name(call: ast.Call | None, function_name: str, kind: str) -> str 
     return None if kind in {"source", "second_order_aggregation"} else function_name
 
 
+def python_range(lines: list[str], node: ast.AST) -> dict | None:
+    """UTF-16 LSP range of a one-line ast node (ast columns are UTF-8 byte offsets)."""
+    line = node.lineno - 1
+    if node.end_lineno != node.lineno or not 0 <= line < len(lines):
+        return None
+    encoded = lines[line].encode("utf-8")
+
+    def column(offset: int) -> int:
+        return len(encoded[:offset].decode("utf-8", errors="ignore").encode("utf-16-le")) // 2
+
+    return {"start": {"line": line, "character": column(node.col_offset)},
+            "end": {"line": line, "character": column(node.end_col_offset)}}
+
+
 def lint(project: Path, relative: str, content: str) -> dict:
     lines = content.split("\n")
     symbols = Symbols()
@@ -335,7 +394,10 @@ def lint(project: Path, relative: str, content: str) -> dict:
 
 class Symbols:
     """Hover targets and the buffer ranges that name them. Targets are shared,
-    so repeated references do not repeat them; only exact ranges are kept."""
+    so repeated references do not repeat them; only exact ranges are kept.
+    A target's definition is its "range": in this buffer, or with "path" in that
+    project file (already in that file's UTF-16 units); without one, "reason"
+    may say why."""
 
     def __init__(self) -> None:
         self.targets: list[dict] = []
@@ -372,12 +434,14 @@ class Symbols:
                 key: [clip(value) for value in values[:10]] if isinstance(values, list) else
                 values if isinstance(values, int) else clip(values)
                 for key, values in target.items() if key != "range" and not (
-                    (key in {"file", "node"} or (key == "name" and target.get("kind") == "node"))
+                    (key in {"file", "node", "path"} or (key == "name" and target.get("kind") == "node"))
                     and len(values) > PATH_LIMIT
                 )
             }
-            if "range" in target:
+            if "range" in target and "path" not in target:
                 item["range"] = convert(*target["range"])
+            elif "range" in target and "path" in item:  # a range without its path would point into this buffer
+                item["range"] = target["range"]
             targets.append(item)
         symbols = []
         for start, end, index in self.items:
@@ -441,6 +505,21 @@ def is_node_file(relative: str) -> bool:
     )
 
 
+def flow_too_deep(text: str) -> int | None:
+    """Offset of the first [ or { nested deeper than YAML_FLOW_DEPTH, else None.
+    libyaml is quadratic in that depth and crashes the process from about 60,000
+    levels, so such text is never parsed. Linear; brackets in quotes and comments
+    count too, which can only skip a file, never parse a deep one."""
+    if text.count("[") + text.count("{") <= YAML_FLOW_DEPTH:
+        return None
+    depth = 0
+    for match in re.finditer(r"[\[{\]}]", text):
+        depth = depth + 1 if match.group() in "[{" else max(depth - 1, 0)
+        if depth > YAML_FLOW_DEPTH:
+            return match.start()
+    return None
+
+
 def expanded_size(root: yaml.Node, limit: int) -> int | None:
     """Node count with aliases expanded, capped just above limit, so alias
     bombs are detected without being expanded. None for a recursive alias.
@@ -471,6 +550,15 @@ def expanded_size(root: yaml.Node, limit: int) -> int | None:
 def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> dict:
     lines = content.split("\n")
     result = {"diagnostics": [], "skipped": [], "index_rev": None}
+    deep = flow_too_deep(content)
+    if deep is not None:
+        line = content.count("\n", 0, deep)
+        character = deep - (content.rfind("\n", 0, deep) + 1)
+        result["diagnostics"].append(diagnostic(
+            (line, character), (line, character + 1), WARNING, "yaml-too-deep",
+            f"YAML nesting deeper than {YAML_FLOW_DEPTH} levels is not checked",
+        ))
+        return result
     loader = yaml.SafeLoader(content)
     try:
         root = loader.get_single_node()
@@ -521,7 +609,7 @@ def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> d
             suggestions = index.suggest(ref)
             result["diagnostics"].append(diagnostic(
                 *node_range(node), severity, "unknown-node",
-                did_you_mean(f"Unknown node '{clip(ref)}' in inputs", suggestions), suggestions,
+                did_you_mean(f"Unknown node '{clip(ref)}' in inputs{index.not_indexed(ref)}", suggestions), suggestions,
             ))
     if sql_entry is not None:
         label = f"{data['kind']}.{data['name']}" if isinstance(data.get("name"), str) else "this node"
@@ -532,6 +620,10 @@ def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> d
         resolved = index.resolve(raw.removeprefix("ref:"))
         if resolved and node is not None:
             symbols.add(*node_range(node), schemas.node_target(resolved))
+    if schemas.files_capped:
+        result["skipped"].append({
+            "code": "definitions", "reason": f"{schemas.files_capped}; the rest have no definition",
+        })
     return result
 
 
@@ -677,16 +769,20 @@ def yaml_scalar_mapping(node: yaml.Node) -> dict | None:
     }
 
 
-def sql_origin(node: yaml.ScalarNode, lines: list[str]) -> tuple[int, int] | None:
+def sql_origin(node: yaml.ScalarNode, lines: list[str], start: tuple[int, int] | None = None,
+               end: tuple[int, int] | None = None) -> tuple[int, int] | None:
     """Buffer (line, column) where the SQL starts when it maps 1:1 onto buffer
-    text: literal blocks and single-line plain scalars. Otherwise None."""
+    text: literal blocks and single-line plain scalars. Otherwise None. `start`
+    and `end` override the node's (line, column) marks."""
     sql_lines = node.value.split("\n")
+    start = start or (node.start_mark.line, node.start_mark.column)
+    end = end or (node.end_mark.line, node.end_mark.column)
     if node.style == "|":
-        first = node.start_mark.line + 1
+        first = start[0] + 1
         body = next((line for line in lines[first:] if line.strip()), "")
         indent = len(body) - len(body.lstrip(" "))
-    elif node.style is None and node.start_mark.line == node.end_mark.line:
-        first, indent = node.start_mark.line, node.start_mark.column
+    elif not node.style and start[0] == end[0]:  # plain: None from the Python loader, "" from the C loader
+        first, indent = start
     else:
         return None
     for offset, text in enumerate(sql_lines):
@@ -951,7 +1047,7 @@ def check_ref_calls(ref_calls: list[tuple[str, int, int]], inputs: Inputs, index
             ))
         elif index.resolve(name) is None:
             suggestions = index.suggest(name)
-            message = did_you_mean(f"Unknown node '{clip(name)}' in ref(){detail}", suggestions)
+            message = did_you_mean(f"Unknown node '{clip(name)}' in ref(){detail}{index.not_indexed(name)}", suggestions)
             diagnostics.append(diagnostic(begin, finish, severity, "unknown-node", message, suggestions))
         elif f"ref:{name}" in inputs.lookup:
             # ref() matches list items verbatim, so a "ref:" prefix never resolves.
@@ -1051,7 +1147,7 @@ def check_tables(statements: list, masked_spans: list[tuple[int, int]], inputs: 
                 suggestions = index.suggest(text, (*sorted(ctes), *aliases))
                 diagnostics.append(diagnostic(
                     begin, finish, severity, "unknown-table",
-                    did_you_mean(f"Unknown table '{clip(text)}'{detail}", suggestions), suggestions,
+                    did_you_mean(f"Unknown table '{clip(text)}'{detail}{index.not_indexed(text)}", suggestions), suggestions,
                 ))
             elif node.lower() not in inputs.declared:
                 diagnostics.append(diagnostic(
@@ -1121,11 +1217,13 @@ class Schema:
     """Column names of a node or query scope ("" marks an unnamed position),
     where they came from, and whether a miss against them is certain. Each
     position also has an info dict: "origin", and where known "type",
-    "last_run_type", or "via" (the info of the column it passes through)."""
+    "last_run_type", "via" (the info of the column it passes through), "span"
+    (the SQL naming it) or "star" (expanded from *). `declared` keeps a node's
+    declared names, which a last-run schema may lack."""
 
     def __init__(self, names: list[str] | None, origin: str | None, complete: bool = False,
-                 columns: list[dict] | None = None) -> None:
-        self.names, self.origin, self.complete = names, origin, complete
+                 columns: list[dict] | None = None, declared: list[str] | None = None) -> None:
+        self.names, self.origin, self.complete, self.declared = names, origin, complete, declared
         self.columns = columns if columns is not None or names is None else [{"origin": origin} for _ in names]
 
     def usable(self) -> "Schema":
@@ -1144,6 +1242,7 @@ class Source:
         schema = schema.usable()
         self.names, self.origin, self.complete = schema.names, schema.origin, schema.complete
         self.columns = schema.columns
+        self.declared = {name.lower() for name in schema.declared or []}
         self.label, self.node, self.table = label, node, table
         self.lowered = {name.lower() for name in self.names} if self.names is not None else None
         self.info = {
@@ -1176,6 +1275,9 @@ class SchemaResolver:
         self.budget = INFER_BUDGET
         self.annotate_spent = 0.0
         self.types: dict[str, object] = {}
+        self.files: dict[str, NodeFile | None] = {}  # definition positions of the node files read so far
+        self.files_capped = ""  # why further node files are not read, once that happens
+        self.files_spent, self.files_bytes = 0.0, 0
 
     def schema(self, node: str, depth: int = 0) -> Schema:
         if node in self.memo:
@@ -1201,11 +1303,11 @@ class SchemaResolver:
                     if run_type and not self.same_type(written, run_type):
                         info["last_run_type"] = run_type
                     columns.append(info)
-                result = Schema([name for name, _ in last_run], "last_run", columns=columns)
+                result = Schema([name for name, _ in last_run], "last_run", columns=columns, declared=meta["columns"])
             else:
                 result = Schema(meta["columns"], "declared", columns=[
                     {"origin": "declared", **({"type": types[name]} if types.get(name) else {})} for name in meta["columns"]
-                ])
+                ], declared=meta["columns"])
         elif meta.get("kind") == "transform" and meta.get("sql") and self.budget > 0:
             self.budget -= 1
             self.active.add(node)
@@ -1250,7 +1352,55 @@ class SchemaResolver:
             # Declared wins, as for its columns, even when a last-run schema is read.
             declared = meta.get("columns")
             target["columns"], target["origin"] = (len(declared), "declared") if declared else (len(schema.names), schema.origin)
-        return target
+        return {**target, **self.definition(node)}
+
+    def definition(self, node: str, column: str | None = None, info: dict | None = None) -> dict:
+        """Where a node (its `name:` value or decorator) or one of its columns
+        (declared key, else its select item in the node's SQL) is defined:
+        {"path", "range"} in that file's UTF-16 units, or {"reason"}. Never raises."""
+        if column is not None and (info or {}).get("origin") not in {"declared", "inferred"}:
+            return {"reason": "known from last run only" if info else f"columns of {node} are unknown"}
+        meta = self.index.meta.get(node, {})
+        path = meta.get("path")
+        try:
+            if not path:
+                found = None
+            elif path.endswith(".py"):
+                found = meta.get("definition") if column is None else (meta.get("column_definitions") or {}).get(column.lower())
+            else:
+                file = self.node_file(path)
+                if file is None:
+                    return {"reason": f"{node} is not looked up ({self.files_capped})"
+                            if self.files_capped and path not in self.files else f"{path} could not be read"}
+                if column is None:
+                    found = file.name[1] if file.name and file.name[0] == node.partition(".")[2] else None
+                elif info["origin"] == "declared":
+                    found = file.columns.get(column.lower())
+                elif info.get("star"):
+                    return {"reason": f"selected with * in {node}"}
+                elif info.get("span") is None:
+                    found = None
+                else:
+                    found = file.sql_range(info["span"], meta.get("sql"))
+        except Exception:  # a definition is optional and never costs hover or diagnostics
+            found = None
+        return {"path": path, "range": found} if found else {"reason": f"no exact position in {path or node}"}
+
+    def node_file(self, path: str) -> "NodeFile | None":
+        """Definition positions of one indexed YAML node file, read at most once
+        per lint, within DEFINITION_FILES, DEFINITION_BUDGET and DEFINITION_BYTES."""
+        if path not in self.files:
+            if len(self.files) >= DEFINITION_FILES:
+                self.files_capped = f"more than {DEFINITION_FILES} files"
+            elif self.files_spent >= DEFINITION_BUDGET or self.files_bytes >= DEFINITION_BYTES:
+                self.files_capped = "lookup budget spent"
+            if self.files_capped:
+                return None
+            started = time.perf_counter()
+            self.files[path], read = read_node_file(self.project, path)
+            self.files_spent += time.perf_counter() - started
+            self.files_bytes += read
+        return self.files[path]
 
     def infer(self, sql: str, inputs: Inputs, depth: int) -> Schema:
         """Output columns of an upstream transform's final query."""
@@ -1258,7 +1408,7 @@ class SchemaResolver:
         from sqlglot.optimizer.scope import traverse_scope
 
         try:
-            masked, _, _, placeholders = mask_sql(sql, inputs.names if inputs.form == "mapping" else [])
+            masked, _, masked_spans, placeholders = mask_sql(sql, inputs.names if inputs.form == "mapping" else [])
             statements = parse_sql(masked)
             query = next((tree for tree in reversed(statements) if isinstance(tree, exp.Query)), None)
             scopes = traverse_scope(query) or [] if query is not None else []
@@ -1267,7 +1417,12 @@ class SchemaResolver:
         if not scopes:
             return UNKNOWN
         tables = TableResolver(statements, inputs, self.index, placeholders)
-        return analyse_scopes(scopes, tables, self, depth + 1)[1].get(id(scopes[-1]), UNKNOWN).usable()
+        output = analyse_scopes(scopes, tables, self, depth + 1)[1].get(id(scopes[-1]), UNKNOWN).usable()
+        for info in output.columns or []:
+            span = info.get("span")
+            if span and any(start < span[1] and span[0] < end for start, end in masked_spans):
+                del info["span"]  # a placeholder is not where the column is defined
+        return output
 
 
 def last_run_columns(project: Path, node: str) -> list[str] | None:
@@ -1312,6 +1467,129 @@ def open_inside(root: Path, parts: tuple[str, ...]) -> int | None:
         return None
     finally:
         os.close(directory)
+
+
+DEFINITION_CACHE: "collections.OrderedDict[tuple[str, str], tuple[tuple, NodeFile | None]]" = collections.OrderedDict()
+
+
+class NodeFile:
+    """Definition positions in an upstream YAML node file, composed (never
+    constructed) with the safe loader: the `name:` value, each declared column
+    key and where the transform SQL sits. Ranges are UTF-16 LSP ranges in that
+    file as the editor shows it (see /api/file), over its "\n"-separated lines
+    (YAML also breaks lines at U+0085, U+2028 and U+2029, so its line marks are
+    not used). Only positions are kept, not the text."""
+
+    def __init__(self, text: str) -> None:
+        # The editor gets the file as /api/file serves it: \r\n and lone \r become \n and a
+        # BOM is kept, while libyaml's marks skip the BOM. Positions follow the editor's text.
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        bom = 1 if text.startswith("\ufeff") else 0
+        if flow_too_deep(text) is not None:
+            raise ValueError("nested too deeply")
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)(text[bom:])
+        try:
+            root = loader.get_single_node()
+        finally:
+            loader.dispose()
+        size = expanded_size(root, YAML_NODE_LIMIT) if root is not None else 0
+        if not isinstance(root, yaml.MappingNode) or size is None or size > YAML_NODE_LIMIT:
+            raise ValueError("not a node mapping")
+        lines = text.split("\n")
+        starts = list(itertools.accumulate((len(line) + 1 for line in lines[:-1]), initial=0))
+        column = utf16_columns(lines)
+
+        def position(mark) -> tuple[int, int]:  # marks index code points
+            offset = mark.index + bom
+            line = bisect.bisect_right(starts, offset) - 1
+            return line, offset - starts[line]
+
+        def convert(node: yaml.Node) -> dict:
+            (start_line, start), (end_line, end) = position(node.start_mark), position(node.end_mark)
+            return {"start": {"line": start_line, "character": column(start_line, start)},
+                    "end": {"line": end_line, "character": column(end_line, end)}}
+
+        fields = {key.value: (key, value) for key, value in root.value if isinstance(key, yaml.ScalarNode)}
+        name = fields.get("name", (None, None))[1]
+        self.name = (name.value, convert(name)) if isinstance(name, yaml.ScalarNode) else None
+        self.columns: dict[str, dict] = {}
+        columns = fields.get("columns", (None, None))[1]
+        if isinstance(columns, yaml.MappingNode):
+            keys = [key for key, _ in columns.value]
+        elif isinstance(columns, yaml.SequenceNode):
+            keys = [
+                next((value for key, value in item.value if getattr(key, "value", None) == "name"), None)
+                if isinstance(item, yaml.MappingNode) else item for item in columns.value
+            ]
+        else:
+            keys = []
+        for key in keys:
+            if isinstance(key, yaml.ScalarNode) and isinstance(key.value, str):
+                self.columns.setdefault(key.value.lower(), convert(key))
+        # The SQL: its digest (to match the index's copy), where it starts and its line starts,
+        # with UTF-16 tables for its non-ASCII lines only.
+        value = fields.get("transform", (None, None))[1]
+        sql = value.value if isinstance(value, yaml.ScalarNode) and isinstance(value.value, str) else None
+        self.sql_digest = hashlib.sha256(sql.encode("utf-8", "surrogatepass")).hexdigest() if sql is not None else None
+        self.sql_origin = sql_origin(value, lines, position(value.start_mark), position(value.end_mark)) if sql is not None else None
+        self.sql_starts: list[int] = []
+        self.sql_tables: dict[int, list[int]] = {}
+        if self.sql_origin is not None:
+            self.sql_starts = [0, *(index + 1 for index, character in enumerate(sql) if character == "\n")]
+            first = self.sql_origin[0]
+            for line in range(first, min(first + len(self.sql_starts), len(lines))):
+                if not lines[line].isascii():
+                    self.sql_tables[line] = list(itertools.accumulate((2 if ord(item) > 0xFFFF else 1 for item in lines[line]), initial=0))
+
+    def sql_range(self, span: tuple[int, int], sql: str | None) -> dict | None:
+        """Range of SQL offsets [start, end) when the SQL maps exactly onto the file
+        and is the SQL given (the index's copy)."""
+        if self.sql_origin is None or sql is None or hashlib.sha256(sql.encode("utf-8", "surrogatepass")).hexdigest() != self.sql_digest:
+            return None
+        first, indent = self.sql_origin
+
+        def convert(offset: int) -> dict:
+            line = bisect.bisect_right(self.sql_starts, offset) - 1
+            character = indent + offset - self.sql_starts[line]
+            table = self.sql_tables.get(first + line)
+            return {"line": first + line, "character": table[min(character, len(table) - 1)] if table else character}
+
+        return {"start": convert(span[0]), "end": convert(span[1])}
+
+
+def read_node_file(project: Path, relative: str) -> tuple[NodeFile | None, int]:
+    """Definition positions of an indexed node file (seeknal/**.yml), opened
+    without following a link at any level and read within INDEX_FILE_LIMIT,
+    and the bytes read (0 from the cache). Cached in the process (least
+    recently used out first) by inode, size, mtime and ctime. None when the
+    file is unreadable or malformed."""
+    parts = tuple(relative.split("/"))
+    if parts[0] != "seeknal" or not relative.endswith(".yml") or any(part in {"", ".", ".."} for part in parts):
+        return None, 0
+    root = project.resolve()
+    descriptor = open_inside(root, parts)
+    if descriptor is None:
+        return None, 0
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > INDEX_FILE_LIMIT:
+            return None, 0
+        key = (str(root), relative)
+        signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        cached = DEFINITION_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            DEFINITION_CACHE.move_to_end(key)
+            return cached[1], 0
+        data = handle.read(INDEX_FILE_LIMIT + 1)
+    try:
+        file = NodeFile(data.decode("utf-8")) if len(data) <= INDEX_FILE_LIMIT else None
+    except Exception:  # e.g. a YAML error or too deep: this file only loses its definitions
+        file = None
+    DEFINITION_CACHE[key] = (signature, file)
+    DEFINITION_CACHE.move_to_end(key)
+    while len(DEFINITION_CACHE) > DEFINITION_CACHE_LIMIT:
+        DEFINITION_CACHE.popitem(last=False)
+    return file, len(data)
 
 
 PARQUET_ELEMENT_LIMIT = 100_000
@@ -1489,6 +1767,11 @@ def renamed_output(scope, schema: Schema) -> Schema:
         return schema
     names = list(renamed) + schema.names[len(renamed):]
     columns = schema.columns[:len(names)] + [{"origin": "inferred"} for _ in names[len(schema.columns):]]
+    # A renamed column is defined by its name in the column list, not by the inner select item.
+    identifiers = parent.args["alias"].columns
+    for position in range(min(len(renamed), len(columns))):
+        span = identifiers[position].meta.get("span") if position < len(identifiers) else None
+        columns[position] = {"origin": columns[position]["origin"], "via": columns[position], **({"span": span} if span else {})}
     return Schema(names, schema.origin, schema.complete, columns)
 
 
@@ -1539,11 +1822,17 @@ def scope_output(scope, sources: dict, outputs: dict, projections: dict) -> Sche
 
 
 def projection_info(projection, scope, sources: dict) -> dict:
-    """A select item's column info; a plain column passes its owner's through."""
+    """A select item's column info; a plain column passes its owner's through.
+    "span" is the SQL span naming it (its alias or column), its definition."""
     from sqlglot import exp
 
     inner = projection.this if isinstance(projection, exp.Alias) else projection
     info = {"origin": "inferred"}
+    span = projection.args["alias"].meta.get("span") if isinstance(projection, exp.Alias) and projection.args.get("alias") else (
+        projection.meta.get("span") if isinstance(projection, exp.Column) else None
+    )
+    if span is not None:
+        info["span"] = span
     if isinstance(inner, exp.Column) and isinstance(inner.this, exp.Identifier):
         try:
             owner = column_owner(inner, scope_chain(scope), sources)
@@ -1578,7 +1867,8 @@ def expand_star(star, expanded: list) -> list[tuple[str, dict]] | None:
     if not set(renames) <= lowered:
         return None
     return [
-        (renames.get(name.lower(), name), {"origin": "inferred"} if name.lower() in replaced else {"origin": "inferred", "via": info})
+        (renames.get(name.lower(), name), {"origin": "inferred", "star": True} if name.lower() in replaced else
+         {"origin": "inferred", "star": True, "via": info})
         for name, info in columns if name.lower() not in excluded
     ]
 
@@ -1921,6 +2211,15 @@ class SymbolNames:
                     target["last_run_type"] = info["last_run_type"]
             if also:
                 target["also"] = also
+            if source.node is not None:
+                target.update(self.schemas.definition(source.node, column.name, info))
+            elif self.range((info or {}).get("span")):
+                target["range"] = self.range(info["span"])  # a CTE or subquery select item in this buffer
+            else:
+                target["reason"] = (
+                    f"columns of {source.label} are unknown" if info is None else
+                    f"selected with * in {source.label}" if info.get("star") else "no exact position"
+                )
             if column.table:
                 item = next((node for alias, (node, _) in owner[1].selected_sources.items()
                              if alias.lower() == owner[2].lower()), None)
@@ -1931,6 +2230,23 @@ class SymbolNames:
             target = {"kind": "column", "name": column.name, "origin": owner[0], "candidates": owner[1]}
             if owner[2]:
                 target["unknown"] = owner[2]
+            target["reason"] = (
+                f"ambiguous: {' or '.join(owner[1])}" if owner[0] == "ambiguous" else
+                f"columns of {', '.join(owner[2])} are unknown" if owner[2] else
+                "not found" + (f" in {' or '.join(owner[1])}" if owner[1] else "")
+            )
+            # Declared wins: a declared name the last run lacks still goes to its declared key
+            # (not when it is uncertain because another table's columns are unknown).
+            name = column.name.lower()
+            declaring = [
+                source for source in column_sources(column, chain, sources) or []
+                if source.node and name in source.declared and name not in (source.lowered or set())
+            ] if owner[0] == "unresolved" and not owner[2] else []
+            if len({source.node for source in declaring}) == 1:
+                found = self.schemas.definition(declaring[0].node, column.name, {"origin": "declared"})
+                target.update(found, owner=declaring[0].label)
+                if "range" in found:
+                    del target["reason"]
         self.add(symbols, column.meta.get("span"), target)
 
 
@@ -1963,8 +2279,20 @@ def column_sources(column, chain: list, sources: dict) -> list[Source] | None:
 
 def column_diagnostic(name: str, span: tuple[int, int], candidates: list[Source], aliases: set[str],
                       locator: SqlLocator) -> dict:
-    origin = weakest(source.origin for source in candidates)
+    # A node with declared columns is described as declared, as hover does, even
+    # when its last run adds names; severities follow `complete` and do not change.
+    origin = weakest("declared" if source.declared else source.origin for source in candidates)
     complete = all(source.complete for source in candidates)
+    declaring = list(dict.fromkeys(source.label for source in candidates if name.lower() in source.declared))
+    if declaring:
+        # Declared, but the last-run schema the names come from does not have it (e.g. not re-run yet).
+        where = clip(declaring[0] if len(declaring) == 1 else ", ".join(declaring[:-1]) + f" or {declaring[-1]}", 300)
+        message = f"Column '{clip(name)}' is declared but not in the last run output of {where}"
+        begin, finish, exact = locator.range(*span)
+        item = diagnostic(begin, finish, ERROR if complete else WARNING, "unknown-column",
+                          message + ("" if exact else locator.describe(span[0])))
+        item["data"] = {"schema_origin": "last_run"}
+        return item
     known = {known.lower(): known for source in candidates for known in source.names}
     for alias in aliases:
         known.setdefault(alias, alias)
