@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import resource
 import shutil
 import stat
 import sys
@@ -362,6 +363,48 @@ def diagnostics(project: Path, payload: str) -> dict:
     return studio_lint.lint(project, request["path"], request["content"])
 
 
+def _rss_bytes() -> int:
+    maximum = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return maximum if sys.platform == "darwin" else maximum * 1024
+
+
+def lint_worker(project: Path) -> None:
+    """Serve parse-only lint requests as newline-delimited JSON until stdin EOF."""
+    import studio_lint
+
+    cached_signature: tuple[tuple[str, int, int, int, int, int], ...] | None = None
+    cached_index: studio_lint.ProjectIndex | None = None
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        request_id: object = None
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("lint worker request must be an object")
+            request_id = request.get("id")
+            if request.get("action", "diagnostics") != "diagnostics":
+                raise ValueError("unsupported lint worker action")
+            if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
+                raise ValueError("lint worker request needs an id")
+            if not isinstance(request.get("path"), str) or not isinstance(request.get("content"), str):
+                raise ValueError("diagnostics request needs path and content")
+            files, signature = studio_lint.discover_project_files(project)
+            if cached_index is None or signature != cached_signature:
+                cached_index = studio_lint.ProjectIndex(project, files)
+                cached_signature = signature
+            result = studio_lint.lint(
+                project, request["path"], request["content"], cached_index,
+            )
+            reply = {"id": request_id, **result, "rss_bytes": _rss_bytes()}
+        except Exception as error:
+            reply = {
+                "id": request_id,
+                "error": f"{type(error).__name__}: {error}",
+                "rss_bytes": _rss_bytes(),
+            }
+        print(json.dumps(reply), flush=True)
+
+
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -426,6 +469,9 @@ def main() -> None:
         result = extract_sql(project, sys.argv[3], sys.stdin.read())
     elif action == "diagnostics":
         result = diagnostics(project, sys.stdin.read())
+    elif action == "lint-worker":
+        lint_worker(project)
+        return
     else:
         raise ValueError("unsupported bridge action")
     if action == "validate-draft":

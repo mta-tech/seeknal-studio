@@ -1532,6 +1532,7 @@ class DiagnosticsRouteTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.server.LINT.close()
         cls.server.REPL.close()
         if cls.previous is None:
             os.environ.pop("SEEKNAL_STUDIO_PROJECT", None)
@@ -1625,17 +1626,14 @@ class DiagnosticsRouteTests(unittest.TestCase):
         finally:
             self.server.BRIDGE, self.server.DIAGNOSTICS_TIMEOUT = original
 
-    def test_busy_lint_does_not_queue(self):
-        original = self.server.DIAGNOSTICS_WAIT
-        self.server.DIAGNOSTICS_WAIT = 0.05
-        self.server.DIAGNOSTICS_LOCK.acquire()
+    def test_lint_does_not_wait_for_pipeline_execution_lock(self):
+        self.server.JOBS.execution_lock.acquire()
         try:
             status, result = self.post({"path": CLEAN_ORDERS, "content": "kind: transform\n", "version": 4})
         finally:
-            self.server.DIAGNOSTICS_LOCK.release()
-            self.server.DIAGNOSTICS_WAIT = original
-        self.assertEqual((200, []), (status, result["diagnostics"]))
-        self.assertIn("another lint", result["unavailable"])
+            self.server.JOBS.execution_lock.release()
+        self.assertEqual(200, status)
+        self.assertNotIn("unavailable", result)
 
 
 if __name__ == "__main__":

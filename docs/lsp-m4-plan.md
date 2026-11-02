@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 (hover) and M4.2 (go to definition) done; M4.3 next.
+Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done; M4.4 next.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio
@@ -103,12 +103,14 @@ It asks again only on a new `.`, a new clause keyword or a new word.
   is also stopped after 10 idle minutes, which `ReplService` does not do, so this is new.
 - Each reply carries the worker's `ru_maxrss`, normalised (bytes on macOS, KB on Linux).
   Past 512 MB the worker is replaced after the current reply.
-- The index is cached in the worker. Each request recomputes the signature (path,
-  mtime_ns, size) from a fresh `os.walk` of `seeknal/` with the same discovery filter as
+- The index is cached in the worker. Each request recomputes the signature (path, device, inode, size,
+  mtime_ns, ctime_ns) from a fresh `os.walk` of `seeknal/` with the same discovery filter as
   `ProjectIndex.__init__` (`studio_lint.py:145-157`), and rebuilds the index when it
   differs, so added and deleted node files are noticed.
 - If the worker cannot start, diagnostics fall back to the per-request process and
   completion replies `unavailable`.
+
+**As built (M4.3):** The client retries a request once after an established worker crashes, and uses the per-request diagnostics fallback if a new worker fails at startup. The queue accepts completion-priority requests, but the completion action itself remains for M4.4. Superseded lint replies carry `superseded` and an `unavailable` reason alongside the normal response fields. The worker emits a ready line before requests; only failures before readiness back off for 60 seconds. Queued requests have a deadline.
 
 **D. Types and origins are per column, and only where known.**
 - Declared: `columns.<name>.dtype`, as written. When a name is declared, the hover shows

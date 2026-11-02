@@ -148,11 +148,44 @@ def did_you_mean(message: str, suggestions: list[str]) -> str:
     return f"{message}. Did you mean '{clip(suggestions[0])}'?" if suggestions else message
 
 
+def discover_project_files(
+    project: Path,
+) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, int], ...]]:
+    """Discover pipeline node files and return their persistent-worker signature."""
+    root = project / "seeknal"
+    files: list[Path] = []
+    signature: list[tuple[str, int, int, int, int, int]] = []
+    for directory, folders, names in os.walk(root):
+        folders.sort()
+        relative_dir = Path(directory).relative_to(root).parts
+        for name in sorted(names):
+            path = Path(directory, name)
+            if path.suffix == ".yml" and relative_dir[:1] != ("common",):
+                pass
+            elif (
+                path.suffix == ".py" and not name.startswith("_")
+                and relative_dir[:1] not in {("common",), ("templates",)}
+            ):
+                pass
+            else:
+                continue
+            files.append(path)
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            signature.append((
+                path.relative_to(project).as_posix(), info.st_dev, info.st_ino,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ))
+    return files, tuple(signature)
+
+
 class ProjectIndex:
     """Node ids of the project, read from YAML with safe_load and from Python
     decorator calls with ast; no project code is imported."""
 
-    def __init__(self, project: Path) -> None:
+    def __init__(self, project: Path, files: list[Path] | None = None) -> None:
         self.nodes: set[str] = set()
         # node id -> {"kind", "columns" (declared names or None), "types", "sql", "inputs", "path"}
         self.meta: dict[str, dict] = {}
@@ -160,22 +193,8 @@ class ProjectIndex:
         # (kind or None, lowercased name) -> (path, why it was not indexed), for reasons worth naming
         self.skipped: dict[tuple[str | None, str], tuple[str, str]] = {}
         digest = hashlib.sha256()
-        root = project / "seeknal"
-        files = []
-        for directory, folders, names in os.walk(root):
-            folders.sort()
-            relative_dir = Path(directory).relative_to(root).parts
-            for name in sorted(names):
-                path = Path(directory, name)
-                # Mirrors DAGBuilder discovery: **/*.yml outside common/, and
-                # **/*.py outside common/ and templates/ not starting with "_".
-                if path.suffix == ".yml" and relative_dir[:1] != ("common",):
-                    files.append(path)
-                elif (
-                    path.suffix == ".py" and not name.startswith("_")
-                    and relative_dir[:1] not in {("common",), ("templates",)}
-                ):
-                    files.append(path)
+        if files is None:
+            files, _ = discover_project_files(project)
         if len(files) > INDEX_COUNT_LIMIT:
             files, self.incomplete = files[:INDEX_COUNT_LIMIT], True
         remaining = INDEX_BYTES_LIMIT
@@ -361,14 +380,14 @@ def python_range(lines: list[str], node: ast.AST) -> dict | None:
             "end": {"line": line, "character": column(node.end_col_offset)}}
 
 
-def lint(project: Path, relative: str, content: str) -> dict:
+def lint(project: Path, relative: str, content: str, index: ProjectIndex | None = None) -> dict:
     lines = content.split("\n")
     symbols = Symbols()
     try:
         if relative.endswith(".py"):
             result = {"diagnostics": lint_python(content), "skipped": [], "index_rev": None}
         else:
-            result = lint_yaml(project, relative, content, symbols)
+            result = lint_yaml(project, relative, content, symbols, index)
     except Exception as error:  # advisory: e.g. RecursionError on deeply nested SQL or YAML
         symbols = Symbols()
         result = {
@@ -547,7 +566,10 @@ def expanded_size(root: yaml.Node, limit: int) -> int | None:
     return sizes[id(root)]
 
 
-def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> dict:
+def lint_yaml(
+    project: Path, relative: str, content: str, symbols: Symbols,
+    index: ProjectIndex | None = None,
+) -> dict:
     lines = content.split("\n")
     result = {"diagnostics": [], "skipped": [], "index_rev": None}
     deep = flow_too_deep(content)
@@ -599,7 +621,7 @@ def lint_yaml(project: Path, relative: str, content: str, symbols: Symbols) -> d
     sql_entry = fields.get("transform") if isinstance(data.get("transform"), str) else None
     if not inputs.refs and sql_entry is None:
         return result
-    index = ProjectIndex(project)
+    index = index or ProjectIndex(project)
     result["index_rev"] = index.rev
     schemas = SchemaResolver(project, index)
     severity = WARNING if index.incomplete else ERROR

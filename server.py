@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import stat
 import subprocess
@@ -76,15 +77,19 @@ DRAFT_DEPS_LIMIT = 1_000
 DRAFT_OPTIONS_LOCK = threading.Lock()
 DRAFT_OPTIONS_CACHE: dict | None = None
 WORK_ACCEPTANCE_LOCK = threading.RLock()
-# One lint at a time; a request that cannot start within DIAGNOSTICS_WAIT
-# seconds reports "unavailable" instead of queueing behind others.
-DIAGNOSTICS_LOCK = threading.Lock()
-DIAGNOSTICS_WAIT = 1.0
 DIAGNOSTICS_TIMEOUT = 5
+DIAGNOSTICS_WAIT = 1
+DIAGNOSTICS_IDLE_TIMEOUT = 10 * 60
+DIAGNOSTICS_RSS_LIMIT = 512 * 1024 * 1024
+DIAGNOSTICS_STARTUP_BACKOFF = 60
 
 
 class EditorConflictError(RuntimeError):
     """The editor's base content no longer matches the project file."""
+
+
+class WorkerStartupError(OSError):
+    """The lint worker exited before reporting that it was ready."""
 
 
 def file_hash(path: Path) -> str:
@@ -590,39 +595,496 @@ def editor_diagnostics(data: dict) -> dict:
         "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
         "index_rev": None, "diagnostics": [], "skipped": [], "targets": [], "symbols": [],
     }
-    if not DIAGNOSTICS_LOCK.acquire(timeout=DIAGNOSTICS_WAIT):
-        return {**response, "unavailable": "another lint is still running", "elapsed_ms": 0}
-    try:
-        result = subprocess.run(
-            [str(PYTHON), str(BRIDGE), "diagnostics", str(PROJECT)],
-            cwd=PROJECT,
-            env=clean_environment(),
-            input=json.dumps({"path": relative, "content": content}),
-            capture_output=True,
-            text=True,
-            timeout=DIAGNOSTICS_TIMEOUT,
-            shell=False,
+    LINT.configure(python=PYTHON, bridge=BRIDGE, timeout=DIAGNOSTICS_TIMEOUT)
+    value = LINT.diagnostics(relative, content, version=version)
+    if not isinstance(value, dict):
+        value = {"unavailable": "lint failed: no output"}
+    if value.get("superseded"):
+        response["superseded"] = True
+        response["unavailable"] = value.get(
+            "unavailable", "superseded by a newer lint of this file",
         )
-        value = json.loads(result.stdout) if result.returncode == 0 else None
-        if isinstance(value, dict) and isinstance(value.get("diagnostics"), list):
-            response.update(
-                diagnostics=value["diagnostics"],
-                skipped=value.get("skipped") if isinstance(value.get("skipped"), list) else [],
-                index_rev=value.get("index_rev"),
-                targets=value.get("targets") if isinstance(value.get("targets"), list) else [],
-                symbols=value.get("symbols") if isinstance(value.get("symbols"), list) else [],
-            )
-        else:
-            detail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
-            response["unavailable"] = f"lint failed: {detail[0][:200]}"
-    except subprocess.TimeoutExpired:
-        response["unavailable"] = f"lint timed out after {DIAGNOSTICS_TIMEOUT} s"
-    except (OSError, ValueError) as error:
-        response["unavailable"] = f"lint failed: {str(error)[:200]}"
-    finally:
-        DIAGNOSTICS_LOCK.release()
+    elif isinstance(value.get("diagnostics"), list):
+        response.update(
+            diagnostics=value["diagnostics"],
+            skipped=value.get("skipped") if isinstance(value.get("skipped"), list) else [],
+            index_rev=value.get("index_rev"),
+            targets=value.get("targets") if isinstance(value.get("targets"), list) else [],
+            symbols=value.get("symbols") if isinstance(value.get("symbols"), list) else [],
+        )
+    else:
+        response["unavailable"] = value.get("unavailable", "lint failed: no output")
     response["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     return response
+
+
+class LintClient:
+    """Serialize requests to one lazy, project-scoped lint worker."""
+
+    def __init__(
+        self, project: Path, python: Path = PYTHON, bridge: Path = BRIDGE,
+        environment=clean_environment, *, timeout: float = DIAGNOSTICS_TIMEOUT,
+        idle_timeout: float = DIAGNOSTICS_IDLE_TIMEOUT,
+        rss_limit: int = DIAGNOSTICS_RSS_LIMIT,
+        queue_timeout: float = DIAGNOSTICS_WAIT + DIAGNOSTICS_TIMEOUT,
+        startup_backoff: float = DIAGNOSTICS_STARTUP_BACKOFF,
+    ) -> None:
+        self.project = project.resolve()
+        self.python = Path(python)
+        self.bridge = Path(bridge)
+        self.environment = environment
+        self.timeout = timeout
+        self.idle_timeout = idle_timeout
+        self.rss_limit = rss_limit
+        self.queue_timeout = queue_timeout
+        self.startup_backoff = startup_backoff
+        self._condition = threading.Condition()
+        self._queue: list[dict] = []
+        self._process: subprocess.Popen[str] | None = None
+        self._retired_pids: set[int] = set()
+        self._stderr: dict[int, str] = {}
+        self._stderr_done: dict[int, threading.Event] = {}
+        self._intentional_kills: set[int] = set()
+        self._startup_retry_at = 0.0
+        self._closed = False
+        self._dispatcher = self._new_dispatcher()
+
+    def _new_dispatcher(self) -> threading.Thread:
+        dispatcher = threading.Thread(
+            target=self._dispatch, name="seeknal-lint-dispatch", daemon=True,
+        )
+        dispatcher.start()
+        return dispatcher
+
+    @property
+    def worker_pid(self) -> int | None:
+        with self._condition:
+            process = self._process
+            if process is not None and process.poll() is None:
+                return process.pid
+            return next(iter(self._retired_pids), None)
+
+    @property
+    def process(self) -> subprocess.Popen[str] | None:
+        with self._condition:
+            return self._process
+
+    def diagnostics(self, path: str, content: str, *, version: int = 0) -> dict:
+        return self.request("diagnostics", {"path": path, "content": content}, version=version)
+
+    def configure(self, *, python: Path, bridge: Path, timeout: float) -> None:
+        with self._condition:
+            python_path, bridge_path = Path(python), Path(bridge)
+            if python_path != self.python or bridge_path != self.bridge:
+                self.python, self.bridge = python_path, bridge_path
+                self._startup_retry_at = 0.0
+                self._signal_worker_locked()
+            self.timeout = timeout
+
+    def request(self, action: str, payload: dict, *, version: int = 0) -> dict:
+        if not version and isinstance(payload.get("version"), int):
+            version = payload["version"]
+        completed = threading.Event()
+        with self._condition:
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if not self._dispatcher.is_alive():
+                self._dispatcher = self._new_dispatcher()
+            request = {
+                "id": uuid.uuid4().hex, "action": action, "payload": payload,
+                "path": payload.get("path"), "version": version,
+                "completed": completed, "result": None,
+                "deadline": time.monotonic() + self.queue_timeout,
+            }
+            if action in {"diagnostics", "lint"}:
+                if any(
+                    pending["action"] in {"diagnostics", "lint"}
+                    and pending["path"] == request["path"]
+                    and pending["version"] > request["version"]
+                    for pending in self._queue
+                ):
+                    return self._superseded()
+                kept = []
+                for pending in self._queue:
+                    if (
+                        pending["action"] in {"diagnostics", "lint"}
+                        and pending["path"] == request["path"]
+                        and pending["version"] < request["version"]
+                    ):
+                        pending["result"] = self._superseded()
+                        pending["completed"].set()
+                    else:
+                        kept.append(pending)
+                self._queue = kept
+            self._queue.append(request)
+            self._condition.notify()
+        if not completed.wait(self.queue_timeout + self.timeout):
+            with self._condition:
+                if request in self._queue:
+                    self._queue.remove(request)
+                if request["result"] is None:
+                    request["result"] = {"unavailable": "lint request wait timed out"}
+            return request["result"]
+        return request["result"] or {"unavailable": "lint failed: no output"}
+
+    @staticmethod
+    def _superseded() -> dict:
+        return {
+            "superseded": True,
+            "unavailable": "superseded by a newer lint of this file",
+        }
+
+    def _next_request(self) -> dict | None:
+        with self._condition:
+            while not self._closed and not self._queue:
+                self._condition.wait(self.idle_timeout)
+                if not self._queue:
+                    self._retire_worker_locked(graceful=True)
+            if self._closed:
+                return None
+            now = time.monotonic()
+            active = []
+            for pending in self._queue:
+                if pending["deadline"] <= now:
+                    pending["result"] = {"unavailable": "lint request expired in queue"}
+                    pending["completed"].set()
+                else:
+                    active.append(pending)
+            self._queue = active
+            if not self._queue:
+                return {}
+            index = next(
+                (index for index, item in enumerate(self._queue) if item["action"] == "completion"), 0,
+            )
+            return self._queue.pop(index)
+
+    def _dispatch(self) -> None:
+        try:
+            while True:
+                request = None
+                try:
+                    request = self._next_request()
+                    if request is None:
+                        return
+                    if not request:
+                        continue
+                    request["result"] = self._exchange(request)
+                except subprocess.TimeoutExpired:
+                    self._retire_worker(graceful=False)
+                    result = {"unavailable": f"lint timed out after {self.timeout:g} s"}
+                    if request:
+                        request["result"] = result
+                    else:
+                        self._fail_queued(result)
+                except Exception as error:
+                    self._retire_worker(graceful=False)
+                    result = {"unavailable": f"lint failed: {str(error)[:200]}"}
+                    if request:
+                        request["result"] = result
+                    else:
+                        self._fail_queued(result)
+                finally:
+                    if request:
+                        request["completed"].set()
+        finally:
+            self._retire_worker(graceful=False)
+
+    def _fail_queued(self, result: dict) -> None:
+        with self._condition:
+            for pending in self._queue:
+                pending["result"] = dict(result)
+                pending["completed"].set()
+            self._queue.clear()
+
+    def _start_worker(self, deadline: float) -> tuple[subprocess.Popen[str], bool]:
+        with self._condition:
+            if self._closed:
+                raise OSError("lint worker is closed")
+            if self._process is not None and self._process.poll() is None:
+                try:
+                    os.kill(self._process.pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    return self._process, False
+            self._retire_worker_locked(graceful=False)
+            try:
+                self._process = subprocess.Popen(
+                    [str(self.python), str(self.bridge), "lint-worker", str(self.project)],
+                    cwd=self.project, env=self.environment(), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                    shell=False, close_fds=True, start_new_session=False,
+                )
+            except OSError as error:
+                raise WorkerStartupError(str(error)) from error
+            process = self._process
+            assert process.stderr is not None
+            done = self._stderr_done[process.pid] = threading.Event()
+            self._stderr[process.pid] = ""
+            threading.Thread(
+                target=self._drain_stderr, args=(process, done),
+                name="seeknal-lint-stderr", daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._reap_worker, args=(process,),
+                name="seeknal-lint-reaper", daemon=True,
+            ).start()
+        try:
+            line = self._read_reply(process, deadline)
+            ready = json.loads(line) if line else None
+            if not isinstance(ready, dict) or ready.get("ready") is not True:
+                raise OSError(self._worker_error(process))
+        except subprocess.TimeoutExpired as error:
+            intentional = self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if intentional or self._closed:
+                raise OSError("lint worker was stopped by the client") from error
+            raise
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            intentional = self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if intentional or self._closed:
+                raise OSError("lint worker was stopped by the client") from error
+            raise WorkerStartupError(str(error)) from error
+        return process, True
+
+    def _drain_stderr(self, process: subprocess.Popen[str], done: threading.Event) -> None:
+        assert process.stderr is not None
+        try:
+            for line in process.stderr:
+                with self._condition:
+                    if process.pid in self._stderr:
+                        self._stderr[process.pid] = line.strip()[-200:]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                process.stderr.close()
+            except (OSError, ValueError):
+                pass
+            done.set()
+
+    def _reap_worker(self, process: subprocess.Popen[str]) -> None:
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finally:
+            with self._condition:
+                self._retired_pids.discard(process.pid)
+
+    def _exchange(self, request: dict) -> dict:
+        deadline = time.monotonic() + self.timeout
+        if request["action"] == "diagnostics" and time.monotonic() < self._startup_retry_at:
+            return self._fallback(request["payload"], deadline)
+        for attempt in range(2):
+            result = self._exchange_once(request, deadline=deadline, retry=attempt == 0)
+            if result is not None:
+                return result
+        return self._fallback(request["payload"], deadline)
+
+    def _exchange_once(self, request: dict, *, deadline: float, retry: bool) -> dict | None:
+        try:
+            process, started = self._start_worker(deadline)
+        except WorkerStartupError as error:
+            if request["action"] == "diagnostics":
+                self._startup_failed()
+                return self._fallback_with_error(request["payload"], str(error), deadline)
+            raise
+        except OSError as error:
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if request["action"] == "diagnostics":
+                return self._fallback(request["payload"], deadline)
+            raise error
+        assert process.stdin is not None and process.stdout is not None
+        message = {"id": request["id"], "action": request["action"], **request["payload"]}
+        try:
+            self._write_request(process, message, deadline)
+            line = self._read_reply(process, deadline)
+            if not line:
+                raise OSError(self._worker_error(process))
+            value = json.loads(line)
+            if not isinstance(value, dict) or value.get("id") != request["id"]:
+                raise ValueError("lint worker returned a mismatched reply")
+        except (BrokenPipeError, OSError, ValueError, json.JSONDecodeError) as error:
+            if request["action"] == "diagnostics":
+                worker_error = self._worker_error(process)
+                self._was_intentionally_killed(process.pid)
+                self._retire_worker(graceful=False)
+                if self._closed:
+                    return {"unavailable": "lint worker is closed"}
+                if not started and retry:
+                    return None
+                return self._fallback_with_error(request["payload"], worker_error, deadline)
+            raise OSError(str(error)) from error
+        self._startup_retry_at = 0.0
+        rss = value.get("rss_bytes")
+        if isinstance(rss, int) and rss > self.rss_limit:
+            self._retire_worker(graceful=True)
+        if isinstance(value.get("error"), str):
+            return {"unavailable": f"lint failed: {value['error'][:200]}"}
+        return value
+
+    def _startup_failed(self) -> None:
+        self._startup_retry_at = time.monotonic() + self.startup_backoff
+
+    @staticmethod
+    def _wait_fd(descriptor: int, event: int, timeout: float) -> bool:
+        with selectors.DefaultSelector() as selector:
+            selector.register(descriptor, event)
+            return bool(selector.select(timeout))
+
+    @classmethod
+    def _write_request(cls, process: subprocess.Popen[str], message: dict, deadline: float) -> None:
+        assert process.stdin is not None
+        descriptor = process.stdin.fileno()
+        content = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+        offset = 0
+        os.set_blocking(descriptor, False)
+        while offset < len(content):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("lint-worker", 0)
+            if not cls._wait_fd(descriptor, selectors.EVENT_WRITE, remaining):
+                raise subprocess.TimeoutExpired("lint-worker", remaining)
+            try:
+                offset += os.write(descriptor, content[offset:])
+            except BlockingIOError:
+                continue
+
+    @classmethod
+    def _read_reply(cls, process: subprocess.Popen[str], deadline: float) -> str:
+        assert process.stdout is not None
+        descriptor = process.stdout.fileno()
+        os.set_blocking(descriptor, False)
+        content = bytearray()
+        while b"\n" not in content:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("lint-worker", 0)
+            if not cls._wait_fd(descriptor, selectors.EVENT_READ, remaining):
+                raise subprocess.TimeoutExpired("lint-worker", remaining)
+            try:
+                chunk = os.read(descriptor, 64 * 1024)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            content.extend(chunk)
+        return bytes(content).decode()
+
+    def _worker_error(self, process: subprocess.Popen[str]) -> str:
+        done = self._stderr_done.get(process.pid)
+        if done is not None:
+            done.wait(0.1)
+        detail = self._stderr.get(process.pid)
+        suffix = f": {detail}" if detail else ""
+        try:
+            status = process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            status = process.poll()
+        state = f"exited with status {status}" if status is not None else "exited"
+        return f"lint worker {state}{suffix}"
+
+    def _fallback(self, payload: dict, deadline: float | None = None) -> dict:
+        timeout = self.timeout
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired("diagnostics", self.timeout)
+        try:
+            result = subprocess.run(
+                [str(self.python), str(self.bridge), "diagnostics", str(self.project)],
+                cwd=self.project, env=self.environment(), input=json.dumps(payload),
+                capture_output=True, text=True, timeout=timeout, shell=False, close_fds=True,
+            )
+        except subprocess.TimeoutExpired:
+            return {"unavailable": f"lint timed out after {self.timeout:g} s"}
+        if result.returncode == 0:
+            try:
+                value = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                value = None
+            if isinstance(value, dict):
+                return value
+        detail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        return {"unavailable": f"lint failed: {detail[0][:200]}"}
+
+    def _fallback_with_error(
+        self, payload: dict, worker_error: str, deadline: float | None = None,
+    ) -> dict:
+        result = self._fallback(payload, deadline)
+        if "unavailable" in result:
+            result["unavailable"] = f"lint failed: {worker_error}; {result['unavailable']}"[:500]
+        return result
+
+    def _retire_worker(self, *, graceful: bool) -> None:
+        with self._condition:
+            self._retire_worker_locked(graceful=graceful)
+
+    def _retire_worker_locked(self, *, graceful: bool) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        if graceful and process.stdin is not None:
+            try:
+                process.stdin.close()
+            except Exception:
+                pass
+        try:
+            running = process.poll() is None
+        except Exception:
+            running = True
+        if running:
+            self._retired_pids.add(process.pid)
+            try:
+                process.kill()
+            except Exception:
+                pass
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        self._stderr.pop(process.pid, None)
+        self._stderr_done.pop(process.pid, None)
+        self._intentional_kills.discard(process.pid)
+
+    def _signal_worker_locked(self) -> None:
+        process = self._process
+        if process is None:
+            return
+        try:
+            running = process.poll() is None
+        except Exception:
+            running = True
+        if running:
+            self._intentional_kills.add(process.pid)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def _was_intentionally_killed(self, pid: int) -> bool:
+        with self._condition:
+            if pid not in self._intentional_kills:
+                return False
+            self._intentional_kills.discard(pid)
+            return True
+
+    def close(self) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            for request in self._queue:
+                request["result"] = {"unavailable": "lint worker is closed"}
+                request["completed"].set()
+            self._queue.clear()
+            self._condition.notify_all()
+            self._signal_worker_locked()
 
 
 class JobStore:
@@ -1017,6 +1479,7 @@ class JobStore:
             self.cancel(job_id)
 
 
+LINT = LintClient(PROJECT)
 JOBS = JobStore()
 
 
@@ -1638,6 +2101,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     with WORK_ACCEPTANCE_LOCK:
                         project = PROJECTS.prepare_switch(data.get("path"))
                         PROJECTS.queue_switch(project)
+                        LINT.close()
                 except RuntimeError as error:
                     self.send_json({"error": str(error)}, 409)
                     return
@@ -1660,6 +2124,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     with WORK_ACCEPTANCE_LOCK:
                         project, workspace = PROJECTS.prepare_workspace_switch(data.get("id"), probed)
                         PROJECTS.queue_switch(project)
+                        LINT.close()
                 except RuntimeError as error:
                     self.send_json({"error": str(error)}, 409)
                     return
@@ -1855,6 +2320,7 @@ def main() -> None:
 
     def shutdown(_signum: int, _frame: object) -> None:
         JOBS.cancel_all()
+        LINT.close()
         AGENT.close()
         REPL.close()
         PROJECTS.close()
@@ -1873,6 +2339,7 @@ def main() -> None:
         server.serve_forever()
     finally:
         JOBS.cancel_all()
+        LINT.close()
         AGENT.close()
         REPL.close()
         PROJECTS.close()
