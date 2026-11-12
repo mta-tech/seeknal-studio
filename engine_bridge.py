@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import hashlib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +51,10 @@ def draft_options() -> dict:
 
 def graph(project: Path) -> dict:
     from seeknal.cli.main import _build_manifest_from_dag
-    from seeknal.workflow.dag import DAGBuilder
     from seeknal.workflow.state import load_state
 
-    builder = DAGBuilder(project_path=project)
+    project = project.resolve()
+    builder = _graph_builder(project)
     builder.build()
     manifest = _build_manifest_from_dag(builder, project.name)
     state = load_state(project / "target" / "run_state.json")
@@ -74,13 +75,333 @@ def graph(project: Path) -> dict:
             "row_count": item_state.row_count if item_state else None,
             "status": item_state.status if item_state else "not_run",
         })
+    parse_issues = [
+        {"path": None, "reason": error.replace(str(project), ".")[:500]}
+        for error in builder.get_parse_errors()
+        if error not in {issue["reason"] for issue in builder.advisory_issues}
+    ]
+    issues = [*builder.advisory_issues, *parse_issues]
     return {
         "nodes": sorted(nodes, key=lambda item: item["id"]),
         "edges": [
             {"source": edge.from_node, "target": edge.to_node}
             for edge in manifest.edges
         ],
+        "advisory": {"complete": not issues, "issues": issues},
     }
+
+
+def _graph_builder(project: Path):
+    """SDK DAG builder whose Python discovery is static and advisory only."""
+    from seeknal.workflow.dag import DAGBuilder
+
+    class AdvisoryDAGBuilder(DAGBuilder):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.advisory_issues: list[dict[str, object]] = []
+
+        def _parse_python_file(self, file_path: Path) -> None:
+            _graph_parse_python(self, file_path)
+
+        def _discover_yaml_files(self) -> list[Path]:
+            return _graph_discover_yaml(self, super()._discover_yaml_files())
+
+        def build(self) -> None:
+            _graph_build(self)
+
+    return AdvisoryDAGBuilder(project_path=project)
+
+
+def _graph_build(builder) -> None:
+    """Native build sequence with unsafe YAML paths filtered before reads."""
+    common_dir = builder.seeknal_dir / "common"
+    if common_dir.is_dir():
+        if _graph_safe_path(builder.project_path, common_dir, directory=True):
+            from seeknal.workflow.common.loader import load_common_config
+
+            builder._common_config = load_common_config(common_dir)
+        else:
+            _graph_issue(builder, common_dir, "Common-config directory path is unsafe; config skipped")
+    yaml_files = builder._discover_yaml_files()
+    python_files = builder._discover_python_files()
+    if not yaml_files and not python_files and not builder.advisory_issues:
+        raise ValueError(f"No YAML or Python files found in {builder.seeknal_dir}")
+    for yaml_file in yaml_files:
+        builder._parse_yaml_file(yaml_file)
+    for py_file in python_files:
+        builder._parse_python_file(py_file)
+    for node in builder.nodes.values():
+        builder._extract_dependencies(node)
+    builder._build_adjacency_lists()
+
+
+def _graph_safe_path(project: Path, path: Path, *, directory: bool = False) -> bool:
+    """Open a project-relative path without following any in-project symlink."""
+    from studio_lint import open_inside
+
+    try:
+        parts = path.absolute().relative_to(project).parts
+    except ValueError:
+        return False
+    if not parts or parts[0] != "seeknal" or any(part in {"", ".", ".."} for part in parts):
+        return False
+    descriptor = open_inside(project, parts)
+    if descriptor is None:
+        return False
+    try:
+        mode = os.fstat(descriptor).st_mode
+        return stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)
+    finally:
+        os.close(descriptor)
+
+
+def _graph_discover_yaml(builder, native_files: list[Path]) -> list[Path]:
+    """Keep native discovery order for safe leaves and report unsafe components."""
+    safe = []
+    for path in native_files:
+        if _graph_safe_path(builder.project_path, path):
+            safe.append(path)
+        else:
+            _graph_issue(builder, path, "YAML node path is unsafe or unreadable; node skipped")
+    for directory, folders, names in os.walk(builder.seeknal_dir, followlinks=False):
+        root = Path(directory)
+        for name in folders:
+            path = root / name
+            if path.is_symlink():
+                _graph_issue(builder, path, "YAML directory path is unsafe; contents skipped")
+        for name in names:
+            path = root / name
+            if path.suffix == ".yml" and path.is_symlink() and path not in native_files:
+                _graph_issue(builder, path, "YAML node path is unsafe; node skipped")
+    return safe
+
+
+def _graph_issue(builder, file_path: Path, reason: str) -> None:
+    try:
+        path = file_path.absolute().relative_to(builder.project_path).as_posix()
+    except ValueError:
+        path = file_path.name
+    issue = {"path": path, "reason": reason[:500]}
+    if issue not in builder.advisory_issues:
+        builder.advisory_issues.append(issue)
+        builder._parse_errors.append(reason[:500])
+
+
+def _graph_literal(node, default=None):
+    """Literal decorator metadata only; a sentinel marks dynamic expressions."""
+    import ast
+
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return default
+
+
+_GRAPH_DYNAMIC = object()
+_GRAPH_DECORATOR_FIELDS = {
+    "source": ("name", "source", "table", "columns", "tags", "materialization"),
+    "transform": ("name", "sql", "inputs", "tags", "materialization"),
+    "feature_group": ("name", "entity", "features", "inputs", "materialization", "tags"),
+    "second_order_aggregation": (
+        "name", "id_col", "feature_date_col", "features", "application_date_col",
+        "description", "owner", "tags", "materialization",
+    ),
+}
+
+
+def _graph_parse_python(builder, file_path: Path) -> None:
+    """Add literal decorated Python nodes without importing or evaluating them."""
+    import ast
+    from seeknal.workflow.dag import DAGNode
+    from studio_lint import INDEX_FILE_LIMIT, open_inside
+
+    project = builder.project_path
+    try:
+        relative = file_path.absolute().relative_to(project)
+        parts = relative.parts
+        if not parts or parts[0] != "seeknal" or any(part in {"", ".", ".."} for part in parts):
+            _graph_issue(builder, file_path, "Python pipeline path is unsafe or exceeds the advisory size limit")
+            return
+        descriptor = open_inside(project, parts)
+        if descriptor is None:
+            _graph_issue(builder, file_path, "Python pipeline path is unsafe or unreadable")
+            return
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            data = handle.read(INDEX_FILE_LIMIT + 1) if stat.S_ISREG(info.st_mode) else b""
+        if not stat.S_ISREG(info.st_mode) or len(data) > INDEX_FILE_LIMIT:
+            _graph_issue(builder, file_path, "Python pipeline path is unsafe or exceeds the advisory size limit")
+            return
+        text = data.decode("utf-8")
+        tree = ast.parse(text, filename=str(file_path))
+    except (OSError, UnicodeError) as error:
+        _graph_issue(builder, file_path, f"Python pipeline could not be read: {type(error).__name__}")
+        return
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
+        _graph_issue(builder, file_path, f"Python pipeline could not be parsed: {type(error).__name__}")
+        return
+
+    decorator_names = {*_GRAPH_DECORATOR_FIELDS, "materialize"}
+    aliases = {
+        alias.asname or alias.name: alias.name
+        for statement in tree.body
+        if isinstance(statement, ast.ImportFrom)
+        and statement.module in {"seeknal.pipeline", "seeknal.pipeline.decorators"}
+        for alias in statement.names
+        if alias.name in decorator_names
+    }
+    modules = {
+        alias.asname or alias.name
+        for statement in tree.body if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name in {"seeknal.pipeline", "seeknal.pipeline.decorators"}
+    }
+    for function in tree.body:
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in function.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            target = call.func if call else decorator
+            kind = _graph_decorator_kind(target, aliases, modules)
+            if kind not in _GRAPH_DECORATOR_FIELDS:
+                if call is not None and kind != "materialize":
+                    _graph_issue(
+                        builder, file_path,
+                        f"Decorator on {function.name} could not be identified statically; possible node omitted",
+                    )
+                continue
+            if call is None:
+                _graph_issue(builder, file_path, f"@{kind} on {function.name} is dynamic; node omitted")
+                continue
+            values = _graph_decorator_values(call, _GRAPH_DECORATOR_FIELDS[kind])
+            name = values.get("name", None)
+            if name is _GRAPH_DYNAMIC:
+                _graph_issue(builder, file_path, f"@{kind} name on {function.name} is dynamic; node omitted")
+                continue
+            if name is None and kind in {"transform", "feature_group"}:
+                name = function.name
+            if not isinstance(name, str) or not name:
+                _graph_issue(builder, file_path, f"@{kind} on {function.name} has no literal name; node omitted")
+                continue
+            dynamic = sorted(key for key, value in values.items() if value is _GRAPH_DYNAMIC)
+            if dynamic:
+                _graph_issue(
+                    builder, file_path,
+                    f"{kind}.{name} has dynamic decorator metadata: {', '.join(dynamic)}",
+                )
+            data = _graph_python_data(kind, name, values, function, builder, file_path)
+            qualified = f"{kind}.{name}"
+            if qualified in builder.nodes:
+                _graph_issue(builder, file_path, f"Duplicate node '{qualified}' in Python pipeline")
+                continue
+            description, owner, tags = data.get("description"), data.get("owner"), data.get("tags")
+            builder.nodes[qualified] = DAGNode(
+                qualified_name=qualified,
+                kind=builder.KIND_MAP[kind],
+                name=name,
+                file_path=str(project / relative),
+                yaml_data=data,
+                description=description if isinstance(description, str) else None,
+                owner=owner if isinstance(owner, str) else None,
+                tags=[tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else [],
+            )
+
+
+def _graph_decorator_kind(target, aliases: dict[str, str], modules: set[str]) -> str | None:
+    import ast
+
+    if isinstance(target, ast.Name):
+        return aliases.get(target.id)
+    if not isinstance(target, ast.Attribute):
+        return None
+    parts = []
+    node = target
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    dotted = ".".join(reversed(parts))
+    base, _, kind = dotted.rpartition(".")
+    return kind if base in modules and kind in {*_GRAPH_DECORATOR_FIELDS, "materialize"} else None
+
+
+def _graph_decorator_values(call, fields: tuple[str, ...]) -> dict[str, object]:
+    values = {
+        field: _graph_literal(value, _GRAPH_DYNAMIC)
+        for field, value in zip(fields, call.args)
+    }
+    for keyword in call.keywords:
+        if keyword.arg is not None:
+            values[keyword.arg] = _graph_literal(keyword.value, _GRAPH_DYNAMIC)
+    return values
+
+
+def _graph_python_data(kind: str, name: str, values: dict[str, object], function, builder, file_path: Path) -> dict[str, object]:
+    data: dict[str, object] = {"kind": kind, "name": name}
+    for field in ("description", "owner", "source", "table", "columns", "entity", "features"):
+        value = values.get(field)
+        if value is not _GRAPH_DYNAMIC and value is not None:
+            if field in {"description", "owner"} and not isinstance(value, str):
+                _graph_issue(builder, file_path, f"{kind}.{name} {field} is not literal text")
+                continue
+            data[field] = value
+    tags = values.get("tags")
+    data["tags"] = tags if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags) else []
+    if tags is not None and tags is not _GRAPH_DYNAMIC and data["tags"] != tags:
+        _graph_issue(builder, file_path, f"{kind}.{name} tags are not a literal list of strings")
+    inputs = values.get("inputs")
+    dependencies = []
+    if inputs is not None and inputs is not _GRAPH_DYNAMIC:
+        if isinstance(inputs, list) and all(isinstance(item, str) for item in inputs):
+            dependencies.extend(inputs)
+        else:
+            _graph_issue(builder, file_path, f"{kind}.{name} inputs are not a literal list of node ids")
+    dependencies.extend(_graph_function_refs(function, builder, file_path, f"{kind}.{name}"))
+    dependencies = list(dict.fromkeys(dependencies))
+    if dependencies:
+        data["inputs"] = [{"ref": dependency} for dependency in dependencies]
+    if kind == "second_order_aggregation" and dependencies:
+        data["source"] = dependencies[0]
+    return data
+
+
+def _graph_function_refs(function, builder, file_path: Path, node_id: str) -> list[str]:
+    import ast
+
+    refs = []
+
+    def is_ref(call):
+        return (
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "ref" and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "ctx"
+        )
+
+    class RefVisitor(ast.NodeVisitor):
+        def visit_Call(self, node: ast.Call):
+            call = node
+            if is_ref(call):
+                value = _graph_literal(call.args[0], _GRAPH_DYNAMIC) if call.args else _GRAPH_DYNAMIC
+                if isinstance(value, str) and value:
+                    refs.append(value)
+                else:
+                    _graph_issue(builder, file_path, f"{node_id} has a dynamic ctx.ref dependency")
+            self.generic_visit(call)
+
+        def skip_nested(self, node):
+            if any(is_ref(child) for child in ast.walk(node)):
+                _graph_issue(builder, file_path, f"{node_id} has nested-scope dependencies that are not resolved statically")
+
+        visit_FunctionDef = skip_nested
+        visit_AsyncFunctionDef = skip_nested
+        visit_Lambda = skip_nested
+        visit_ClassDef = skip_nested
+
+    visitor = RefVisitor()
+    for statement in function.body:
+        visitor.visit(statement)
+    return refs
 
 
 def preview(project: Path, node_id: str) -> dict:
@@ -187,6 +508,26 @@ def editor_details(project: Path, relative: str, content: str) -> dict:
     return {"kind": kind, "name": name, "destination": target.relative_to(project).as_posix()}
 
 
+def _input_table_replacements(refs: Iterable[object], *, preview: bool) -> dict[str, str]:
+    """Build unambiguous canonical/legacy spellings for declared inputs."""
+    replacements: dict[str, str] = {}
+    legacy_owners: dict[str, str] = {}
+    for number, ref in enumerate(refs):
+        if not isinstance(ref, str) or not re.fullmatch(r"[a-z_]+\.[A-Za-z0-9_-]+", ref):
+            raise ValueError("transform input ref is invalid")
+        canonical, legacy = ref.lower(), ref.replace(".", "_").lower()
+        if legacy in legacy_owners and legacy_owners[legacy] != canonical:
+            raise ValueError(f"declared inputs have a conflicting table spelling: {legacy}")
+        legacy_owners[legacy] = canonical
+        target = f"input_{number}" if preview else ref.replace(".", "_")
+        spellings = (canonical, legacy) if preview else (canonical, f"input_{number}")
+        for spelling in spellings:
+            if spelling in replacements and replacements[spelling].lower() != target.lower():
+                raise ValueError(f"declared inputs have a conflicting table spelling: {spelling}")
+            replacements[spelling] = target
+    return replacements
+
+
 def validate_draft(project: Path, relative: str) -> dict:
     """Run the SDK YAML dry-run while retaining its structured preview result."""
     import seeknal.workflow.dry_run as native_dry_run
@@ -200,6 +541,42 @@ def validate_draft(project: Path, relative: str) -> dict:
     native_execute_preview = native_dry_run.execute_preview
 
     def capture_preview(*args: Any, **kwargs: Any) -> Any:
+        # The pinned SDK preview registers declared inputs only as input_N.
+        # Normalize a copy of its already-validated metadata, never the reviewed file.
+        if args and isinstance(args[0], dict) and args[0].get("kind") == "transform":
+            data = args[0]
+            refs = [item.get("ref") if isinstance(item, dict) else None for item in data.get("inputs", [])]
+            replacements = _input_table_replacements(refs, preview=True)
+            sql = data.get("transform")
+            if isinstance(sql, str):
+                common_loader = None
+                native_common_loader = None
+                common_dir = project / "seeknal" / "common"
+                if common_dir.is_dir():
+                    import seeknal.workflow.common.loader as common_loader
+                    from seeknal.workflow.parameters.resolver import ParameterResolver
+
+                    native_common_loader = common_loader.load_common_config
+                    common = native_common_loader(common_dir)
+                    if common:
+                        # Match SDK ordering: resolve templates before parsing SQL.
+                        sql = ParameterResolver(common_config=common).resolve_string(sql)
+                    else:
+                        common_loader = None
+                normalized, rewritten = _rewrite_input_tables(sql, replacements)
+                args = ({**data, "transform": normalized}, *args[1:])
+                captured["rewritten_refs"] = rewritten
+                if common_loader is not None:
+                    # This bridge is a private one-job process. Prevent a second SDK
+                    # expansion (including templates introduced by a config value).
+                    common_loader.load_common_config = lambda *_args, **_kwargs: None
+                    try:
+                        result = native_execute_preview(*args, **kwargs)
+                    finally:
+                        assert native_common_loader is not None
+                        common_loader.load_common_config = native_common_loader
+                    captured["result"] = result
+                    return result
         result = native_execute_preview(*args, **kwargs)
         captured["result"] = result
         return result
@@ -271,14 +648,81 @@ def validate_draft(project: Path, relative: str) -> dict:
         "validation_error": reason,
         "validation_message": message,
         "preview": result,
+        "preview_rewritten_refs": captured.get("rewritten_refs", []),
     }
 
 
-def extract_sql(project: Path, relative: str, content: str) -> dict:
+def _rewrite_input_tables(sql: str, replacements: dict[str, str]) -> tuple[str, list[dict[str, str]]]:
+    """Rewrite declared physical inputs while preserving CTEs, aliases and literals."""
     import sqlglot
     from sqlglot import exp
     from sqlglot.errors import ParseError
     from sqlglot.optimizer.scope import Scope, traverse_scope
+    from sqlglot.tokens import TokenType
+
+    try:
+        tokens = sqlglot.tokenize(sql, read="duckdb")
+        if any(left.token_type == right.token_type == TokenType.L_BRACE
+               for left, right in zip(tokens, tokens[1:])):
+            # Preserve literal/comment braces, but never parse an unresolved
+            # template as SQLGlot's valid nested-struct expression.
+            raise ValueError("SQL preview contains an unresolved common-config template")
+        statements = [statement for statement in sqlglot.parse(sql, read="duckdb") if statement is not None]
+    except ParseError as error:
+        raise ValueError(f"transform SQL could not be parsed: {error}") from error
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        raise ValueError("transform SQL must be a single query")
+    expression = statements[0]
+    replacements = {key.lower(): value for key, value in replacements.items()}
+    cte_names = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
+    scopes = traverse_scope(expression)
+    if scopes is None:
+        raise ValueError("transform SQL must be a query")
+    rewritten = []
+    seen = set()
+    for scope in scopes:
+        for table in scope.tables or []:
+            if isinstance(scope.sources.get(table.alias_or_name), Scope):
+                continue
+            if table.catalog:
+                # A declared kind.name input does not identify an external catalog.
+                continue
+            original = f"{table.db}.{table.name}" if table.db else table.name
+            replacement = replacements.get(original.lower())
+            if replacement is None:
+                continue
+            existing_source = next((source for name, source in scope.sources.items()
+                                    if name.lower() == replacement.lower()), None)
+            if replacement.lower() in cte_names or (existing_source is not None and existing_source is not table):
+                raise ValueError(f"input alias {replacement} is shadowed in this query; rename the conflicting CTE or table alias")
+            if not table.alias:
+                bare_qualifier_unique = sum(
+                    not other.alias and other.name.lower() == table.name.lower()
+                    for other in scope.tables or []
+                ) == 1
+                for column in scope.columns:
+                    qualifier_matches = (
+                        not column.catalog and column.table.lower() == table.name.lower()
+                        and (
+                            (bool(table.db) and column.db.lower() == table.db.lower())
+                            or (not column.db and bare_qualifier_unique)
+                        )
+                    )
+                    if qualifier_matches:
+                        column.set("table", exp.to_identifier(replacement, quoted=True))
+                        column.set("db", None)
+                        column.set("catalog", None)
+            table.set("this", exp.to_identifier(replacement, quoted=True))
+            table.set("db", None)
+            table.set("catalog", None)
+            if (original, replacement) not in seen:
+                seen.add((original, replacement))
+                rewritten.append({"from": original, "to": replacement})
+    # The pinned SDK recognizes lowercase ref(...); preserve function spelling.
+    return expression.sql(dialect="duckdb", normalize_functions=False), rewritten
+
+
+def extract_sql(project: Path, relative: str, content: str) -> dict[str, object]:
     import yaml
 
     target = (project / relative).resolve()
@@ -306,49 +750,9 @@ def extract_sql(project: Path, relative: str, content: str) -> dict:
         if not isinstance(ref, str) or not re.fullmatch(r"[a-z_]+\.[A-Za-z0-9_-]+", ref):
             raise ValueError("transform input ref is invalid")
         refs.append(ref)
-    replacements = {ref: ref.replace(".", "_") for ref in refs}
-    replacements.update({f"input_{index}": ref.replace(".", "_") for index, ref in enumerate(refs)})
-    try:
-        expression = sqlglot.parse_one(sql, read="duckdb")
-    except ParseError as error:
-        raise ValueError(f"transform SQL could not be parsed: {error}") from error
-    scopes = traverse_scope(expression)
-    if scopes is None:
-        raise ValueError("transform SQL must be a query")
-    rewritten = []
-    seen = set()
-    for scope in scopes:
-        for table in scope.tables or []:
-            if isinstance(scope.sources.get(table.alias_or_name), Scope):
-                continue
-            original = f"{table.db}.{table.name}" if table.db else table.name
-            replacement = replacements.get(original)
-            if replacement is None:
-                continue
-            if not table.alias:
-                for column in scope.columns:
-                    qualifier_matches = (
-                        column.table == table.name
-                        and (
-                            (bool(table.db) and column.db == table.db)
-                            or (not table.db and not column.db)
-                        )
-                    )
-                    if qualifier_matches:
-                        column.set("table", exp.to_identifier(replacement, quoted=True))
-                        column.set("db", None)
-                        column.set("catalog", None)
-            table.set("this", exp.to_identifier(replacement, quoted=True))
-            table.set("db", None)
-            table.set("catalog", None)
-            if (original, replacement) not in seen:
-                seen.add((original, replacement))
-                rewritten.append({"from": original, "to": replacement})
-    return {
-        "sql": sql.strip(),
-        "repl_sql": expression.sql(dialect="duckdb"),
-        "rewritten_refs": rewritten,
-    }
+    replacements = _input_table_replacements(refs, preview=False)
+    repl_sql, rewritten = _rewrite_input_tables(sql, replacements)
+    return {"sql": sql.strip(), "repl_sql": repl_sql, "rewritten_refs": rewritten}
 
 
 def diagnostics(project: Path, payload: str) -> dict:
@@ -382,19 +786,34 @@ def lint_worker(project: Path) -> None:
             if not isinstance(request, dict):
                 raise ValueError("lint worker request must be an object")
             request_id = request.get("id")
-            if request.get("action", "diagnostics") != "diagnostics":
+            action = request.get("action", "diagnostics")
+            if action not in {"diagnostics", "completion"}:
                 raise ValueError("unsupported lint worker action")
             if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
                 raise ValueError("lint worker request needs an id")
             if not isinstance(request.get("path"), str) or not isinstance(request.get("content"), str):
                 raise ValueError("diagnostics request needs path and content")
+            position = request.get("position")
+            if action == "completion" and (
+                not isinstance(position, dict) or any(
+                    not isinstance(position.get(key), int) or isinstance(position.get(key), bool)
+                    or position[key] < 0 for key in ("line", "character")
+                )
+            ):
+                raise ValueError("completion position needs nonnegative integer line and character")
             files, signature = studio_lint.discover_project_files(project)
             if cached_index is None or signature != cached_signature:
                 cached_index = studio_lint.ProjectIndex(project, files)
                 cached_signature = signature
-            result = studio_lint.lint(
-                project, request["path"], request["content"], cached_index,
-            )
+            if action == "completion":
+                assert isinstance(position, dict)
+                result = studio_lint.completion(
+                    project, request["path"], request["content"], position, cached_index,
+                )
+            else:
+                result = studio_lint.lint(
+                    project, request["path"], request["content"], cached_index,
+                )
             reply = {"id": request_id, **result, "rss_bytes": _rss_bytes()}
         except Exception as error:
             reply = {

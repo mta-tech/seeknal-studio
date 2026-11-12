@@ -39,6 +39,7 @@ VALUE_LIMIT = 120
 PATH_LIMIT = 1_000
 MAX_SYMBOLS = 2_000
 MAX_TARGETS = 500
+MAX_COMPLETIONS = 200
 ANNOTATE_BUDGET = 0.010  # seconds of sqlglot type annotation per lint
 ANNOTATE_NODE_LIMIT = 2_000  # larger statements are not annotated (about 10 ms of annotate_types)
 DEFINITION_FILES = 50  # upstream node files read per lint to locate definitions
@@ -409,6 +410,439 @@ def lint(project: Path, relative: str, content: str, index: ProjectIndex | None 
             "code": "symbols", "reason": f"more than {MAX_SYMBOLS} symbols or {MAX_TARGETS} targets; the rest are not shown",
         })
     return result
+
+
+def completion(
+    project: Path, relative: str, content: str, position: dict[str, int],
+    index: ProjectIndex | None = None,
+) -> dict[str, object]:
+    """Return bounded, parse-only completion candidates at one UTF-16 position.
+
+    Completion only analyses YAML and SQL text. It never imports project code,
+    executes SQL, or mutates the project. Invalid/inexact locations return an
+    empty reply so an advisory editor feature cannot interfere with editing.
+    """
+    lines = content.split("\n")
+    cursor = completion_cursor(lines, position)
+    empty = completion_reply(lines, cursor, None, cursor[1], cursor[1], [])
+    if cursor[0] >= len(lines) or relative.endswith(".py") or flow_too_deep(content) is not None:
+        return empty
+    try:
+        loader = yaml.SafeLoader(content)
+        try:
+            root = loader.get_single_node()
+            size = expanded_size(root, YAML_NODE_LIMIT) if root is not None else 0
+            if not isinstance(root, yaml.MappingNode) or size is None or size > YAML_NODE_LIMIT:
+                return empty
+            data = loader.construct_document(root)
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, ValueError, RecursionError, MemoryError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    fields = {key.value: (key, value) for key, value in root.value if isinstance(key, yaml.ScalarNode)}
+    inputs = read_inputs(fields.get("inputs"))
+    index = index or ProjectIndex(project)
+    schemas = SchemaResolver(project, index)
+
+    input_value = completion_input_value(fields.get("inputs"), cursor)
+    if input_value is not None:
+        start, end = completion_word(lines[cursor[0]], cursor[1], dotted=True)
+        return completion_reply(
+            lines, cursor, "node", start, end,
+            completion_node_items(index, prefix=input_value.removeprefix("ref:")),
+        )
+
+    transform = fields.get("transform")
+    if transform is None or not isinstance(transform[1], yaml.ScalarNode):
+        return empty
+    value = transform[1]
+    origin = sql_origin(value, lines)
+    if origin is None:
+        return empty
+    sql = completion_sql_text(value, lines, cursor, origin)
+    sql_position = completion_sql_position(sql, lines, cursor, origin)
+    if sql_position is None:
+        return empty
+    before = sql[:sql_position]
+    code, ref_prefix, in_code = completion_lex_prefix(before)
+    if ref_prefix is not None:
+        start = cursor[1] - len(ref_prefix)
+        _, end = completion_word(lines[cursor[0]], cursor[1], dotted=True)
+        return completion_reply(
+            lines, cursor, "node", start, end,
+            completion_node_items(index, prefix=ref_prefix),
+        )
+    if not in_code:
+        return empty
+
+    word_start, word_end = completion_word(lines[cursor[0]], cursor[1])
+    sql_word_start = sql_position - (cursor[1] - word_start)
+    table_start = completion_table_start(code)
+    if table_start is not None:
+        start = cursor[1] - (sql_position - table_start)
+        _, end = completion_word(lines[cursor[0]], cursor[1], dotted=True)
+        return completion_reply(
+            lines, cursor, "table", start, end,
+            completion_table_items(index, inputs, sql),
+        )
+
+    qualifier = re.search(r"([A-Za-z_][\w$]*)\.([A-Za-z_]\w*)?\Z", code)
+    if qualifier:
+        return completion_reply(
+            lines, cursor, "column", word_start, word_end,
+            completion_column_items(
+                project, index, schemas, inputs, sql, sql_position,
+                sql_word_start, qualifier.group(1),
+            ),
+        )
+
+    return completion_reply(
+        lines, cursor, "column", word_start, word_end,
+        completion_column_items(project, index, schemas, inputs, sql, sql_position, sql_word_start),
+    )
+
+
+def completion_cursor(lines: list[str], position: dict[str, int]) -> tuple[int, int]:
+    """Clamp a UTF-16 LSP position and convert its character to code points."""
+    line = position.get("line") if isinstance(position, dict) else 0
+    character = position.get("character") if isinstance(position, dict) else 0
+    line = line if isinstance(line, int) and not isinstance(line, bool) else 0
+    character = character if isinstance(character, int) and not isinstance(character, bool) else 0
+    line = min(max(line, 0), max(len(lines) - 1, 0))
+    text, units, column = lines[line], 0, 0
+    for item in text:
+        width = 2 if ord(item) > 0xFFFF else 1
+        if units + width > max(character, 0):
+            break
+        units += width
+        column += 1
+    return line, column
+
+
+def completion_word(line: str, cursor: int, *, dotted: bool = False) -> tuple[int, int]:
+    allowed = r"[\w.$-]" if dotted else r"[\w$]"
+    start, end = cursor, cursor
+    while start > 0 and re.fullmatch(allowed, line[start - 1], re.UNICODE):
+        start -= 1
+    while end < len(line) and re.fullmatch(allowed, line[end], re.UNICODE):
+        end += 1
+    return start, end
+
+
+def completion_reply(
+    lines: list[str], cursor: tuple[int, int], context: str | None,
+    start: int, end: int, candidates: list[dict[str, str]],
+) -> dict[str, object]:
+    column = utf16_columns(lines)
+    unique = []
+    seen = set()
+    for item in candidates:
+        key = (item.get("label"), item.get("insertText"), item.get("kind"))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    unique.sort(key=lambda item: (item.get("sortText", item["label"].lower()), item["label"].lower()))
+    return {
+        "context": context,
+        "isIncomplete": len(unique) > MAX_COMPLETIONS,
+        "replace": {
+            "start": {"line": cursor[0], "character": column(cursor[0], start)},
+            "end": {"line": cursor[0], "character": column(cursor[0], end)},
+        },
+        "items": unique[:MAX_COMPLETIONS],
+    }
+
+
+def completion_input_value(entry: tuple[yaml.ScalarNode, yaml.Node] | None, cursor: tuple[int, int]) -> str | None:
+    """Value under `inputs` when it is a scalar ref entry."""
+    if entry is None:
+        return None
+    _, node = entry
+    values = []
+    if isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            if isinstance(item, yaml.MappingNode):
+                values.extend(value for key, value in item.value if getattr(key, "value", None) == "ref")
+            elif isinstance(item, yaml.ScalarNode):
+                values.append(item)
+    elif isinstance(node, yaml.MappingNode):
+        values.extend(value for _, value in node.value)
+    for value in values:
+        if isinstance(value, yaml.ScalarNode) and node_range(value)[0] <= cursor <= node_range(value)[1]:
+            return value.value if isinstance(value.value, str) else ""
+    return None
+
+
+def completion_sql_position(
+    sql: str, lines: list[str], cursor: tuple[int, int], origin: tuple[int, int],
+) -> int | None:
+    first, indent = origin
+    line, character = cursor
+    sql_lines = sql.split("\n")
+    offset = line - first
+    blank = line < len(lines) and not lines[line].strip()
+    if offset < 0 or offset >= len(sql_lines) or (character < indent and not blank):
+        return None
+    sql_column = max(character - indent, 0)
+    if sql_column > len(sql_lines[offset]):
+        return None
+    return sum(len(item) + 1 for item in sql_lines[:offset]) + sql_column
+
+
+def completion_sql_text(
+    node: yaml.ScalarNode, lines: list[str], cursor: tuple[int, int],
+    origin: tuple[int, int],
+) -> str:
+    """Exact editor SQL, including whitespace the YAML value discards."""
+    first, indent = origin
+    if node.style != "|":
+        return lines[first][indent:] if first < len(lines) else node.value
+    value_lines = node.value.split("\n")
+    count = max(len(value_lines), cursor[0] - first + 1)
+    return "\n".join(
+        lines[line][indent:] if line < len(lines) and len(lines[line]) >= indent else ""
+        for line in range(first, min(first + count, len(lines)))
+    )
+
+
+def completion_lex_prefix(text: str) -> tuple[str, str | None, bool]:
+    """Mask SQL strings/comments and identify an unfinished ref() string."""
+    characters = list(text)
+    state, quote_start = "code", None
+    index = 0
+    while index < len(characters):
+        current = characters[index]
+        following = characters[index + 1] if index + 1 < len(characters) else ""
+        if state == "code":
+            if current == "-" and following == "-":
+                characters[index] = characters[index + 1] = " "
+                state, index = "line-comment", index + 2
+                continue
+            if current == "/" and following == "*":
+                characters[index] = characters[index + 1] = " "
+                state, index = "block-comment", index + 2
+                continue
+            if current in {"'", '"'}:
+                state, quote_start = current, index
+                characters[index] = " "
+        elif state == "line-comment":
+            if current == "\n":
+                state = "code"
+            else:
+                characters[index] = " "
+        elif state == "block-comment":
+            characters[index] = " "
+            if current == "*" and following == "/":
+                characters[index + 1] = " "
+                state, index = "code", index + 2
+                continue
+        else:
+            characters[index] = " "
+            if current == state:
+                if following == state:  # SQL quote escaping: '' or ""
+                    characters[index + 1] = " "
+                    index += 2
+                    continue
+                state, quote_start = "code", None
+        index += 1
+    ref_prefix = None
+    if state in {"'", '"'} and quote_start is not None:
+        code = "".join(characters[:quote_start])
+        if re.search(r"\bref\s*\(\s*$", code, re.IGNORECASE):
+            ref_prefix = text[quote_start + 1:]
+    return "".join(characters), ref_prefix, state == "code"
+
+
+def completion_node_items(
+    index: ProjectIndex, *, prefix: str = "",
+) -> list[dict[str, str]]:
+    lowered = prefix.lower().removeprefix("ref:")
+    return [
+        completion_item(
+            node, "node", node,
+            completion_node_detail(node, index), f"1{node.lower()}",
+        )
+        for node in sorted(index.nodes)
+        if not lowered or node.lower().startswith(lowered)
+    ]
+
+
+def completion_node_detail(node: str, index: ProjectIndex) -> str:
+    meta = index.meta.get(node, {})
+    declared = meta.get("columns")
+    count = len(declared) if declared is not None else None
+    path = meta.get("path")
+    return " · ".join(item for item in (
+        meta.get("kind"), f"{count} declared columns" if count is not None else None,
+        path,
+    ) if item)
+
+
+def completion_item(
+    label: str, kind: str, insert: str, detail: str = "", sort: str = "",
+) -> dict[str, str]:
+    return {
+        "label": clip(label), "kind": kind, "detail": clip(detail, MESSAGE_LIMIT),
+        "insertText": clip(insert), "sortText": sort or label.lower(),
+    }
+
+
+def completion_ctes(sql: str) -> list[str]:
+    code, _, _ = completion_lex_prefix(sql)
+    return list(dict.fromkeys(
+        match.group(1) for match in re.finditer(
+            r"(?:\bWITH|,)\s*([A-Za-z_]\w*)\s*(?:\([^)]*\)\s*)?AS\s*\(",
+            code, re.IGNORECASE,
+        )
+    ))
+
+
+def completion_table_items(
+    index: ProjectIndex, inputs: "Inputs", sql: str,
+) -> list[dict[str, str]]:
+    items = []
+    for position, node in enumerate(inputs.positions):
+        items.append(completion_item(
+            f"input_{position}", "input", f"input_{position}",
+            node or "input has no resolvable ref", f"0{position:06}",
+        ))
+    if inputs.count == 1:
+        items.append(completion_item("__THIS__", "input", "__THIS__", inputs.positions[0] or "single input", "0000000"))
+    for name, node in sorted(inputs.mapping.items()):
+        items.append(completion_item(f"${name}", "input", f"${name}", node, f"0{name.lower()}"))
+    for cte in completion_ctes(sql):
+        items.append(completion_item(cte, "cte", cte, "query CTE", f"0{cte.lower()}"))
+    declared = inputs.declared
+    for node in sorted(index.nodes):
+        detail = completion_node_detail(node, index)
+        if node.lower() not in declared:
+            detail = f"{detail} · not in inputs" if detail else "not in inputs"
+        items.append(completion_item(
+            node, "node", node, detail,
+            f"{0 if node.lower() in declared else 1}{node.lower()}",
+        ))
+    return items
+
+
+def completion_table_start(before: str) -> int | None:
+    match = re.search(r"(?:\bFROM|\bJOIN|,)\s+([\w.$]*)\Z", before, re.IGNORECASE)
+    if match is None:
+        return None
+    introducer = before[match.start():match.start(1)].lstrip().upper()
+    if introducer.startswith(("FROM", "JOIN")):
+        return match.start(1)
+    return match.start(1) if completion_in_from_clause(before[:match.start()]) else None
+
+
+def completion_in_from_clause(code: str) -> bool:
+    """Whether a comma at the cursor is in the current query's FROM list."""
+    depth = 0
+    for character in code:
+        depth = depth + 1 if character == "(" else max(depth - 1, 0) if character == ")" else depth
+    current_depth, depth, in_from = depth, 0, False
+    for match in re.finditer(r"[()]|[A-Za-z_]\w*", code):
+        token = match.group().upper()
+        if token == "(":
+            depth += 1
+            continue
+        if token == ")":
+            depth = max(depth - 1, 0)
+            if depth < current_depth:
+                in_from = False
+            continue
+        if depth != current_depth:
+            continue
+        if token == "FROM":
+            in_from = True
+        elif token in {"WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT"}:
+            in_from = False
+    return in_from
+
+
+def completion_column_items(
+    project: Path, index: ProjectIndex, schemas: "SchemaResolver", inputs: "Inputs",
+    sql: str, sql_position: int, word_start: int, qualifier: str | None = None,
+) -> list[dict[str, str]]:
+    """Columns visible at the cursor; fall back to all input schemas."""
+    from sqlglot.errors import OptimizeError, ParseError, SchemaError, TokenError
+    from sqlglot.optimizer.scope import traverse_scope
+
+    marker = "__studio_cursor__"
+    candidate = sql[:word_start] + marker + sql[sql_position:]
+    try:
+        masked, _, _, placeholders = mask_sql(candidate, inputs.names if inputs.form == "mapping" else [])
+        statements = parse_sql(masked)
+        tables = TableResolver(statements, inputs, index, placeholders)
+        marker_scope = None
+        aliases = []
+        for statement in statements:
+            scopes = traverse_scope(statement) or []
+            sources, _, _ = analyse_scopes(scopes, tables, schemas)
+            for scope in scopes:
+                if any(column.name == marker for column in scope.columns):
+                    marker_scope = (scope, sources.get(id(scope), {}))
+                    aliases = [
+                        projection.alias_or_name for projection in getattr(scope.expression, "expressions", [])
+                        if projection.alias_or_name and projection.alias_or_name != marker
+                    ]
+                    break
+            if marker_scope:
+                break
+        if marker_scope:
+            scope, found = marker_scope
+            selected = list(found.items())
+            if qualifier:
+                selected = [(name, source) for name, source in selected if name.lower() == qualifier.lower()]
+            return completion_sources(selected, unresolved=False) + [
+                completion_item(alias, "alias", alias, "select alias", f"1{alias.lower()}")
+                for alias in aliases
+            ]
+    except (ParseError, TokenError, OptimizeError, SchemaError, RecursionError):
+        pass
+    selected = []
+    for raw, _ in inputs.refs:
+        node = index.resolve(raw.removeprefix("ref:"))
+        if node:
+            selected.append((node, Source(schemas.schema(node), node, node)))
+    if qualifier:
+        aliases = completion_alias_nodes(sql, index, inputs)
+        node = aliases.get(qualifier.lower())
+        selected = [(qualifier, Source(schemas.schema(node), node, node))] if node else []
+    return completion_sources(selected, unresolved=True)
+
+
+def completion_alias_nodes(sql: str, index: ProjectIndex, inputs: "Inputs") -> dict[str, str]:
+    aliases = {}
+    code, _, _ = completion_lex_prefix(sql)
+    for match in re.finditer(
+        r"(?:\bFROM|\bJOIN)\s+([\w.]+)(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?",
+        code, re.IGNORECASE,
+    ):
+        table, alias = match.group(1), match.group(2)
+        node = index.resolve(table) or bare_node(table, index)
+        input_alias = INPUT_ALIAS.fullmatch(table)
+        if node is None and input_alias:
+            position = int(input_alias.group(1))
+            raw = inputs.positions[position] if position < len(inputs.positions) else None
+            node = index.resolve(raw) if raw else None
+        if node:
+            aliases[(alias or table).lower()] = node
+    return aliases
+
+
+def completion_sources(selected: list[tuple[str, "Source"]], *, unresolved: bool) -> list[dict[str, str]]:
+    items = []
+    for alias, source in selected:
+        for name, info in zip(source.names or [], source.columns or []):
+            data_type = info_type(info)
+            owner = source.node or source.label or alias
+            detail = " · ".join(item for item in (
+                data_type, owner, "not resolved" if unresolved else None,
+            ) if item)
+            items.append(completion_item(name, "column", name, detail, f"0{name.lower()}"))
+    return items
 
 
 class Symbols:

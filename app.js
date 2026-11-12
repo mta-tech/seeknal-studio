@@ -143,6 +143,54 @@ function diagnosticsResponseCurrent(response, current) {
   return Boolean(response && current && response.path === current.path && response.version === current.version);
 }
 
+function completionResponseCurrent(response, current) {
+  return Boolean(response && current && response.path === current.path && response.version === current.version);
+}
+
+function completionTrigger(content, offset, manual = false) {
+  if (manual) return "manual";
+  const before = String(content).slice(0, Math.max(0, offset));
+  if (/\.$/.test(before)) return "dot";
+  if (/\bref\s*\(\s*['"]$/i.test(before)) return "ref";
+  if (/\b(?:FROM|JOIN)\s+$/i.test(before)) return "table";
+  const word = before.match(/[A-Za-z_][A-Za-z0-9_]*$/)?.[0] || "";
+  return word.length === 2 ? "word" : null;
+}
+
+function filterCompletionItems(items, query) {
+  const needle = String(query || "").toLocaleLowerCase();
+  return (Array.isArray(items) ? items : [])
+    .filter(item => item && typeof item.label === "string" && (!needle
+      || item.label.toLocaleLowerCase().startsWith(needle)
+      || String(item.insertText || "").toLocaleLowerCase().startsWith(needle)))
+    .sort((left, right) => String(left.sortText || left.label).localeCompare(String(right.sortText || right.label)));
+}
+
+function completionCacheUpdate(cache, content, caret) {
+  if (!cache || !Number.isInteger(caret) || caret < cache.start) return null;
+  const prefix = cache.content.slice(0, cache.start), suffix = cache.content.slice(cache.end);
+  const currentEnd = content.length - suffix.length;
+  if (currentEnd < caret || content.slice(0, cache.start) !== prefix || content.slice(currentEnd) !== suffix) return null;
+  const query = content.slice(cache.start, caret);
+  const allowed = cache.context === "column" ? /^[A-Za-z0-9_$]*$/ : /^[A-Za-z0-9_.$-]*$/;
+  return allowed.test(query) && allowed.test(content.slice(cache.start, currentEnd))
+    ? { query, currentEnd, currentCaret: caret } : null;
+}
+
+function completionKeyAction(event, open) {
+  if (event?.isComposing) return null;
+  const key = event?.key || "";
+  if (!open) {
+    if ((event?.ctrlKey && key === " ") || ((event?.metaKey || event?.ctrlKey) && key.toLowerCase() === "i")) return "request";
+    return null;
+  }
+  if (key === "ArrowDown") return "next";
+  if (key === "ArrowUp") return "previous";
+  if (key === "Enter" || key === "Tab") return "accept";
+  if (key === "Escape") return "close";
+  return null;
+}
+
 // Next diagnostics state for a lint response, or null when the response is stale. An
 // "unavailable" response keeps the previous diagnostics of the same file (the editor clamps
 // them to the current text), records the reason, and marks them stale when they were
@@ -383,6 +431,7 @@ const state = {
   editorPrepareGeneration: { value: 0 },
   editorValidation: null,
   diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null, pendingDefinition: null },
+  completion: { supported: true, controller: null, timer: null, request: 0, open: false, items: [], filtered: [], selected: 0, cache: null },
   definitionBack: null,
 };
 
@@ -541,12 +590,58 @@ async function initialize() {
 }
 
 function normalizeGraph(graph) {
+  const issues = Array.isArray(graph?.advisory?.issues) ? graph.advisory.issues
+    .filter(issue => issue && typeof issue.reason === "string" && issue.reason.trim())
+    .map(issue => ({
+      path: typeof issue.path === "string" && issue.path ? issue.path.slice(0, 500) : null,
+      reason: issue.reason.trim().slice(0, 500),
+    })) : [];
   return {
     fresh: graph.fresh !== false && graph.freshness !== "stale",
     freshness: graph.freshness || (graph.fresh === false ? "stale" : "current"),
     nodes: Array.isArray(graph.nodes) ? graph.nodes.map(node => ({ ...node, id: String(node.id || `${node.kind}.${node.name}`) })) : [],
     edges: Array.isArray(graph.edges) ? graph.edges.map(edge => ({ source: String(edge.source), target: String(edge.target) })) : [],
+    advisory: { complete: graph?.advisory?.complete !== false && issues.length === 0, issues },
   };
+}
+
+function graphAdvisorySummary(graph) {
+  if (graph?.advisory?.complete !== false) return "";
+  const count = graph.advisory.issues.length;
+  return count ? `graph incomplete · ${count} definition${count === 1 ? "" : "s"} skipped` : "graph incomplete";
+}
+
+function graphStatusText(graph, { dirty = false, query = "", matches = 0, visible = 0 } = {}) {
+  const advisory = graphAdvisorySummary(graph);
+  let status;
+  if (String(query).trim()) status = matches ? `${matches} match${matches === 1 ? "" : "es"} · ${visible} in context` : "no matches · reset search";
+  else if (dirty) status = "saved graph · buffer modified";
+  else if (graph?.fresh === false) status = "graph stale · validate or run";
+  else status = advisory || "graph current";
+  return advisory && status !== advisory ? `${status} · ${advisory}` : status;
+}
+
+function graphEmptyText(graph, query = "") {
+  if (String(query).trim()) return `No pipeline nodes match “${String(query).trim()}”. Reset search to restore the graph.`;
+  const count = graph?.advisory?.complete === false ? graph.advisory.issues.length : 0;
+  if (count) return `The graph is incomplete because ${count} pipeline definition${count === 1 ? " was" : "s were"} skipped.`;
+  return graph?.advisory?.complete === false ? "The graph is incomplete because some pipeline definitions could not be inspected." : "No pipeline nodes found in this project.";
+}
+
+function renderGraphStatus({ query = state.graphQuery, matches = null, visible = null } = {}) {
+  const normalized = String(query || "").trim().toLowerCase();
+  if (normalized && (matches === null || visible === null)) {
+    const matched = new Set(state.graph.nodes.filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(normalized)).map(node => node.id));
+    const context = new Set(matched);
+    for (const edge of state.graph.edges) if (matched.has(edge.source) || matched.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
+    matches = matched.size;
+    visible = state.graph.nodes.filter(node => context.has(node.id)).length;
+  }
+  const status = $("#graph-state");
+  const incomplete = state.graph.advisory?.complete === false;
+  status.textContent = graphStatusText(state.graph, { dirty: state.dirty, query: normalized, matches: matches || 0, visible: visible || 0 });
+  status.classList.toggle("stale", state.dirty || state.graph.fresh === false || incomplete || Boolean(normalized && !matches));
+  status.title = incomplete ? state.graph.advisory.issues.slice(0, 10).map(issue => [issue.path, issue.reason].filter(Boolean).join(": ")).join("\n") : "";
 }
 
 function renderProject() {
@@ -738,25 +833,23 @@ function renderGraph() {
   nodesRoot.replaceChildren();
   $("#node-count").textContent = `${state.graph.nodes.length} nodes`;
   $("#edge-count").textContent = `${state.graph.edges.length} dependencies`;
-  const graphStale = state.dirty || state.graph.fresh === false;
-  $("#graph-state").textContent = state.dirty ? "saved graph · buffer modified" : graphStale ? "graph stale · validate or run" : "graph current";
-  $("#graph-state").classList.toggle("stale", graphStale);
   const query = state.graphQuery.trim().toLowerCase();
   let visibleNodes = state.graph.nodes;
   let visibleEdges = state.graph.edges;
+  let matchCount = 0;
   if (query) {
     const matches = new Set(state.graph.nodes.filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(query)).map(node => node.id));
+    matchCount = matches.size;
     const context = new Set(matches);
     for (const edge of state.graph.edges) if (matches.has(edge.source) || matches.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
     visibleNodes = state.graph.nodes.filter(node => context.has(node.id));
     visibleEdges = state.graph.edges.filter(edge => context.has(edge.source) && context.has(edge.target));
-    $("#graph-state").textContent = matches.size ? `${matches.size} match${matches.size === 1 ? "" : "es"} · ${visibleNodes.length} in context` : "no matches · reset search";
-    $("#graph-state").classList.toggle("stale", matches.size === 0);
   }
+  renderGraphStatus({ query, matches: matchCount, visible: visibleNodes.length });
   if (!visibleNodes.length) {
     const empty = document.createElement("div");
     empty.className = "graph-empty";
-    empty.textContent = query ? `No pipeline nodes match “${state.graphQuery.trim()}”. Reset search to restore the graph.` : "No pipeline nodes found in this project.";
+    empty.textContent = graphEmptyText(state.graph, state.graphQuery);
     nodesRoot.append(empty);
     $("#graph-edges").replaceChildren();
     return;
@@ -783,7 +876,7 @@ function renderGraph() {
     $(".row-count", button).textContent = Number.isFinite(rowCount) ? `${rowCount.toLocaleString()} rows` : "Not executed";
     const status = String(node.status || "unknown").toLowerCase();
     const statusEl = $(".node-state", button);
-    if (status === "stale" || node.stale || state.graph.fresh === false) {
+    if (status === "stale" || node.stale || (state.graph.fresh === false && node.fresh !== true)) {
       statusEl.classList.add("stale");
       statusEl.textContent = "!";
     } else if (!(status === "success" || status === "succeeded" || Number.isFinite(rowCount))) {
@@ -883,6 +976,8 @@ function canSwitchProject() {
 async function openFile(path, { guard = true } = {}) {
   if (path === state.selectedFile) return;
   if (guard && !canLeaveBuffer()) return;
+  state.completion.controller?.abort();
+  closeCompletion({ clearCache: true });
   nextRequestGeneration(state.editorPrepareGeneration);
   try {
     const request = ++state.fileRequest;
@@ -1237,6 +1332,182 @@ function editorMetrics(editor) {
   };
 }
 
+function completionEligible(path = "") {
+  return /\.ya?ml$/i.test(path) && isPipelinePath(path);
+}
+
+function completionOffsets(content, replace) {
+  const start = replace?.start, end = replace?.end;
+  if (![start?.line, start?.character, end?.line, end?.character].every(value => Number.isInteger(value) && value >= 0)) return null;
+  if (comparePositions(start, end) > 0) return null;
+  const startOffset = positionToOffset(content, start), endOffset = positionToOffset(content, end);
+  if (comparePositions(offsetToPosition(content, startOffset), start) !== 0 || comparePositions(offsetToPosition(content, endOffset), end) !== 0) return null;
+  return { start: startOffset, end: endOffset };
+}
+
+function closeCompletion({ clearCache = false } = {}) {
+  const completion = state.completion;
+  clearTimeout(completion.timer);
+  completion.timer = null;
+  if (completion.controller) {
+    completion.controller.abort();
+    completion.controller = null;
+    completion.request += 1;
+  }
+  completion.open = false;
+  completion.filtered = [];
+  completion.selected = 0;
+  if (clearCache) completion.cache = null;
+  const popup = $("#completion-popup"), editor = $("#code-editor");
+  if (popup) { popup.hidden = true; popup.replaceChildren(); }
+  editor?.removeAttribute("aria-activedescendant");
+}
+
+function renderCompletionPopup() {
+  const completion = state.completion, popup = $("#completion-popup"), editor = $("#code-editor");
+  if (!popup || !editor || !completion.filtered.length || !completion.cache) { closeCompletion(); return; }
+  completion.selected = Math.max(0, Math.min(completion.selected, completion.filtered.length - 1));
+  popup.replaceChildren();
+  completion.filtered.forEach((item, index) => {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.id = `completion-option-${index}`;
+    option.className = "completion-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(index === completion.selected));
+    option.tabIndex = -1;
+    option.dataset.index = String(index);
+    option.dataset.label = item.label;
+    const label = document.createElement("span"), detail = document.createElement("small");
+    label.textContent = item.label;
+    detail.textContent = [item.kind, item.detail].filter(Boolean).join(" · ");
+    option.append(label, detail);
+    option.addEventListener("mousedown", event => { event.preventDefault(); acceptCompletion(index); });
+    popup.append(option);
+  });
+  popup.hidden = false;
+  const position = offsetToPosition(editor.value, editor.selectionStart), metrics = editorMetrics(editor), wrap = editor.parentElement.getBoundingClientRect();
+  const caretLeft = metrics.left - wrap.left + position.character * metrics.charWidth;
+  const caretTop = metrics.top - wrap.top + position.line * metrics.lineHeight;
+  const below = caretTop + metrics.lineHeight, above = caretTop - popup.offsetHeight;
+  const top = below + popup.offsetHeight <= wrap.height || above < 0 ? below : above;
+  popup.style.left = `${Math.max(0, Math.min(caretLeft, wrap.width - popup.offsetWidth))}px`;
+  popup.style.top = `${Math.max(0, Math.min(top, wrap.height - popup.offsetHeight))}px`;
+  completion.open = true;
+  editor.setAttribute("aria-activedescendant", `completion-option-${completion.selected}`);
+  popup.children[completion.selected]?.scrollIntoView({ block: "nearest" });
+}
+
+function updateCompletionFromCache() {
+  const completion = state.completion, cache = completion.cache, editor = $("#code-editor");
+  if (!cache || !editor || cache.path !== state.selectedFile || editor.selectionStart !== editor.selectionEnd) return false;
+  const content = editor.value, caret = editor.selectionStart;
+  const update = completionCacheUpdate(cache, content, caret);
+  if (!update) return false;
+  cache.currentEnd = update.currentEnd;
+  cache.currentCaret = update.currentCaret;
+  cache.version = state.diagnostics.version;
+  completion.filtered = filterCompletionItems(cache.items, update.query);
+  completion.selected = 0;
+  if (completion.filtered.length) renderCompletionPopup();
+  else closeCompletion();
+  return true;
+}
+
+async function requestCompletion({ manual = false } = {}) {
+  const completion = state.completion, editor = $("#code-editor"), path = state.selectedFile;
+  if (!completion.supported || !path || !completionEligible(path) || editor.disabled || editor.selectionStart !== editor.selectionEnd) { closeCompletion({ clearCache: true }); return; }
+  const content = editor.value, caret = editor.selectionStart, version = state.diagnostics.version;
+  const position = offsetToPosition(content, caret);
+  closeCompletion({ clearCache: true });
+  const request = ++completion.request;
+  const controller = new AbortController();
+  completion.controller = controller;
+  let response;
+  try {
+    response = await api("/api/completion", { method: "POST", body: { path, content, version, position }, signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    if (request !== completion.request) return;
+    if (error.status === 404) completion.supported = false;
+    closeCompletion({ clearCache: true });
+    return;
+  } finally {
+    if (completion.controller === controller) completion.controller = null;
+  }
+  const current = { path: state.selectedFile, version: state.diagnostics.version };
+  if (request !== completion.request || !completionResponseCurrent(response, current)
+      || editor.value !== content || editor.selectionStart !== caret || editor.selectionEnd !== caret) return;
+  if (response.unavailable) { closeCompletion({ clearCache: true }); return; }
+  const offsets = completionOffsets(content, response.replace);
+  if (!offsets || caret < offsets.start || caret > offsets.end) { closeCompletion({ clearCache: true }); return; }
+  const items = (Array.isArray(response.items) ? response.items : []).slice(0, 200);
+  completion.cache = { path, version, content, start: offsets.start, end: offsets.end, currentEnd: offsets.end, currentCaret: caret, items, context: response.context || null };
+  completion.filtered = filterCompletionItems(items, content.slice(offsets.start, caret));
+  completion.selected = 0;
+  if (completion.filtered.length) renderCompletionPopup();
+  else closeCompletion();
+}
+
+function scheduleCompletion({ manual = false, delay = manual ? 0 : 80 } = {}) {
+  const completion = state.completion;
+  clearTimeout(completion.timer);
+  if (manual) completion.controller?.abort();
+  completion.timer = setTimeout(() => { completion.timer = null; requestCompletion({ manual }); }, delay);
+}
+
+function updateCompletionAfterInput() {
+  const editor = $("#code-editor"), trigger = completionTrigger(editor.value, editor.selectionStart);
+  if (updateCompletionFromCache()) return;
+  const word = editor.value.slice(0, editor.selectionStart).match(/[A-Za-z_][A-Za-z0-9_]*$/)?.[0] || "";
+  if (trigger || (state.completion.controller && word.length >= 2)) scheduleCompletion();
+  else closeCompletion({ clearCache: true });
+}
+
+function moveCompletionSelection(delta) {
+  const completion = state.completion;
+  if (!completion.open || !completion.filtered.length) return;
+  completion.selected = (completion.selected + delta + completion.filtered.length) % completion.filtered.length;
+  renderCompletionPopup();
+}
+
+function acceptCompletion(index = state.completion.selected) {
+  const completion = state.completion, cache = completion.cache, editor = $("#code-editor"), item = completion.filtered[index];
+  if (!completion.open || !cache || !item || cache.path !== state.selectedFile || cache.version !== state.diagnostics.version) return false;
+  const start = cache.start, end = cache.currentEnd, caret = cache.currentCaret;
+  const current = editor.value;
+  if (start < 0 || end < start || end > current.length || editor.selectionStart !== caret || editor.selectionEnd !== caret
+      || current.slice(0, start) !== cache.content.slice(0, cache.start)
+      || current.slice(end) !== cache.content.slice(cache.end)) {
+    closeCompletion({ clearCache: true });
+    return false;
+  }
+  const text = String(item.insertText ?? item.label);
+  closeCompletion({ clearCache: true });
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  let inserted = false;
+  try { inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, text); } catch (_error) { inserted = false; }
+  if (!inserted) {
+    editor.setRangeText(text, start, end, "end");
+    editor.dispatchEvent(new Event("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+  }
+  return true;
+}
+
+function handleCompletionKey(event) {
+  const action = completionKeyAction(event, state.completion.open);
+  if (!action) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (action === "request") scheduleCompletion({ manual: true });
+  else if (action === "next") moveCompletionSelection(1);
+  else if (action === "previous") moveCompletionSelection(-1);
+  else if (action === "accept") acceptCompletion();
+  else closeCompletion();
+  return true;
+}
+
 // Diagnostics show at once; symbol info is added below once the pointer rests 300 ms on one character.
 function showDiagnosticTooltip(event) {
   const editor = event.currentTarget;
@@ -1299,9 +1570,7 @@ function markDirty() {
   }
   $("#save-status").textContent = state.editorFlow.kind === "draft" ? "Draft · not applied" : state.dirty ? "Unsaved" : "Saved · Active";
   syncFileSelection();
-  $("#graph-state").textContent = state.dirty ? "saved graph · buffer modified" : "graph current";
-  if (!state.dirty && state.graph.fresh === false) $("#graph-state").textContent = "graph stale · validate or run";
-  $("#graph-state").classList.toggle("stale", state.dirty || state.graph.fresh === false);
+  renderGraphStatus();
   if (state.currentDiff?.path === state.selectedFile) $("#draft-review-status").textContent = state.dirty ? "Draft buffer modified · Dry run will prepare this buffer" : `${state.currentDiff.path} → ${state.currentDiff.destination || "project"}`;
   if (state.repl.result) markReplStale("Editor buffer changed");
   updateEditorActions();
@@ -3324,13 +3593,23 @@ function openRunHistory() {
 }
 
 function bindEvents() {
-  $("#code-editor").addEventListener("input", () => { updateLineNumbers(); markDirty(); scheduleDiagnostics(); updateDiagnosticStatus(); });
-  for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, updateDiagnosticStatus);
+  $("#code-editor").addEventListener("input", event => {
+    updateLineNumbers(); markDirty(); scheduleDiagnostics();
+    if (event.isComposing) closeCompletion({ clearCache: true });
+    else updateCompletionAfterInput();
+    updateDiagnosticStatus();
+  });
+  for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, event => {
+    updateDiagnosticStatus();
+    if (type === "keyup" && state.completion.open && completionKeyAction(event, true)) return;
+    if (type !== "focus" && (state.completion.open || state.completion.controller) && !updateCompletionFromCache()) closeCompletion({ clearCache: true });
+  });
   $("#code-editor").addEventListener("mousemove", showDiagnosticTooltip);
   $("#code-editor").addEventListener("mouseleave", clearEditorHover);
   $("#code-editor").addEventListener("mousedown", event => definitionClick(event));
-  $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
+  $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); closeCompletion(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
   $("#code-editor").addEventListener("keydown", event => {
+    if (handleCompletionKey(event)) return;
     if (event.key === "F12" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); showCaretHover(); return; }
     const navigation = navigationKey(event, isMacPlatform(navigator));
     if (navigation) {
@@ -3498,7 +3777,10 @@ function bindEvents() {
       $("#agent-panel").classList.remove("open");
     }
   });
-  document.addEventListener("click", event => { if (!event.target.closest(".menu-group") && !event.target.closest(".split-button") && !event.target.closest(".workspace-switcher")) closeMenus(); });
+  document.addEventListener("click", event => {
+    if (!event.target.closest("#code-editor") && !event.target.closest("#completion-popup")) closeCompletion();
+    if (!event.target.closest(".menu-group") && !event.target.closest(".split-button") && !event.target.closest(".workspace-switcher")) closeMenus();
+  });
   window.addEventListener("beforeunload", guardWorkspaceUnload);
   window.addEventListener("resize", () => requestAnimationFrame(renderEdges));
   if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(renderEdges)).observe($("#graph-canvas"));
@@ -3506,7 +3788,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick };
+  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

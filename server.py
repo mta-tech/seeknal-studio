@@ -381,10 +381,10 @@ STUDIO_STATE = PROJECT / "target" / "studio_state.json"
 PROJECT_LOCK = ProjectLock(PROJECT)
 
 
-def save_successful_fingerprint(value: str) -> None:
+def save_successful_fingerprint(value: str | None, node_fingerprints: dict[str, str] | None = None) -> None:
     STUDIO_STATE.parent.mkdir(parents=True, exist_ok=True)
     temporary = STUDIO_STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"project_fingerprint": value}))
+    temporary.write_text(json.dumps({"project_fingerprint": value, "node_fingerprints": node_fingerprints or {}}))
     os.replace(temporary, STUDIO_STATE)
 
 
@@ -618,6 +618,47 @@ def editor_diagnostics(data: dict) -> dict:
     return response
 
 
+def editor_completion(data: dict[str, object]) -> dict[str, object]:
+    """Complete the exact editor buffer without acquiring an execution lock."""
+    relative, content, version = data.get("path"), data.get("content"), data.get("version")
+    target = safe_file(relative)
+    if target is None or not isinstance(content, str) or target.suffix not in {".yml", ".yaml", ".py"}:
+        raise ValueError("a Seeknal project file is required")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError("version must be an integer")
+    if len(content.encode("utf-8")) > MAX_BODY:
+        raise ValueError("editor content exceeds 300 KB")
+    position = data.get("position")
+    if not isinstance(position, dict) or any(
+        not isinstance(position.get(key), int) or isinstance(position.get(key), bool)
+        or position[key] < 0 for key in ("line", "character")
+    ):
+        raise ValueError("position must contain nonnegative integer line and character")
+    lines = content.split("\n")
+    line, character = position["line"], position["character"]
+    if line >= len(lines) or character > len(lines[line].encode("utf-16-le")) // 2:
+        raise ValueError("position is outside the editor buffer")
+    try:
+        lines[line].encode("utf-16-le")[:character * 2].decode("utf-16-le")
+    except UnicodeDecodeError as error:
+        raise ValueError("position splits a UTF-16 character") from error
+    started = time.monotonic()
+    response = {
+        "path": relative, "version": version,
+        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "context": None, "isIncomplete": False, "replace": {"start": position, "end": position},
+        "items": [],
+    }
+    LINT.configure(python=PYTHON, bridge=BRIDGE, timeout=DIAGNOSTICS_TIMEOUT)
+    value = LINT.request("completion", {"path": relative, "content": content, "position": position}, version=version)
+    if isinstance(value, dict) and isinstance(value.get("items"), list):
+        response.update({key: value[key] for key in ("context", "isIncomplete", "replace", "items") if key in value})
+    else:
+        response["unavailable"] = value.get("unavailable", "completion failed: no output") if isinstance(value, dict) else "completion failed: no output"
+    response["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    return response
+
+
 class LintClient:
     """Serialize requests to one lazy, project-scoped lint worker."""
 
@@ -830,7 +871,9 @@ class LintClient:
                 name="seeknal-lint-reaper", daemon=True,
             ).start()
         try:
-            line = self._read_reply(process, deadline)
+            # Reserve half the original request budget for diagnostics fallback.
+            # An established worker still gets the full exchange deadline.
+            line = self._read_reply(process, min(deadline, time.monotonic() + self.timeout / 2))
             ready = json.loads(line) if line else None
             if not isinstance(ready, dict) or ready.get("ready") is not True:
                 raise OSError(self._worker_error(process))
@@ -839,7 +882,7 @@ class LintClient:
             self._retire_worker(graceful=False)
             if intentional or self._closed:
                 raise OSError("lint worker was stopped by the client") from error
-            raise
+            raise WorkerStartupError("lint worker readiness timed out") from error
         except (OSError, ValueError, json.JSONDecodeError) as error:
             intentional = self._was_intentionally_killed(process.pid)
             self._retire_worker(graceful=False)
@@ -875,20 +918,24 @@ class LintClient:
 
     def _exchange(self, request: dict) -> dict:
         deadline = time.monotonic() + self.timeout
-        if request["action"] == "diagnostics" and time.monotonic() < self._startup_retry_at:
-            return self._fallback(request["payload"], deadline)
+        if time.monotonic() < self._startup_retry_at:
+            if request["action"] == "diagnostics":
+                return self._fallback(request["payload"], deadline)
+            return {"unavailable": "lint worker startup is backing off"}
         for attempt in range(2):
             result = self._exchange_once(request, deadline=deadline, retry=attempt == 0)
             if result is not None:
                 return result
-        return self._fallback(request["payload"], deadline)
+        if request["action"] == "diagnostics":
+            return self._fallback(request["payload"], deadline)
+        return {"unavailable": "completion worker is unavailable"}
 
     def _exchange_once(self, request: dict, *, deadline: float, retry: bool) -> dict | None:
         try:
             process, started = self._start_worker(deadline)
         except WorkerStartupError as error:
+            self._startup_failed()
             if request["action"] == "diagnostics":
-                self._startup_failed()
                 return self._fallback_with_error(request["payload"], str(error), deadline)
             raise
         except OSError as error:
@@ -908,14 +955,14 @@ class LintClient:
             if not isinstance(value, dict) or value.get("id") != request["id"]:
                 raise ValueError("lint worker returned a mismatched reply")
         except (BrokenPipeError, OSError, ValueError, json.JSONDecodeError) as error:
+            worker_error = self._worker_error(process)
+            self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if not started and retry:
+                return None
             if request["action"] == "diagnostics":
-                worker_error = self._worker_error(process)
-                self._was_intentionally_killed(process.pid)
-                self._retire_worker(graceful=False)
-                if self._closed:
-                    return {"unavailable": "lint worker is closed"}
-                if not started and retry:
-                    return None
                 return self._fallback_with_error(request["payload"], worker_error, deadline)
             raise OSError(str(error)) from error
         self._startup_retry_at = 0.0
@@ -1095,13 +1142,28 @@ class JobStore:
         self.processes: dict[str, subprocess.Popen] = {}
         self.validated_drafts: set[tuple[str, str]] = set()
         self.last_successful_fingerprint: str | None = None
+        self.node_fingerprints: dict[str, str] = {}
         if STUDIO_STATE.is_file() and not STUDIO_STATE.is_symlink():
             try:
-                saved = json.loads(STUDIO_STATE.read_text()).get("project_fingerprint")
-                if saved == freshness_fingerprint():
-                    self.last_successful_fingerprint = saved
+                saved = json.loads(STUDIO_STATE.read_text())
+                if not isinstance(saved, dict):
+                    saved = {}
+                current = freshness_fingerprint()
+                if saved.get("project_fingerprint") == current:
+                    self.last_successful_fingerprint = current
+                nodes = saved.get("node_fingerprints")
+                if isinstance(nodes, dict):
+                    self.node_fingerprints = {node: value for node, value in nodes.items()
+                                              if isinstance(node, str) and value == current}
             except (json.JSONDecodeError, OSError):
                 pass
+
+    def is_fresh(self, node: str | None = None, fingerprint: str | None = None) -> bool:
+        current = fingerprint or freshness_fingerprint()
+        with self.lock:
+            return self.last_successful_fingerprint == current or (
+                node is not None and self.node_fingerprints.get(node) == current
+            )
 
     def create(
         self, action: str, node: str | None = None, *, path: str | None = None,
@@ -1164,6 +1226,7 @@ class JobStore:
                 was_validated = (path, content_hash) in self.validated_drafts
                 if action == "run":
                     self.last_successful_fingerprint = None
+                    self.node_fingerprints.clear()
             start_fingerprint = project_fingerprint()
             if action == "run":
                 STUDIO_STATE.unlink(missing_ok=True)
@@ -1227,6 +1290,7 @@ class JobStore:
             else:
                 command = [str(SEEKNAL), *COMMANDS[action]]
             if action == "run" and node:
+                command = [argument for argument in command if argument != "--full"]
                 command.extend(["--nodes", node])
             process: subprocess.Popen[str] | None = None
             try:
@@ -1366,8 +1430,19 @@ class JobStore:
                         successful = freshness_fingerprint(end_fingerprint)
                         save_successful_fingerprint(successful)
                         self.last_successful_fingerprint = successful
+                        self.node_fingerprints.clear()
+                    elif (
+                        action == "run" and isinstance(node, str) and effective_returncode == 0
+                        and start_fingerprint == end_fingerprint and not cancelled
+                    ):
+                        # Only this selected output is proven current. Upstream
+                        # reruns can invalidate downstream values without source edits.
+                        successful = freshness_fingerprint(end_fingerprint)
+                        self.node_fingerprints = {node: successful}
+                        save_successful_fingerprint(None, self.node_fingerprints)
                     elif action == "run":
                         self.last_successful_fingerprint = None
+                        self.node_fingerprints.clear()
                     if action == "validate-draft" and effective_returncode == 0 and not cancelled:
                         if current_draft is not None and current_draft["content_hash"] == content_hash:
                             self.validated_drafts.add((path, content_hash))
@@ -1452,6 +1527,7 @@ class JobStore:
                 job["finished_at"] = time.time()
                 if job["action"] == "run":
                     self.last_successful_fingerprint = None
+                    self.node_fingerprints.clear()
                     STUDIO_STATE.unlink(missing_ok=True)
                 process = self.processes.get(job_id)
             result = dict(job)
@@ -1862,7 +1938,7 @@ def gateway_request(path: str, payload: dict | None = None, timeout: int = 30) -
 
 
 class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
-    server_version = "SeeknalStudio/0.1"
+    server_version = "SeeknalStudio/1.0.0"
 
     def trusted(self) -> bool:
         if ACCESS_TOKEN is not None and not hmac.compare_digest(
@@ -1937,17 +2013,18 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     })
             elif parsed.path == "/api/graph":
                 result = bridge("graph")
-                fresh = JOBS.last_successful_fingerprint == freshness_fingerprint()
+                fingerprint = freshness_fingerprint()
+                fresh = JOBS.is_fresh(fingerprint=fingerprint)
                 result["fresh"] = fresh
-                if not fresh:
-                    for node in result["nodes"]:
-                        if node["status"] in {"success", "cached"}:
-                            node["status"] = "stale"
+                for node in result["nodes"]:
+                    node["fresh"] = JOBS.is_fresh(node["id"], fingerprint)
+                    if not node["fresh"] and node["status"] in {"success", "cached"}:
+                        node["status"] = "stale"
                 self.send_json(result)
             elif parsed.path == "/api/preview":
                 node = parse_qs(parsed.query).get("node", [""])[0]
                 result = bridge("preview", node)
-                fresh = JOBS.last_successful_fingerprint == freshness_fingerprint()
+                fresh = JOBS.is_fresh(node)
                 result.update(fresh=fresh, freshness="current" if fresh else "stale")
                 if fresh:
                     self.send_json(result)
@@ -2179,6 +2256,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     self.send_json(query, 202)
             elif self.path == "/api/diagnostics":
                 self.send_json(editor_diagnostics(data))
+            elif self.path == "/api/completion":
+                self.send_json(editor_completion(data))
             elif self.path == "/api/repl/extract":
                 self.send_json(extract_editor_sql(data.get("path"), data.get("content")))
             elif self.path == "/api/repl/reload":

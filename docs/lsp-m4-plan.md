@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done; M4.4 next.
+Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done. M4.4 is implemented in the v1 candidate; final native, SSH and accessibility acceptance is tracked in `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio
@@ -110,7 +110,7 @@ It asks again only on a new `.`, a new clause keyword or a new word.
 - If the worker cannot start, diagnostics fall back to the per-request process and
   completion replies `unavailable`.
 
-**As built (M4.3):** The client retries a request once after an established worker crashes, and uses the per-request diagnostics fallback if a new worker fails at startup. The queue accepts completion-priority requests, but the completion action itself remains for M4.4. Superseded lint replies carry `superseded` and an `unavailable` reason alongside the normal response fields. The worker emits a ready line before requests; only failures before readiness back off for 60 seconds. Queued requests have a deadline.
+**As built (M4.3 and v1 candidate):** The client retries a request once after an established worker crashes, and uses the per-request diagnostics fallback if a new worker fails at startup. The queue and worker now serve completion-priority requests. Superseded lint replies carry `superseded` and an `unavailable` reason alongside the normal response fields. The worker emits a ready line before requests; only failures before readiness back off for 60 seconds. Readiness uses at most half the request deadline, preserving time for fallback even when startup hangs. Diagnostics use fallback during backoff; completion remains unavailable. Queued requests have a deadline.
 
 **D. Types and origins are per column, and only where known.**
 - Declared: `columns.<name>.dtype`, as written. When a name is declared, the hover shows
@@ -233,8 +233,10 @@ run; the placeholder only changes the text that is parsed.
     inside SQL.
   - Ctrl+Space opens it anywhere. macOS often binds Ctrl+Space to switching input
     sources, so Cmd/Ctrl+I does the same.
-  - Accepting uses `setRangeText` plus an `input` event, so undo, dirty state and lint
-    scheduling behave as for typing.
+  - Accepting uses the browser's native `insertText` edit transaction so one undo
+    restores the prior word. `setRangeText` plus an `input` event is the fallback
+    on engines without that transaction. Dirty state and lint scheduling follow
+    normal input events. Native-engine undo requires acceptance evidence.
 - **Accessibility**: the textarea keeps its textbox role. It gets `aria-autocomplete="list"`,
   `aria-controls` and `aria-activedescendant` pointing at the selected option; the popup
   is a `role="listbox"` of `role="option"` items. `aria-expanded` is not used, since a

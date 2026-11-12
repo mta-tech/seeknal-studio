@@ -4,6 +4,36 @@ Seeknal Studio is a local desktop workbench for building and running Seeknal pip
 
 The included projects use synthetic local CSV data. Studio does not connect to production data by default.
 
+The v1.0.0 candidate adds SQL completion and a verified, unsigned macOS arm64
+bundle build. See the [release plan](docs/plans/2026-11-12-feat-studio-v1-release-plan.md),
+[distribution contract](docs/studio-v1-distribution.md), and
+[release notes](docs/releases/studio-v1.0.0.md). Release readiness remains subject
+to the plan's native, SSH, safety and performance gates.
+
+### SQL editor intelligence
+
+Pipeline YAML buffers support diagnostics, hover, F12 definition navigation,
+and SQL completion. Completion opens after a qualifier (`o.`), `ref('`,
+`FROM `, `JOIN `, or two identifier characters. Press Ctrl+Space or Cmd/Ctrl+I
+to request it explicitly. Use Up/Down to select, Enter or Tab to accept, and
+Escape to close it while keeping focus mode. One Cmd/Ctrl+Z undoes acceptance.
+
+Candidates include project nodes, input aliases, CTEs and columns. Types and
+origins appear where known; a parse fallback labels columns “not resolved”.
+Results apply only to the current file, buffer and caret. Completion parses
+text and metadata; it does not execute project Python or the SQL being edited.
+Folded/quoted SQL scalars and Python semantic completion remain outside this
+feature's scope. An older SSH backend returning 404 disables completion until
+the workspace reloads.
+
+Saving Python and browsing the graph do not execute project Python. The graph
+reads literal decorator metadata and dependencies; dynamic definitions may be
+omitted and produce an incomplete-graph warning. Pipeline execution remains an
+explicit Run action. A scoped run selects its nodes without the full-run flag.
+Its successful output can be previewed as current; other outputs remain stale
+until a full run establishes their freshness. Source edits, failed or cancelled
+runs, and outside run-state changes invalidate the scoped preview receipt.
+
 ## Start the desktop app
 
 Studio currently expects:
@@ -249,13 +279,24 @@ These receipts verify the pilot and its input sensitivity. The asynchronous fron
 
 ## macOS development bundle
 
-Build the unsigned local bundle only when the destination does not already exist:
+Build the unsigned local bundle only when the destination does not already exist.
+Use a separate candidate path to preserve an existing development bundle:
 
 ```sh
-python3 build_app.py
-open 'dist/Seeknal Studio.app'
+python3 build_app.py --output 'dist/candidates/Seeknal Studio-v1.0.0.app'
+open 'dist/candidates/Seeknal Studio-v1.0.0.app'
 ```
 
-The rebuilt bundle includes Studio, Webframe, the demo, the owned-agent code, and a copy of the local managed-runtime configuration. It does not embed `.runtime/venv`; the copied configuration still points to the external managed 2.14.0 runtime on this development machine, so the bundle is not portable. Final native QA matched all 12 packaged sources and the runtime configuration to the frozen source, launched the managed 2.14.0 backend, exposed the native draft types, and proved that closing the launcher stopped the backend. See [evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json). The bundle does not include credentials or user agent configuration. Signing, notarization, a portable managed runtime, automatic updates, and Windows/Linux installers remain future release work.
+The v1 builder checks the managed runtime and arm64 Webframe before creating the
+artifact, packages only the explicit synthetic demo sources, and records source
+hashes in `source-manifest.json`. Existing bundles are preserved. The launcher
+uses the verified external managed interpreter; `.runtime/venv` is not embedded,
+so the bundle remains host-bound. See the [distribution contract](docs/studio-v1-distribution.md)
+for installation prerequisites and platform limits. Historical package evidence
+at [evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)
+does not verify this candidate. Signing, notarization, a portable managed runtime,
+automatic updates, and Windows/Linux installers remain future work.
 
-The editor is intentionally lightweight and does not yet provide an LSP or refactoring engine. The current deliverable is a local pilot, not a production deployment.
+The editor uses an advisory HTTP interface rather than an LSP server or
+refactoring engine. The artifact supports trusted local pilot projects; v1
+candidate verification does not establish a production deployment.
