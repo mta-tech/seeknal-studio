@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done. M4.4 is implemented in the v1 candidate; final native, SSH and accessibility acceptance is tracked in `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`.
+Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done. M4.4 is implemented in the v1 candidate; native and SSH acceptance is tracked in `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`. Accessibility testing was deferred by the user on 2026-11-12 and is not a v1 gate.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio
@@ -240,8 +240,8 @@ run; the placeholder only changes the text that is parsed.
 - **Accessibility**: the textarea keeps its textbox role. It gets `aria-autocomplete="list"`,
   `aria-controls` and `aria-activedescendant` pointing at the selected option; the popup
   is a `role="listbox"` of `role="option"` items. `aria-expanded` is not used, since a
-  textbox does not support it. Whether screen readers announce the popup without
-  `role="combobox"` is checked with VoiceOver in M4.4.
+  textbox does not support it. VoiceOver announcement testing is deferred by the
+  user's 2026-11-12 scope update; no spoken-announcement acceptance is claimed.
 - Everything stays advisory. A 404 from an older remote Studio hides the feature until the
   workspace reloads, as diagnostics already do.
 

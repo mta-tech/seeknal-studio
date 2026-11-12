@@ -72,6 +72,10 @@ No new dependencies without explicit authorization.
 Deferred: general LSP server, editor replacement, rename/find references,
 Python semantic intelligence, REPL completion and new hosted multi-user services.
 
+User scope update, 2026-11-12: accessibility testing, including VoiceOver speech
+acceptance, is deferred and is not a v1 release gate. Existing keyboard and ARIA
+behavior remains implemented; no accessibility certification is claimed.
+
 Atlas-governed SQL and production-data integration require separate contracts
 and acceptance. Local REPL or SSH evidence cannot establish those capabilities.
 
@@ -91,7 +95,8 @@ Acceptance: reproducible baseline and a concrete distribution contract.
 
 ### R1 — Complete SQL completion
 
-Follow the full M4.4 contract in `docs/lsp-m4-plan.md`.
+Follow the M4.4 contract in `docs/lsp-m4-plan.md`, with accessibility acceptance
+deferred by the user scope update above.
 
 - [x] Implement `POST /api/completion`.
 - [x] Accept path, content, version and UTF-16 cursor position.
@@ -101,7 +106,7 @@ Follow the full M4.4 contract in `docs/lsp-m4-plan.md`.
 - [x] Implement documented parsing fallback.
 - [x] Use worker completion priority without acquiring execution locks.
 - [x] Add popup positioning, filtering and keyboard/mouse selection.
-- [ ] Reject stale replies and preserve accessible interaction.
+- [x] Reject stale completion replies.
 - [x] Accept completion with one undo step.
 - [x] Close the popup with Esc without leaving focus mode.
 - [x] Handle unavailable workers and older remote hosts safely.
@@ -234,7 +239,7 @@ bundles and unrelated projects are preserved.
   Tailscale authentication check. The owned probe was stopped without remote
   changes. Local/native implementation and verification continue independently.
 
-The final gate ledger is `evidence/studio-v1/release-readiness.md`. R1, R2 and R4 remain open for authenticated SSH and VoiceOver speech acceptance; R3 has current source-bound native artifact evidence.
+The final gate ledger is `evidence/studio-v1/release-readiness.md`. R1, R2 and R4 remain open for authenticated SSH acceptance; R3 has current source-bound native artifact evidence. Accessibility testing is deferred by user instruction.
 
 ## 8. Final local candidate verification
 
@@ -255,9 +260,9 @@ Candidate commit binding is recorded in `evidence/studio-v1/source-identity.json
 The artifact is unnotarized, host-bound macOS 26.2 arm64 with the external
 managed Seeknal 2.14.0 runtime. No release tag or publication was performed.
 
-Open checkboxes are deliberate: SSH authentication is unavailable and actual
-VoiceOver announcements are unverified. Keyboard/ARIA checks do not replace
-speech acceptance. Strict ad hoc basedpyright remains non-green: 213 baseline
+Open checkboxes are deliberate: authenticated SSH acceptance is still pending.
+Accessibility testing is not required for v1 by user instruction; VoiceOver
+announcements remain unverified and are not claimed. Strict ad hoc basedpyright remains non-green: 213 baseline
 errors versus 212 candidate errors, with no new error messages. Details and
 all 59 gate mappings are in the readiness report. Evidence and artifacts are
 local ignored files; this plan and release documentation retain their scope.
