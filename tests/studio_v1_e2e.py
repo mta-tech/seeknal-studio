@@ -135,9 +135,12 @@ def browser_eval(source: str, *, timeout: float = 60) -> Any:
 
 def set_editor_buffer(value: str, caret: int | None = None) -> dict[str, Any]:
     return browser_eval(
-        "(()=>{const e=document.querySelector('#code-editor');"
+        "(async()=>{const e=document.querySelector('#code-editor');"
         f"e.value={json.dumps(value)};const p={caret if caret is not None else len(value)};"
         "e.setSelectionRange(p,p);e.dispatchEvent(new Event('input',{bubbles:true}));e.focus();"
+        # Selection changes can scroll the textarea on the next paint. Let that
+        # settle before a manual completion request, as a visible caret would.
+        "await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));"
         "return {value:e.value,caret:e.selectionStart,dirty:studio.snapshot().dirty}})()"
     )
 

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import io
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +45,19 @@ def project_at(root: Path) -> Path:
 
 
 class AdvisoryGraphTests(unittest.TestCase):
+    def test_cli_graph_keeps_sdk_warnings_out_of_json_reply(self) -> None:
+        def noisy_graph(_project):
+            print("2026-11-12 WARNING: synthetic SDK path warning")
+            return {"nodes": [], "edges": []}
+
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["engine_bridge.py", "graph", "/tmp/synthetic-graph"]), \
+                patch.object(engine_bridge, "graph", side_effect=noisy_graph), \
+                redirect_stdout(output), redirect_stderr(errors):
+            engine_bridge.main()
+        self.assertEqual({"nodes": [], "edges": []}, json.loads(output.getvalue()))
+        self.assertIn("synthetic SDK path warning", errors.getvalue())
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.project = project_at(Path(self.temporary.name))

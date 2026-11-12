@@ -23,6 +23,8 @@ import time
 import urllib.error
 import urllib.request
 
+from runtime_resolver import find_uv
+
 
 HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "seeknal-studio"
@@ -33,11 +35,7 @@ TOKEN_HEADER = "X-Seeknal-Studio-Token"
 
 
 def _uv() -> str | None:
-    for candidate in (os.environ.get("UV"), str(Path.home() / ".local" / "bin" / "uv"),
-                      shutil.which("uv"), str(Path.home() / ".cargo" / "bin" / "uv")):
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+    return find_uv()
 
 
 def _seeknal_version(python: Path) -> str | None:
@@ -183,11 +181,23 @@ def serve(project: str, runtime_python: str) -> int:
     port_file = logs / f".port-{stamp}"
     env = {key: value for key, value in os.environ.items()
            if key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}}
+    uv = _uv()
+    if uv is not None:
+        # Non-interactive SSH often omits ~/.local/bin. Python pipeline jobs
+        # need the same uv bootstrap already discovered, without changing the
+        # priority of the user's existing PATH entries.
+        uv_directory = str(Path(uv).parent)
+        path = env.get("PATH", "/usr/bin:/bin")
+        if uv_directory not in path.split(os.pathsep):
+            env["PATH"] = path + os.pathsep + uv_directory
     env.update({
         "SEEKNAL_STUDIO_PORT": "0",
         "SEEKNAL_STUDIO_PORT_FILE": str(port_file),
         "SEEKNAL_STUDIO_PROJECT": project,
         "SEEKNAL_RUNTIME_PYTHON": runtime_python,
+        # The SDK injects this environment's site-packages into uv runners;
+        # their Python ABI must match instead of falling back to the SSH host.
+        "UV_PYTHON": runtime_python,
         "SEEKNAL_STUDIO_ACCESS_TOKEN": token,
         "PYTHONUNBUFFERED": "1",
     })

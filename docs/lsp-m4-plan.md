@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 (hover), M4.2 (go to definition) and M4.3 (lint worker) done. M4.4 is implemented in the v1 candidate; native and SSH acceptance is tracked in `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`. Accessibility testing was deferred by the user on 2026-11-12 and is not a v1 gate.
+Status: M4.1–M4.4 are implemented and verified for the v1 release scope, including local/native and live SSH acceptance. See `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`. Accessibility testing was deferred by the user on 2026-11-12.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio

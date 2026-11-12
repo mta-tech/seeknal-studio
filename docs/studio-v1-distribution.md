@@ -36,6 +36,11 @@ launcher records the verified managed interpreter's absolute path. Moving the
 application to a host without that same runtime path is unsupported and fails
 closed during launch.
 
+Python pipeline execution also requires `uv`. Studio discovers the existing
+user installation without reordering PATH and binds uv children to the verified
+managed interpreter, so a different system Python cannot silently change ABI.
+Normal project governance configuration remains intact.
+
 ## Build
 
 The builder refuses to replace an existing destination. Use a new output path

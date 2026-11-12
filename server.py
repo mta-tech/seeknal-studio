@@ -33,7 +33,7 @@ from environment_service import (
 )
 from repl_service import ReplService
 from agent_worker import _safe_drafts_root
-from runtime_resolver import RuntimeResolutionError, resolve_runtime
+from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = Path(os.environ.get("SEEKNAL_STUDIO_PROJECT", ROOT / "demo")).resolve()
@@ -351,7 +351,13 @@ def project_fingerprint() -> str:
     paths.extend((PROJECT / "seeknal").glob("**/*"))
     paths.extend((PROJECT / "data").glob("**/*"))
     for path in sorted(path for path in paths if path.is_file() and not path.is_symlink()):
-        digest.update(path.relative_to(PROJECT).as_posix().encode())
+        relative = path.relative_to(PROJECT)
+        if (
+            relative.parts[0] == "seeknal" and "__pycache__" in relative.parts[:-1]
+            and path.suffix in {".pyc", ".pyo"}
+        ):
+            continue
+        digest.update(relative.as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -412,6 +418,14 @@ def clean_environment() -> dict[str, str]:
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
         environment.pop(name, None)
     environment["PYTHONUNBUFFERED"] = "1"
+    if RUNTIME is not None:
+        environment["UV_PYTHON"] = str(PYTHON)
+        uv = find_uv(environment)
+        if uv is not None:
+            directory = str(Path(uv).parent)
+            path = environment.get("PATH", "/usr/bin:/bin")
+            if directory not in path.split(os.pathsep):
+                environment["PATH"] = path + os.pathsep + directory
     return environment
 
 

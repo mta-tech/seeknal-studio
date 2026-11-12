@@ -1,6 +1,6 @@
 # Seeknal Studio v1.0.0 candidate
 
-Release verification is in progress. No release tag, publication or deployment
+Verification is complete for the declared host-bound v1 scope, including live SSH. Accessibility testing was deferred by user instruction. No release tag, publication or deployment
 has been performed. Follow the [release plan](../plans/2026-11-12-feat-studio-v1-release-plan.md)
 for the current gate status.
 

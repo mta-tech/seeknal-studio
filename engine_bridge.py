@@ -12,6 +12,7 @@ import stat
 import sys
 import hashlib
 from collections.abc import Iterable
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -871,7 +872,10 @@ def main() -> None:
     if action == "draft-options":
         result = draft_options()
     elif action == "graph":
-        result = graph(project)
+        # SDK diagnostics (including /tmp path warnings on Linux) belong on
+        # stderr; stdout is the single JSON reply consumed by Studio.
+        with redirect_stdout(sys.stderr):
+            result = graph(project)
     elif action == "preview" and len(sys.argv) == 4:
         result = preview(project, sys.argv[3])
     elif action == "draft-details" and len(sys.argv) == 4:

@@ -7,8 +7,8 @@ The included projects use synthetic local CSV data. Studio does not connect to p
 The v1.0.0 candidate adds SQL completion and a verified, unsigned macOS arm64
 bundle build. See the [release plan](docs/plans/2026-11-12-feat-studio-v1-release-plan.md),
 [distribution contract](docs/studio-v1-distribution.md), and
-[release notes](docs/releases/studio-v1.0.0.md). Release readiness remains subject
-to the plan's native, SSH, safety and performance gates.
+[release notes](docs/releases/studio-v1.0.0.md). The declared local/native/SSH release gates pass; accessibility testing was
+explicitly deferred. See the local `evidence/studio-v1/release-readiness.md` ledger.
 
 ### SQL editor intelligence
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 from typing import Mapping, Optional, Tuple, Union
@@ -14,6 +15,18 @@ ROOT = Path(__file__).resolve().parent
 RUNTIME_DIR = ROOT / ".runtime"
 DEFAULT_CONFIG = RUNTIME_DIR / "runtime-config.json"
 SUPPORTED_SEEKNAL_VERSION = "2.14.0"
+
+
+def find_uv(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Find the existing user-installed uv without changing PATH priority."""
+    env = os.environ if environ is None else environ
+    home = Path(env.get("HOME") or Path.home())
+    for candidate in (env.get("UV"), str(home / ".local/bin/uv"),
+                      shutil.which("uv", path=env.get("PATH", "/usr/bin:/bin")),
+                      str(home / ".cargo/bin/uv")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 class RuntimeResolutionError(RuntimeError):
