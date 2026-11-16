@@ -807,28 +807,174 @@ def verify_remote_ui(receipt: dict[str, Any]) -> None:
     )
 
 
-def completion_latency(receipt: dict[str, Any]) -> None:
-    browser_eval(
-        "(async()=>{await studio.selectNode('transform.clean_orders');return true})()"
+# Records every /api/completion and /api/diagnostics request made while the
+# latency probe is installed: timing relative to probe install, HTTP status,
+# abort, the editor version when the reply arrived, and the server's
+# elapsed_ms (includes lint-worker queue wait) / unavailable / superseded.
+LATENCY_FETCH_PROBE = r"""(()=>{if(window.__latProbe)window.fetch=window.__latProbe.real;
+const real=window.fetch.bind(window),probe={real,t0:performance.now(),iter:null,log:[]};window.__latProbe=probe;
+window.fetch=(input,init)=>{const url=String(input&&input.url||input);
+const kind=url.endsWith('/api/completion')?'completion':url.endsWith('/api/diagnostics')?'diagnostics':null;
+if(!kind)return real(input,init);let body=null;try{body=JSON.parse(init&&init.body||'null')}catch(_){}
+const entry={kind,iter:probe.iter,version:body&&body.version,start:performance.now()-probe.t0,end:null,abort_at:null,
+status:null,aborted:false,error:null,parsed:false,ui_version:null,server_version:null,elapsed_ms:null,unavailable:null,
+superseded:null,items:null};
+probe.log.push(entry);const signal=init&&init.signal;
+if(signal)signal.addEventListener('abort',()=>{entry.aborted=true;entry.abort_at=performance.now()-probe.t0},{once:true});
+return real(input,init).then(response=>{entry.end=performance.now()-probe.t0;entry.status=response.status;
+try{entry.ui_version=studio.state.diagnostics.version}catch(_){}
+response.clone().json().then(v=>{entry.server_version=v.version??null;entry.elapsed_ms=v.elapsed_ms??null;
+entry.unavailable=v.unavailable??v.error??null;entry.superseded=v.superseded??null;
+entry.items=Array.isArray(v.items)?v.items.length:Array.isArray(v.diagnostics)?v.diagnostics.length:null})
+.catch(error=>{entry.error=String(error&&error.name||error)}).finally(()=>{entry.parsed=true});return response},
+error=>{entry.end=performance.now()-probe.t0;entry.parsed=true;entry.error=String(error&&error.name||error);
+if(error&&error.name==='AbortError')entry.aborted=true;throw error})};return true})()"""
+
+
+def latency_loop_source(expected: str, caret: int, *, runs: int) -> str:
+    """One untimed warm-up Ctrl+I, then ``runs`` timed Ctrl+I to visible popup.
+    The buffer is not touched (no input event, so no new lint is scheduled).
+    A popup left open (for example by the automatic completion that follows
+    the edit) is closed first so every press measures a real round trip.
+    A hidden popup after the poll budget is a recorded sample, not an
+    exception, so the fetch log is always returned and fetch is restored."""
+    return (
+        "(async()=>{const probe=window.__latProbe,e=document.querySelector('#code-editor'),"
+        "p=document.querySelector('#completion-popup'),samples=[],sleep=n=>new Promise(r=>setTimeout(r,n));"
+        "let loop=null,warmup=null;"
+        "const press=async(iter)=>{const open=!p.hidden;"
+        "if(open){e.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(5)}"
+        "if(!p.hidden)throw Error('completion popup did not close before timing');"
+        "probe.iter=iter;const s=performance.now();"
+        "e.dispatchEvent(new KeyboardEvent('keydown',{key:'i',ctrlKey:true,bubbles:true}));"
+        "let n=0;for(;n<500&&p.hidden;n++)await sleep(2);"
+        "const sample={index:iter,ms:performance.now()-s,popup:!p.hidden,polls:n,start:s-probe.t0,closed_open_popup_first:open,"
+        "requests:probe.log.filter(x=>x.iter===iter).length};"
+        "if(p.hidden){const late=performance.now()+10000;"
+        "while(performance.now()<late&&p.hidden&&probe.log.some(x=>x.iter===iter&&!x.parsed))await sleep(10);"
+        "sample.late_popup=!p.hidden;sample.waited_ms=Math.round((performance.now()-s)*100)/100}"
+        "e.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(5);return sample};"
+        "try{"
+        f"if(e.value!=={json.dumps(expected)})throw Error('latency buffer changed before timing');"
+        f"e.focus();e.setSelectionRange({caret},{caret});"
+        "warmup=await press('warmup');"
+        "loop=performance.now()-probe.t0;"
+        f"for(let i=0;i<{runs};i++)samples.push(await press(i));"
+        "probe.iter=null;const until=performance.now()+5000;"
+        "while(performance.now()<until&&probe.log.some(x=>!x.parsed&&!x.aborted))await sleep(20);"
+        "}finally{window.fetch=probe.real;delete window.__latProbe}"
+        "const r=x=>x==null?null:Math.round(x*100)/100,rel=x=>x==null?null:r(x-loop);"
+        "const fix=x=>({...x,ms:r(x.ms),start:rel(x.start)});"
+        "return {loop_start_after_probe_ms:r(loop),warmup:fix(warmup),samples:samples.map(fix),"
+        "fetch_log:probe.log.map(x=>({...x,start:rel(x.start),end:rel(x.end),abort_at:rel(x.abort_at),"
+        "duration:x.end==null?null:r(x.end-x.start)}))}})()"
     )
-    _, changed, caret = completion_buffer("am")
-    timings = browser_eval(
-        "(async()=>{const e=document.querySelector('#code-editor'),p=document.querySelector('#completion-popup'),times=[],sleep=n=>new Promise(r=>setTimeout(r,n));"
-        f"e.value={json.dumps(changed)};e.dispatchEvent(new Event('input',{{bubbles:true}}));e.setSelectionRange({caret},{caret});e.focus();"
-        "for(let i=0;i<20;i++){const s=performance.now();e.dispatchEvent(new KeyboardEvent('keydown',{key:'i',ctrlKey:true,bubbles:true}));"
-        "for(let n=0;n<500&&p.hidden;n++)await sleep(2);if(p.hidden)throw Error('popup timeout');times.push(performance.now()-s);"
-        "e.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(5)}return times})()",
-        timeout=45,
+
+
+def latency_stats(values: list[float]) -> dict[str, Any]:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    median = (
+        ordered[middle]
+        if len(ordered) % 2
+        else (ordered[middle - 1] + ordered[middle]) / 2
     )
-    ordered = sorted(float(value) for value in timings)
-    p95 = ordered[max(0, int(len(ordered) * 0.95) - 1)]
-    evidence = {
-        "samples": 20,
-        "warm": True,
-        "boundary": "remote request to local browser popup",
-        "p95_ms": round(p95, 2),
+    return {
+        "min_ms": round(ordered[0], 2),
+        "median_ms": round(median, 2),
+        # Nearest-rank p95: for 20 samples this is the 19th smallest value, so
+        # a single outlier is invisible here; max_ms and the stall gate cover it.
+        "p95_ms": round(ordered[max(0, int(len(ordered) * 0.95) - 1)], 2),
+        "max_ms": round(ordered[-1], 2),
     }
-    if p95 > 250:
+
+
+LATENCY_STALL_MS = 1000
+
+
+def completion_latency(receipt: dict[str, Any]) -> None:
+    browser_eval(LATENCY_FETCH_PROBE)
+    try:
+        browser_eval(
+            "(async()=>{await studio.selectNode('transform.clean_orders');return true})()"
+        )
+        _, changed, caret = completion_buffer("am")
+        # Edit once, then wait until the lint for exactly this buffer version
+        # has replied, so no lint (cold after the preceding worker restart, or
+        # the 350 ms debounced one) shares the serialized worker with the
+        # timed completions.
+        set_editor(changed, caret)
+        settle_started = time.monotonic()
+        settled = wait_for(
+            lambda: browser_eval(
+                "({symbols:studio.state.diagnostics.symbols,version:studio.state.diagnostics.version,"
+                "path:studio.state.selectedFile,inflight:!!studio.state.diagnostics.controller})"
+            ),
+            lambda value: isinstance(value.get("symbols"), dict)
+            and value["symbols"].get("path") == value["path"]
+            and value["symbols"].get("version") == value["version"]
+            and not value["inflight"],
+            timeout=20,
+            label="latency buffer diagnostics to settle",
+        )
+        settle_ms = round((time.monotonic() - settle_started) * 1000, 1)
+        measured = browser_eval(latency_loop_source(changed, caret, runs=20), timeout=150)
+    finally:
+        try:
+            browser_eval(
+                "(()=>{if(window.__latProbe){window.fetch=window.__latProbe.real;delete window.__latProbe}return true})()"
+            )
+        except (AssertionError, OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+    samples = measured["samples"]
+    warmup = measured["warmup"]
+    stats = latency_stats([float(sample["ms"]) for sample in samples])
+    no_popup = [sample["index"] for sample in samples if not sample["popup"]]
+    stalls = [
+        {"index": sample["index"], "ms": sample["ms"]}
+        for sample in samples
+        if sample["ms"] > LATENCY_STALL_MS
+    ]
+    evidence = {
+        "samples": len(samples),
+        "warm": {
+            "lint_settled_for_version": settled["version"],
+            "lint_settle_wait_ms": settle_ms,
+            "untimed_warmup_completion_ms": warmup["ms"],
+            "untimed_warmup_popup": warmup["popup"],
+            "untimed_warmup_requests": warmup["requests"],
+        },
+        "boundary": "remote request to local browser popup",
+        **stats,
+        "stall_gate_ms": LATENCY_STALL_MS,
+        "raw_samples_ms": [sample["ms"] for sample in samples],
+        "sample_detail": samples,
+        "warmup_detail": warmup,
+        "no_popup_iterations": no_popup,
+        "stalls": stalls,
+        "loop_start_after_probe_ms": measured["loop_start_after_probe_ms"],
+        "fetch_log": measured["fetch_log"],
+    }
+    if no_popup:
+        replies = [
+            entry
+            for entry in measured["fetch_log"]
+            if entry["kind"] == "completion" and entry["iter"] in no_popup
+        ]
+        blocker(receipt, "SSH completion popup never appeared", evidence)
+        raise AssertionError(
+            f"completion popup did not appear on iterations {no_popup} "
+            f"(p95 {stats['p95_ms']} ms, max {stats['max_ms']} ms); "
+            f"captured completion replies: {json.dumps(replies, sort_keys=True)}"
+        )
+    if stalls:
+        blocker(
+            receipt,
+            f"SSH completion stalled over {LATENCY_STALL_MS} ms after warm-up and lint settling: "
+            + json.dumps(stalls),
+            evidence,
+        )
+    elif stats["p95_ms"] > 250:
         blocker(
             receipt,
             "SSH completion p95 exceeds 250 ms and requires the documented mitigation",
