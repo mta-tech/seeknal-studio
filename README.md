@@ -7,8 +7,11 @@ The included projects use synthetic local CSV data. Studio does not connect to p
 The v1.0.0 candidate adds SQL completion and a verified, unsigned macOS arm64
 bundle build. See the [release plan](docs/plans/2026-11-12-feat-studio-v1-release-plan.md),
 [distribution contract](docs/studio-v1-distribution.md), and
-[release notes](docs/releases/studio-v1.0.0.md). The declared local/native/SSH release gates pass; accessibility testing was
-explicitly deferred. See the local `evidence/studio-v1/release-readiness.md` ledger.
+[release notes](docs/releases/studio-v1.0.0.md). The declared local/native/SSH release gates pass for the host-bound
+candidate at commit `b436838`; accessibility testing was explicitly deferred. Since
+commit `d99efd3` the builder bundles its own runtime (see [macOS development bundle](#macos-development-bundle));
+the v1 package gates have not been re-run against it. See the local
+`evidence/studio-v1/release-readiness.md` ledger.
 
 ### SQL editor intelligence
 
@@ -36,7 +39,7 @@ runs, and outside run-state changes invalidate the scoped preview receipt.
 
 ## Start the desktop app
 
-Studio currently expects:
+Running Studio from this checkout currently expects:
 
 - the Studio-managed Seeknal 2.14.0 runtime at `.runtime/venv`;
 - the source-built Webframe binary at `../webframe-evaluation/bin/webframe`;
@@ -53,7 +56,7 @@ python3 runtime_setup.py --check
 
 `runtime_setup.py` can start under the macOS Python 3.9 bootstrap interpreter, but the selected SDK interpreter must satisfy Seeknal's Python 3.11 requirement. The default resolver uses `.runtime/runtime-config.json`, requires the published Seeknal distribution to be exactly 2.14.0, and fails closed if the runtime is missing, malformed, or resolves outside the managed environment. It never silently falls back to the adjacent editable Signal checkout.
 
-The legacy `SEEKNAL_SIGNAL` setting is now an explicit override, not the default. `SEEKNAL_RUNTIME_PYTHON`, `SEEKNAL_SIGNAL`, or `SEEKNAL_STUDIO_RUNTIME_CONFIG` may select another runtime only when that interpreter independently proves Seeknal 2.14.0. See [docs/runtime-2.14.md](docs/runtime-2.14.md) for setup, provenance, override, test, and local app-bundle boundaries.
+The legacy `SEEKNAL_SIGNAL` setting is now an explicit override, not the default. `SEEKNAL_RUNTIME_PYTHON`, `SEEKNAL_SIGNAL`, or `SEEKNAL_STUDIO_RUNTIME_CONFIG` may select another runtime only when that interpreter independently proves Seeknal 2.14.0. These overrides apply only when running from the checkout; the packaged app uses its bundled runtime. Studio's jobs, lint worker, editor bridge and REPL inherit only an allowlist of `PYTHON*` variables (such as `PYTHONUNBUFFERED`), so a `PYTHONPATH` or `PYTHONWARNINGS` set in your shell does not reach them. See [docs/runtime-2.14.md](docs/runtime-2.14.md) for setup, provenance, override, test, and local app-bundle boundaries.
 
 Protect the existing key file:
 
@@ -243,7 +246,7 @@ The current frozen source passed a 14-check end-to-end workflow covering the rea
 
 The manual dirty-buffer regression separately proves that draft creation and dry run do not write the source, while explicit Apply writes the exact reviewed snapshot. The architecture review additionally confirms that newer editor changes are preserved instead of discarded. See the [manual dirty-buffer receipt](evidence/ide-workflow/manual-dirty-regression.json), [native observation](evidence/ide-workflow/manual-dirty-apply.png), and [architecture review](evidence/ide-workflow/architecture-review.md).
 
-The rebuilt development app matched all 11 packaged source files to the frozen source. In the actual packaged app, a typed canonical path switched project A to project B on the same port, reaped the old project processes, and reached **Ready · verified** with fresh project identity. See the [bundle manifest](evidence/ide-workflow/bundle-manifest.json) and [native package receipt](evidence/ide-workflow/native-package.json).
+The rebuilt development app matched all 11 packaged source files to the frozen source. In the actual packaged app, a typed canonical path switched project A to project B on the same port, reaped the old project processes, and reached **Ready · verified** with fresh project identity. See the [bundle manifest](evidence/ide-workflow/bundle-manifest.json) and [native package receipt](evidence/ide-workflow/native-package.json). This receipt and the 2.14 package receipt above were taken on host-bound builds that launched the checkout's `.runtime/venv`; they predate the bundled runtime and do not verify it.
 
 The macOS **Browse…** control launched the native folder picker, but the separate OS dialog was not addressable through Computer Use. Native-picker selection is therefore unverified; the typed-path fallback is verified. Independent review concluded **APPROVE** and architecture review concluded **CLEAR**. The focused frozen-source records show [99 unit tests](evidence/ide-workflow/final-unit-tests.txt) and [5 frontend checks](evidence/ide-workflow/final-frontend-tests.txt) passing. At documentation close, the final aggregate was rerunning after a test-fixture-only positive-PID publication race fix; no product defect or packaged-source change was identified.
 
@@ -287,15 +290,32 @@ python3 build_app.py --output 'dist/candidates/Seeknal Studio-v1.0.0.app'
 open 'dist/candidates/Seeknal Studio-v1.0.0.app'
 ```
 
-The v1 builder checks the managed runtime and arm64 Webframe before creating the
-artifact, packages only the explicit synthetic demo sources, and records source
-hashes in `source-manifest.json`. Existing bundles are preserved. The launcher
-uses the verified external managed interpreter; `.runtime/venv` is not embedded,
-so the bundle remains host-bound. See the [distribution contract](docs/studio-v1-distribution.md)
-for installation prerequisites and platform limits. Historical package evidence
-at [evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)
-does not verify this candidate. Signing, notarization, a portable managed runtime,
-automatic updates, and Windows/Linux installers remain future work.
+The v1 builder checks uv, a standalone CPython 3.11.11 build and the arm64
+Webframe before creating the artifact, packages only the explicit synthetic demo
+sources, and records source hashes in `source-manifest.json`. Existing bundles
+are preserved. The app carries its own runtime: a python-build-standalone
+CPython 3.11 tree with the 152 locked distributions in
+`Contents/Resources/runtime/python`, plus `uv` and a `seeknal` shim in
+`Contents/Resources/runtime/tools`. It does not use `.runtime/venv`, and it
+refuses to launch if its bundled runtime fails the identity check. By default
+the builder takes uv's managed CPython (`uv python install 3.11.11`);
+`--python-build`, `--uv` and `--uv-cache` select other inputs. The app's
+launcher and runtime scripts are `#!/bin/sh -p` scripts, so they refuse to start
+on a Mac whose `/bin/sh` has been switched to dash (not tested on such a
+machine). See the [distribution contract](docs/studio-v1-distribution.md) for
+prerequisites, the launch environment and platform limits.
+
+`tests/studio_relocatable_runtime_e2e.py` builds the app, copies it to another
+directory, and runs the copy with a temporary HOME, a bare PATH and uv offline;
+`--hide-checkout-runtime` also renames the checkout's `.runtime` away for the
+run. Its latest passing run, with that option, recorded commit `d99efd3` on a
+dirty working tree, so a clean commit-bound re-run is still planned. It ran on
+the build machine only; the app has not been run on a second machine.
+Historical package evidence at
+[evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)
+does not verify this candidate. The app is unsigned, not notarized and macOS
+arm64 only. Signing, notarization, a `.dmg`, automatic updates, and
+Windows/Linux installers remain future work.
 
 The editor uses an advisory HTTP interface rather than an LSP server or
 refactoring engine. The artifact supports trusted local pilot projects; v1

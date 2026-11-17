@@ -20,7 +20,7 @@ The bootstrap script itself supports the macOS Python 3.9 interpreter. The inter
 
 The default resolver reads `.runtime/runtime-config.json` and accepts only Seeknal 2.14.0. It verifies the installed distribution and importable module through the selected interpreter, requires the module and CLI to come from that interpreter's environment, and rejects a managed Python path that escapes the configured runtime root.
 
-Studio subprocesses remove inherited `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, and `__PYVENV_LAUNCHER__` values before starting runtime workers. This prevents an editable source checkout from shadowing the managed wheel. A missing or invalid managed runtime is an error; Studio does not fall back to the editable Seeknal 2.12.0 checkout.
+Studio's runtime children (pipeline jobs, the lint worker, the editor bridge and the REPL) inherit only an allowlist of Python variables: `PYTHONUNBUFFERED`, `PYTHONIOENCODING`, `PYTHONUTF8`, `PYTHONDONTWRITEBYTECODE` and `PYTHONNOUSERSITE`. Every other `PYTHON*` variable, `VIRTUAL_ENV` and `__PYVENV_LAUNCHER__` is dropped. This prevents an editable source checkout from shadowing the managed wheel. It applies in development mode too: a `PYTHONPATH`, `PYTHONWARNINGS` or similar variable set in the developer's shell no longer reaches jobs, and neither does `PYTHON_DOTENV_DISABLED`. A missing or invalid managed runtime is an error; Studio does not fall back to the editable Seeknal 2.12.0 checkout.
 
 The following settings are explicit overrides:
 
@@ -30,7 +30,7 @@ The following settings are explicit overrides:
 | `SEEKNAL_STUDIO_RUNTIME_CONFIG` | Absolute path to another runtime configuration |
 | `SEEKNAL_SIGNAL` | Legacy checkout override; selects `<checkout>/.venv/bin/python` |
 
-Every override must independently resolve the published Seeknal 2.14.0 distribution. Seeknal 2.12.0 and other versions are rejected. `SEEKNAL_SIGNAL` remains available for deliberate compatibility work, but it is no longer runtime discovery or a default.
+Every override must independently resolve the published Seeknal 2.14.0 distribution. Seeknal 2.12.0 and other versions are rejected. `SEEKNAL_SIGNAL` remains available for deliberate compatibility work, but it is no longer runtime discovery or a default. These overrides apply only to the development runtime; inside the macOS app they are ignored or rejected (see [Runtime modes](#runtime-modes)).
 
 ## Verified provenance
 
@@ -69,20 +69,41 @@ The final deterministic browser acceptance passes 7/7 checks. It verifies the ma
 
 One real DeepSeek turn was observed on managed Seeknal 2.14.0 before the final rebind delta and preserved in [`real-agent-turn-observation.json`](../evidence/seeknal-2.14/real-agent-turn-observation.json). The final run replayed that observed event shape to verify one answer, one terminal status, and stable scrolling without making another provider request. This proves deterministic UI handling of the real event shape; it does not claim a fresh full model turn after the final source hash.
 
+## Runtime modes
+
+Studio has two runtime modes. Whether Studio runs inside an app bundle is decided by where `runtime_resolver.py` sits, never by whether a config parses or by an environment variable:
+
+| Mode | When | Runtime |
+| --- | --- | --- |
+| Development | Studio runs from a checkout | `.runtime/venv`, created by `runtime_setup.py` and selected by a schema-1 `.runtime/runtime-config.json` or the overrides above |
+| Bundled | Studio sits at `<name>.app/Contents/Resources/studio` | `Contents/Resources/runtime/python`, selected by the app's schema-2 `Contents/Resources/studio/.runtime/runtime-config.json` |
+
+Development-mode runtime selection is unchanged; only the child-environment allowlist described under [Runtime resolution](#runtime-resolution) is new. Outside an app bundle, a schema-2 config is accepted only when it sits in an app layout, which is how the builder verifies its staging tree.
+
+In bundled mode the resolver accepts only the app's own config. It must be exactly schema 2 of kind `bundled`, with relative paths that stay inside `Contents/Resources`, no symlinks on the interpreter, `uv` or shim paths, and `uv` and the `seeknal` shim as regular executables in `runtime/tools`. The resolver then requires:
+
+- an expected Seeknal version of 2.14.0, and the published 2.14.0 distribution reported by the bundled interpreter;
+- the interpreter's prefix, executable and `seeknal` module inside the bundled `python/` tree;
+- the SHA-256 of the packaged `requirements-runtime.lock.txt` to match the config; and
+- the digest and count of installed distributions to match the values recorded at build time.
+
+Both digests must be 64 lowercase hex characters and the count a positive integer; a malformed config is refused. The distribution digest covers names and versions, not file contents.
+
+`SEEKNAL_SIGNAL` and `SEEKNAL_STUDIO_RUNTIME_CONFIG` are ignored, and a `SEEKNAL_RUNTIME_PYTHON` other than the bundled interpreter is rejected. A missing, unreadable or mismatched config stops the launch; the app never falls back to `.runtime/venv` or any other runtime. Bundled-mode children get the bundled `tools/` first on PATH, `UV_PYTHON` set to the bundled interpreter, `UV_PYTHON_DOWNLOADS=never`, `PYTHONDONTWRITEBYTECODE=1` and `PYTHONNOUSERSITE=1`, with `UV_SYSTEM_PYTHON` and `UV_BREAK_SYSTEM_PACKAGES` removed. The app's launcher, `seeknal` shim and console scripts are `#!/bin/sh -p` scripts that unset the Python variables that select code or paths before starting the bundled interpreter; see the [distribution contract](studio-v1-distribution.md#launch-environment), including the dash trade-off.
+
 ## Local macOS bundle boundary
 
-`build_app.py` copies the runtime configuration into the unsigned development app, but it does not copy `.runtime/venv`. The configuration points to the existing external managed runtime on the build machine. The resulting app is local-development packaging, not a portable installer.
+`build_app.py` no longer points the app at `.runtime/venv`. It copies a python-build-standalone CPython 3.11.11 tree into `Contents/Resources/runtime/python`, installs the 152 locked distributions straight into its `site-packages` with `uv pip sync --require-hashes --no-build`, adds `uv` and a `seeknal` shim under `Contents/Resources/runtime/tools`, and writes the schema-2 config. The source must be a standalone CPython; a virtualenv or conda interpreter is refused. See the [distribution contract](studio-v1-distribution.md) for prerequisites, flags and limits.
 
-Final package QA passes 2/2 checks. The bundle manifest matches 12 packaged source files and `.runtime/runtime-config.json` to the frozen source, the native app launches the managed 2.14.0 backend, and closing the launcher stops it. See [`package-receipt.json`](../evidence/seeknal-2.14/package-receipt.json) and the [13-entry bundle manifest](../evidence/seeknal-2.14/bundle-manifest.json).
+The earlier final package QA passed 2/2 checks on a host-bound build: the bundle manifest matched 12 packaged source files and `.runtime/runtime-config.json` to the frozen source, the native app launched the managed 2.14.0 backend, and closing the launcher stopped it. That receipt predates the bundled runtime and does not verify it. See [`package-receipt.json`](../evidence/seeknal-2.14/package-receipt.json) and the [13-entry bundle manifest](../evidence/seeknal-2.14/bundle-manifest.json).
 
-Build only after the runtime check succeeds and `dist/Seeknal Studio.app` does not exist; the builder refuses to overwrite an existing bundle:
+Build only when `dist/Seeknal Studio.app` does not exist; the builder refuses to overwrite an existing bundle:
 
 ```sh
-python3 runtime_setup.py --check
 python3 build_app.py
 open 'dist/Seeknal Studio.app'
 ```
 
-Moving the app to another machine without provisioning a matching runtime will not produce a supported installation.
+The app is designed to run on another Apple silicon Mac without provisioning a runtime, but that has not been tested on a second machine. On the build machine, the relocatable-runtime harness has also built and run the app with the checkout's `.runtime` renamed away (`--hide-checkout-runtime`); that run is not yet a clean commit-bound receipt (see the [distribution contract](studio-v1-distribution.md#verification-and-limitations)).
 
-If the managed configuration is absent, the builder reports the correct root-level bootstrap command: `python3 runtime_setup.py --python <Python-3.11-or-newer>`.
+If the pinned CPython is absent, the builder names the missing tree and suggests `uv python install 3.11.11` or `--python-build`; if uv is not found, it asks for `--uv`.

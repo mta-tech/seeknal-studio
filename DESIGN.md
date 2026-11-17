@@ -8,7 +8,7 @@ Evidence: design/reference.png approved by user with “lets build this IDE”; 
 Precise, calm, technical. Trust through real files, jobs, outputs and explicit provenance. Avoid fake connected states, decorative dashboards and neon gradients.
 
 ## Product goals
-Prompt-assisted pipeline creation and first-class code, lineage and execution tools in one workspace. First release local-only. Success means actual file save, engine execution, inspected data, cancel/recover and understandable errors. Signed distribution and LSP are future work.
+Prompt-assisted pipeline creation and first-class code, lineage and execution tools in one workspace. First release runs on the user's machine against local project directories or SSH remote workspaces. Success means actual file save, engine execution, inspected data, cancel/recover and understandable errors. Signed distribution and LSP are future work.
 
 ## Personas and jobs
 Data engineers inspect dependencies, edit YAML/SQL, validate, execute, inspect output, and collaborate with an agent.
@@ -31,7 +31,7 @@ Materialized data is not embedded in the pipeline editor. The project-bound Seek
 
 Environment editing is field-level: the browser receives keys and `has_value`, never stored values. Blank secret fields preserve existing values, deletion is explicit, and saves use the current content hash so concurrent changes fail closed.
 
-The desktop shell also owns a conventional File/View/Run menu, a saved-workspace switcher, and a first-class project-bound SQL REPL tab. A workspace is a saved display name plus one canonical local Seeknal project directory. The titlebar switcher provides Quick Open; Configuration owns adding, renaming, repairing paths, opening, and forgetting registrations. Editing a registration never switches the current project. Forget removes only Studio metadata and explicitly says that project files remain. Unavailable directories stay visible with their backend diagnostic and an Edit path action.
+The desktop shell also owns a conventional File/View/Run menu, a saved-workspace switcher, and a first-class project-bound SQL REPL tab. A workspace is a saved display name plus either one canonical local Seeknal project directory or an SSH host and remote project path. The titlebar switcher provides Quick Open; Configuration owns adding, renaming, repairing paths, opening, and forgetting registrations. Editing a registration never switches the current project. Forget removes only Studio metadata and explicitly says that project files remain. Unavailable directories stay visible with their backend diagnostic and an Edit path action.
 
 Workspace identity and switch authority come from the backend registry. The browser carries the opaque workspace ID returned by that registry and never constructs or trusts a project identity from a typed path. Managed Studio can open a saved available workspace through the launcher and waits for the restarted backend to report the expected canonical path before reloading. Standalone Studio can manage registrations but disables Open with a reason. Modified YAML, unsaved environment fields, and project-bound jobs, agent turns, or REPL operations block switching with a precise status; backend busy checks remain authoritative.
 

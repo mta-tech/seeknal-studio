@@ -4,6 +4,15 @@ Verification is complete for the declared host-bound v1 scope, including live SS
 has been performed. Follow the [release plan](../plans/2026-11-12-feat-studio-v1-release-plan.md)
 for the current gate status.
 
+> **Later builder change.** These notes describe the persisted v1.0.0
+> candidate, `dist/candidates/Seeknal Studio-v1.0.0-7f1f8d2b7811.app`, built from
+> commit `b436838`. That candidate is host-bound as described below. Commit
+> `d99efd3` later changed `build_app.py` to bundle a relocatable Seeknal 2.14.0
+> runtime in the app; an app built from current source does not use the build
+> host's `.runtime/venv`. The v1 gates have not been re-run against that
+> builder. See the [distribution contract](../studio-v1-distribution.md) for
+> current prerequisites and limits.
+
 ## Changes
 
 - SQL completion for project nodes, refs, input aliases, CTEs and columns,
@@ -34,8 +43,11 @@ the isolated `build_app.py --output` command. The candidate targets macOS 26.2
 on Apple silicon and uses the build host's external Seeknal 2.14.0 runtime.
 It has no Developer ID signature or notarization and is not a portable installer.
 
-If the builder reports a missing runtime, run `runtime_setup.py --check` and
-provision the documented managed environment. If Webframe is missing or has the
+For the `b436838` builder, a missing-runtime report meant running
+`runtime_setup.py --check` and provisioning the documented managed environment.
+The current builder does not read `.runtime/`: if it reports a missing
+standalone CPython, run `uv python install 3.11.11` or pass `--python-build`;
+if it cannot find uv, pass `--uv`. If Webframe is missing or has the
 wrong architecture, provide the arm64 build with `SEEKNAL_WEBFRAME`. Choose a
 new output path when an artifact already exists.
 

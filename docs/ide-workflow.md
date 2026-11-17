@@ -175,10 +175,10 @@ Reloading restarts only the REPL worker for the current project. Switching proje
 
 ## Delivery boundary
 
-The current deliverable remains a local development build. It does not include:
+The current deliverable remains a local development build. Since commit `d99efd3` the macOS app carries its own relocatable Seeknal 2.14.0 runtime instead of pointing at the checkout's `.runtime/venv`; it has been relocated and run only on the build machine (see the [distribution contract](studio-v1-distribution.md)). The packaged-app receipts below predate that change. The deliverable does not include:
 
 - a signed or notarized macOS application;
-- a portable managed Python/Seeknal runtime;
+- a `.dmg` or other macOS installer;
 - Windows or Linux installers;
 - automatic updates; or
 - an LSP, semantic refactoring engine, or code-intelligence server.
