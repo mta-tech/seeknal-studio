@@ -3,6 +3,7 @@ __pycache__/
 .DS_Store
 dist/
 .runtime/
+/.runtime.hidden-*/
 demo/target/
 demo/.seeknal/
 .env

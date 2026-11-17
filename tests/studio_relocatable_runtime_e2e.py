@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -103,7 +104,72 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default=os.environ.get("SEEKNAL_RELOCATABLE_OUTPUT_DIR"))
     parser.add_argument("--receipt", default=os.environ.get("SEEKNAL_RELOCATABLE_RECEIPT"))
     parser.add_argument("--uv-cache", default=os.environ.get("SEEKNAL_RELOCATABLE_UV_CACHE"))
+    parser.add_argument(
+        "--hide-checkout-runtime", action="store_true",
+        help="rename the checkout .runtime away for the build and session, restoring it afterwards; "
+        "run the harness with an interpreter outside .runtime",
+    )
     return parser.parse_args(argv)
+
+
+CHECKOUT_RUNTIME = ROOT / ".runtime"
+HIDE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def checkout_runtime_absent(stage: str) -> dict[str, Any]:
+    if os.path.lexists(CHECKOUT_RUNTIME):
+        raise AssertionError(f"{CHECKOUT_RUNTIME} reappeared while hidden ({stage})")
+    return {"stage": stage, "exists": False}
+
+
+def warn(message: str) -> None:
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except OSError:
+        pass  # a hung-up terminal must not stop the receipt, which records the same paths
+
+
+def restore_checkout_runtime(hidden: Path, inode: int, independence: dict[str, Any]) -> str | None:
+    """Rename the hidden .runtime back, record the outcome and return the failure, if any."""
+    failure: str | None = None
+    if os.path.lexists(hidden):
+        try:
+            if os.path.lexists(CHECKOUT_RUNTIME):
+                # Never rename over it: an empty recreated directory would be replaced silently.
+                raise AssertionError(f"{CHECKOUT_RUNTIME} exists again")
+            os.rename(hidden, CHECKOUT_RUNTIME)
+        except (AssertionError, OSError) as error:
+            failure = str(error)
+            independence["restore"] = {"restored": False, "error": failure}
+            outcome = f"was renamed to {hidden} and NOT restored ({failure})"
+            warn(
+                f"ERROR: the checkout .runtime was not restored: {failure}\n"
+                f"  hidden copy:      {hidden}\n"
+                f"  checkout runtime: {CHECKOUT_RUNTIME}\n"
+                f"  Inspect whatever now sits at {CHECKOUT_RUNTIME}, move it aside, then run:\n"
+                f"  mv {shlex.quote(str(hidden))} {shlex.quote(str(CHECKOUT_RUNTIME))}"
+            )
+        else:
+            restored = os.stat(CHECKOUT_RUNTIME, follow_symlinks=False).st_ino
+            independence["restore"] = {"restored": True, "inode": restored}
+            outcome = f"was renamed to {hidden.name} before the build and restored afterwards"
+            if restored != inode:
+                failure = f"restored .runtime has inode {restored}, expected {inode}"
+                independence["restore"]["inode_mismatch"] = {"expected": inode, "found": restored}
+                outcome += f", but {failure}"
+    elif os.path.lexists(CHECKOUT_RUNTIME) and os.stat(CHECKOUT_RUNTIME, follow_symlinks=False).st_ino == inode:
+        outcome = "was never renamed: the run stopped before hiding it"
+    else:
+        failure = "hidden copy missing"
+        independence["restore"] = {"restored": False, "error": failure}
+        outcome = f"was renamed to {hidden}, which was missing at cleanup"
+        warn(f"ERROR: the hidden copy {hidden} of {CHECKOUT_RUNTIME} is missing; .runtime was not restored")
+    independence["note"] = (
+        f"The checkout .runtime {outcome}; independence is also proven by asserting that no owned "
+        "process, sys.prefix, sys.base_prefix, seeknal.__file__ or resolved runtime path lies "
+        "under the checkout, the original build, or ~/miniconda3."
+    )
+    return failure
 
 
 def build_environment() -> dict[str, str]:
@@ -325,6 +391,27 @@ def tamper_check(relocated: Path, tamper: Path, project: Path, environment: dict
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    hidden: Path | None = None
+    previous_handlers: dict[int, Any] = {}
+    stopping = False
+    runtime_inode = 0
+    if args.hide_checkout_runtime:
+        if not CHECKOUT_RUNTIME.is_dir() or CHECKOUT_RUNTIME.is_symlink():
+            raise SystemExit(f"--hide-checkout-runtime needs the directory {CHECKOUT_RUNTIME}")
+        stale = sorted(str(path) for path in ROOT.glob(".runtime.hidden-*"))
+        if stale:
+            raise SystemExit(f"refusing to hide .runtime while hidden copies exist: {stale}")
+        # sys.prefix is what catches a venv: its python symlink resolves outside .runtime.
+        uses_runtime = [
+            path for path in (sys.executable, sys.prefix, sys.base_prefix, *sys.path)
+            if inside(path, CHECKOUT_RUNTIME)
+        ]
+        if uses_runtime:
+            raise SystemExit(
+                f"--hide-checkout-runtime must run under an interpreter outside .runtime: {uses_runtime}"
+            )
+        runtime_inode = os.stat(CHECKOUT_RUNTIME, follow_symlinks=False).st_ino
+        hidden = ROOT / f".runtime.hidden-{os.getpid()}"
     output_dir = safe_output(
         Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="seeknal-relocatable-")),
         "output directory",
@@ -350,10 +437,44 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
     }
+    if args.hide_checkout_runtime:
+        receipt["harness_interpreter"] = {
+            "executable": sys.executable,
+            "version": sys.version,
+            "prefix": sys.prefix,
+            "base_prefix": sys.base_prefix,
+            "isolated": bool(sys.flags.isolated),
+            "no_site": bool(sys.flags.no_site),
+        }
+        receipt["independence"] = {
+            "checkout_runtime_hidden": False,
+            "checkout_runtime": str(CHECKOUT_RUNTIME),
+            "inode": runtime_inode,
+            "absent_while_hidden": [],
+            # "note" is written by restore_checkout_runtime once the outcome is known.
+        }
+
+        def interrupted(number: int, frame: Any) -> None:
+            nonlocal stopping
+            # One shot: a later signal, wherever it lands, must never interrupt the restore.
+            if stopping:
+                return
+            stopping = True
+            raise SystemExit(128 + number)
+
+        for number in HIDE_SIGNALS:
+            previous = signal.getsignal(number)
+            if previous in (None, signal.SIG_IGN):  # e.g. SIGHUP under nohup stays ignored
+                continue
+            previous_handlers[number] = previous
+            signal.signal(number, interrupted)
     secret = ""
     launcher: subprocess.Popen[str] | None = None
     sampler: ProcessSampler | None = None
     try:
+        if hidden is not None:
+            os.rename(CHECKOUT_RUNTIME, hidden)
+            receipt["independence"].update(checkout_runtime_hidden=True, hidden_as=str(hidden))
         uv = build_app.find_uv()
         if uv is None:
             raise AssertionError("uv is required to build the bundled runtime")
@@ -447,6 +568,8 @@ def main(argv: list[str] | None = None) -> int:
         if runtime_state.get("runtime_kind") != "bundled" or not inside(runtime_state.get("python", "/"), relocated):
             raise AssertionError(f"relocated app reports another runtime: {runtime_state}")
         receipt["api"] = {"seeknal_version": state["seeknal_version"], "runtime": runtime_state}
+        if hidden is not None:
+            receipt["independence"]["absent_while_hidden"].append(checkout_runtime_absent("app launched"))
 
         webframe = relocated / "Contents" / "Resources" / "studio" / "bin" / "webframe"
         commands = v1.control_commands()
@@ -499,6 +622,10 @@ def main(argv: list[str] | None = None) -> int:
                 "python_node_print_in_job_log": PROBE_PRINT in final_log,
             },
         }
+        if hidden is not None:
+            receipt["independence"]["absent_while_hidden"].append(
+                checkout_runtime_absent("after native run and Python node")
+            )
 
         owned = v1.descendants(launcher.pid)
         sampler.sample()
@@ -546,24 +673,42 @@ def main(argv: list[str] | None = None) -> int:
             raise AssertionError("the relocated app changed during the session")
         receipt["digests"] = {"relocated_before": before, "relocated_after": after, "built": built_digest}
         receipt["tamper"] = tamper_check(relocated, output_dir / "tampered" / "Seeknal Studio.app", project, environment)
+        if hidden is not None:
+            receipt["independence"]["absent_while_hidden"].append(
+                checkout_runtime_absent("after shutdown and tamper control")
+            )
         receipt["passed"] = True
     except BaseException as error:
         message = str(error)
         receipt["error"] = (message.replace(secret, "[redacted]") if secret else message)[:1500]
         raise
     finally:
-        if sampler is not None:
-            sampler.halt.set()
-        if launcher is not None and launcher.poll() is None:
-            launcher.terminate()
-            try:
-                launcher.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                launcher.kill()
-                launcher.wait(timeout=5)
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-        print(f"Receipt: {receipt_path}")
+        stopping = True  # first: from here on the one-shot handler never raises
+        # Restore first, so no later cleanup failure can leave .runtime hidden.
+        restore_error: AssertionError | None = None
+        if hidden is not None:
+            failure = restore_checkout_runtime(hidden, runtime_inode, receipt["independence"])
+            if failure is not None:
+                receipt["passed"] = False
+                restore_error = AssertionError(f"checkout .runtime was not restored cleanly: {failure}")
+        try:
+            if sampler is not None:
+                sampler.halt.set()
+            if launcher is not None and launcher.poll() is None:
+                launcher.terminate()
+                try:
+                    launcher.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    launcher.kill()
+                    launcher.wait(timeout=5)
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            print(f"Receipt: {receipt_path}")
+        finally:
+            for number, handler in previous_handlers.items():
+                signal.signal(number, handler)
+            if restore_error is not None:
+                raise restore_error
     print(
         "Seeknal Studio relocatable runtime: relocated app ran offline with a desktop PATH, "
         "native edit/draft/apply/run/preview plus a Python node, unchanged tree, owned shutdown, "
