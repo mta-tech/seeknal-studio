@@ -33,7 +33,7 @@ from environment_service import (
 )
 from repl_service import ReplService
 from agent_worker import _safe_drafts_root
-from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime
+from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = Path(os.environ.get("SEEKNAL_STUDIO_PROJECT", ROOT / "demo")).resolve()
@@ -414,13 +414,26 @@ def safe_file(relative: object) -> Path | None:
 
 
 def clean_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
-        environment.pop(name, None)
+    environment = {
+        name: value for name, value in os.environ.items() if not selects_python_code(name)
+    }
     environment["PYTHONUNBUFFERED"] = "1"
-    if RUNTIME is not None:
+    if RUNTIME is not None and RUNTIME.kind == "bundled" and RUNTIME.tools_dir is not None:
+        # The app's own uv and seeknal shim come first; the user's uv config
+        # is left alone, but uv may never download another interpreter or be
+        # steered into installing into the bundled one.
         environment["UV_PYTHON"] = str(PYTHON)
-        uv = find_uv(environment)
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
+        for name in ("UV_SYSTEM_PYTHON", "UV_BREAK_SYSTEM_PACKAGES"):
+            environment.pop(name, None)
+        tools = str(RUNTIME.tools_dir)
+        path = [entry for entry in environment.get("PATH", "/usr/bin:/bin").split(os.pathsep) if entry != tools]
+        environment["PATH"] = os.pathsep.join([tools, *path])
+    elif RUNTIME is not None:
+        environment["UV_PYTHON"] = str(PYTHON)
+        uv = find_uv(environment, RUNTIME)
         if uv is not None:
             directory = str(Path(uv).parent)
             path = environment.get("PATH", "/usr/bin:/bin")
@@ -1909,6 +1922,7 @@ def environment_runtime() -> dict[str, object]:
     return {
         "seeknal_version": seeknal_version(),
         "python": str(PYTHON),
+        "runtime_kind": RUNTIME.kind if RUNTIME else None,
         "repl_state": repl.get("state"),
     }
 

@@ -174,6 +174,10 @@ class AgentRuntime:
         keep = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {key: os.environ[key] for key in keep if key in os.environ}
         environment["PYTHONUNBUFFERED"] = "1"
+        # The worker holds the provider key: no user site-packages, and no
+        # bytecode written next to an app-bundled runtime.
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
         return environment
 
     def _validate_key_file(self) -> None:

@@ -1,28 +1,52 @@
 #!/usr/bin/env python3
-"""Build the unsigned, host-bound Seeknal Studio v1 macOS application."""
+"""Build the unsigned Seeknal Studio v1 macOS application with its own relocatable runtime."""
 
 from __future__ import annotations
 
 import argparse
+from email.parser import HeaderParser
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
-import shlex
+import pwd
+import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
-from typing import Mapping, cast
+from typing import BinaryIO, Mapping, cast
 
-from runtime_resolver import RuntimeInfo, RuntimeResolutionError, resolve_runtime
+from runtime_resolver import (
+    BUNDLED_SCHEMA_VERSION,
+    LOCK,
+    SUPPORTED_SEEKNAL_VERSION,
+    RuntimeInfo,
+    RuntimeResolutionError,
+    distributions_digest,
+    find_uv,
+    locked_pins,
+    resolve_runtime,
+    runtime_identity,
+)
 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DESTINATION = ROOT / "dist" / "Seeknal Studio.app"
 VERSION = "1.0.0"
+MINIMUM_SYSTEM_VERSION = "26.2"
+PYTHON_VERSION = "3.11.11"
+PYTHON_BUILD_NAME = f"cpython-{PYTHON_VERSION}-macos-aarch64-none"
+LOCK_NAME = LOCK.name
+BUILD_PATH = "/usr/bin:/bin"
+# python-build-standalone's own placeholder prefix; uv rewrites it to its
+# install directory, which must not ship inside the bundle.
+STANDALONE_PREFIX = "/install"
+LIBPYTHON_ID = "@executable_path/../lib/libpython3.11.dylib"
+BYTECODE_MODE = "unchecked-hash"
 SOURCE_FILES = (
     "server.py",
     "engine_bridge.py",
@@ -58,6 +82,54 @@ DEMO_FILES = (
     "seeknal/transforms/revenue_daily.yml",
     "seeknal_project.yml",
 )
+# Every variable of the bundled CPython 3.11 that selects code or paths.
+# PYTHONEXECUTABLE and __PYVENV_LAUNCHER__ move sys.prefix even under -E and
+# -I, so they are unset rather than left to a flag. server.py applies the
+# stricter PYTHON* allowlist (runtime_resolver.PYTHON_ENV_ALLOWED) to children.
+UNSET_PYTHON_ENV = (
+    "PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONEXECUTABLE "
+    "PYTHONPLATLIBDIR PYTHONINSPECT PYTHONSAFEPATH PYTHONWARNINGS PYTHONBREAKPOINT "
+    "PYTHONPYCACHEPREFIX PYTHONCASEOK __PYVENV_LAUNCHER__ VIRTUAL_ENV"
+)
+# The app's runtime is fixed by its bundle; launch.py hands the bundled python
+# to its own service, so no inherited runtime selection is ever needed.
+UNSET_RUNTIME_SELECTION = (
+    "SEEKNAL_RUNTIME_PYTHON SEEKNAL_SIGNAL SEEKNAL_STUDIO_RUNTIME_CONFIG SEEKNAL_WEBFRAME"
+)
+# $0 is resolved through /bin/realpath, whose failure stops the script, and the
+# bundle directories are cut from it by parameter expansion alone, so neither
+# an empty directory nor a shadowed cd or pwd can move an exec target. Before
+# each exec the scripts run only special builtins and /bin/realpath. -p stops
+# macOS /bin/sh (bash 3.2) importing exported functions and SHELLOPTS, whose
+# xtrace would run PS4 command substitutions from the caller's environment.
+LAUNCHER = f"""#!/bin/sh -p
+SELF="$(/bin/realpath -- "$0")" || exit 1
+CONTENTS="${{SELF%/*}}"
+CONTENTS="${{CONTENTS%/*}}"
+unset {UNSET_PYTHON_ENV} {UNSET_RUNTIME_SELECTION}
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+exec "$CONTENTS/Resources/runtime/python/bin/python3.11" -E -s -B "$CONTENTS/Resources/studio/launch.py" "$@"
+"""
+# The launcher's -E drops PYTHONDONTWRITEBYTECODE, hence -B. The shim and
+# console scripts keep the environment (PYTHONUNBUFFERED keeps job logs
+# streaming) and unset only the variables that select other code. -P keeps
+# the caller's working directory (usually a project with its own modules) off
+# sys.path, exactly like an installed console script.
+SEEKNAL_SHIM = f"""#!/bin/sh -p
+unset {UNSET_PYTHON_ENV}
+SELF="$(/bin/realpath -- "$0")" || exit 1
+RUNTIME="${{SELF%/*}}"
+RUNTIME="${{RUNTIME%/*}}"
+exec "$RUNTIME/python/bin/python3.11" -s -B -P -c 'import sys; from seeknal.cli.main import main; sys.argv[0]="seeknal"; sys.exit(main())' "$@"
+"""
+# A sh/Python polyglot: console scripts find the interpreter beside themselves.
+SCRIPT_TRAMPOLINE = (
+    "#!/bin/sh -p\n"
+    f"'''unset' {UNSET_PYTHON_ENV}; "
+    "SELF=\"$(/bin/realpath -- \"$0\")\" || exit 1; "
+    "exec \"${SELF%/*}/python3.11\" -s -B \"$0\" \"$@\"\n"
+    "' '''\n"
+)
 
 
 class BuildError(RuntimeError):
@@ -86,6 +158,31 @@ def is_arm64_macho(path: Path) -> bool:
     return magic == 0xFEEDFACF and cpu_type == 0x0100000C
 
 
+def command_output(argv: list[str], environment: Mapping[str, str] | None = None) -> str:
+    try:
+        completed = subprocess.run(
+            argv,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=None if environment is None else dict(environment),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", "") or str(error)
+        raise BuildError(f"{Path(argv[0]).name} failed: {detail.strip()}") from error
+    return completed.stdout.strip()
+
+
+def run_build_step(argv: list[str], environment: Mapping[str, str]) -> None:
+    completed = subprocess.run(
+        argv, capture_output=True, text=True, timeout=1800, env=dict(environment)
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()[-2000:]
+        raise BuildError(f"runtime staging step {' '.join(argv[1:4])} failed: {detail}")
+
+
 def symlink_component(root: Path, relative: str) -> Path | None:
     current = root
     if current.is_symlink():
@@ -97,12 +194,56 @@ def symlink_component(root: Path, relative: str) -> Path | None:
     return None
 
 
+def default_python_build(uv: Path) -> Path:
+    """Locate the pinned uv-managed standalone CPython without downloading it."""
+    python_dir = Path(command_output([str(uv), "--no-config", "python", "dir"]))
+    candidate = python_dir / PYTHON_BUILD_NAME
+    if not candidate.is_dir():
+        raise BuildError(
+            f"pinned standalone CPython {PYTHON_VERSION} is missing: {candidate}; "
+            f"install it with `uv python install {PYTHON_VERSION}` or pass --python-build"
+        )
+    return candidate
+
+
+CONDA_ROOTS = ("miniconda", "anaconda", "miniforge", "mambaforge")
+# Characters a shell-quoted or plist-embedded path cannot carry safely.
+UNSAFE_PATH_CHARACTERS = ("'", '"', "\\", "$", "\n")
+
+
+def check_python_build(python_build: Path) -> Path:
+    """Require a relocatable python-build-standalone tree, never a venv or conda."""
+    parts = {
+        part.lower()
+        for path in (python_build, Path(os.path.realpath(python_build)))
+        for part in path.parts
+    }
+    if (
+        any(part.startswith(CONDA_ROOTS) for part in parts)
+        or (python_build / "conda-meta").exists()
+    ):
+        raise BuildError(f"a conda interpreter cannot be bundled: {python_build}")
+    if (python_build / "pyvenv.cfg").exists():
+        raise BuildError(
+            f"a virtualenv cannot be bundled (its pyvenv.cfg home is absolute): {python_build}"
+        )
+    python = python_build / "bin" / "python3.11"
+    for required in (python, python_build / "lib" / "libpython3.11.dylib"):
+        if required.is_symlink() or not required.is_file():
+            raise BuildError(f"standalone CPython layout requires a real file: {required}")
+    if not os.access(python, os.X_OK) or not is_arm64_macho(python):
+        raise BuildError(f"bundled python is not a thin arm64 Mach-O executable: {python}")
+    return python
+
+
 def preflight(
     destination: Path,
     environment: Mapping[str, str],
     *,
     system: str | None = None,
     architecture: str | None = None,
+    python_build: Path | None = None,
+    uv: Path | None = None,
 ) -> dict[str, object]:
     system = sys.platform if system is None else system
     architecture = platform.machine() if architecture is None else architecture
@@ -112,6 +253,11 @@ def preflight(
         raise BuildError("Seeknal Studio v1 packaging supports arm64 only")
     if destination.exists() or destination.is_symlink():
         raise BuildError(f"{destination} already exists; choose another --output path")
+    unsafe = sorted({repr(character) for character in UNSAFE_PATH_CHARACTERS if character in str(destination)})
+    if unsafe:
+        raise BuildError(
+            f"--output path must not contain {', '.join(unsafe)}: {str(destination)!r}"
+        )
 
     linked = [name for name in SOURCE_FILES if (ROOT / name).is_symlink()]
     if linked:
@@ -135,19 +281,34 @@ def preflight(
         if not source.is_file():
             raise BuildError(f"bundled demo source is missing: {relative}")
 
-    runtime_config = ROOT / ".runtime" / "runtime-config.json"
-    if not runtime_config.is_file():
-        raise BuildError(
-            "managed Seeknal runtime config is missing; run "
-            "python3 runtime_setup.py --python <Python-3.11-or-newer> first"
-        )
+    lock = ROOT / LOCK_NAME
+    if not locked_pins(lock):
+        raise BuildError(f"runtime lock has no name==version pins: {lock}")
+
+    uv_value = uv or find_uv(environment)
+    if uv_value is None:
+        raise BuildError("uv is required to stage the bundled runtime; pass --uv")
     try:
-        runtime = resolve_runtime(config_path=runtime_config, environ={})
-    except RuntimeResolutionError as error:
-        raise BuildError(f"managed Seeknal runtime is invalid: {error}") from error
-    if runtime.dist_version != "2.14.0":
+        uv = Path(uv_value).expanduser().resolve(strict=True)
+    except OSError as error:
+        raise BuildError(f"uv executable is missing: {uv_value}") from error
+    if not uv.is_file() or not os.access(uv, os.X_OK):
+        raise BuildError(f"uv is not executable: {uv}")
+    if not is_arm64_macho(uv):
+        raise BuildError(f"uv is not a thin arm64 Mach-O executable: {uv}")
+    uv_version = command_output([str(uv), "--version"], {"PATH": BUILD_PATH})
+
+    python_build = output_path(python_build or default_python_build(uv))
+    if not python_build.is_dir():
+        raise BuildError(f"standalone CPython build is missing: {python_build}")
+    python = check_python_build(python_build)
+    python_version = command_output(
+        [str(python), "-I", "-c", "import platform; print(platform.python_version())"],
+        {"PATH": BUILD_PATH},
+    )
+    if python_version != PYTHON_VERSION:
         raise BuildError(
-            f"Seeknal 2.14.0 is required; selected runtime is {runtime.dist_version}"
+            f"standalone CPython {PYTHON_VERSION} is required; {python_build} is {python_version}"
         )
 
     webframe = Path(
@@ -166,12 +327,424 @@ def preflight(
         raise BuildError(f"Webframe is not a thin arm64 Mach-O executable: {webframe}")
 
     return {
-        "runtime": runtime,
-        "runtime_config": runtime_config,
+        "python_build": python_build,
+        "python_version": python_version,
+        "uv": uv,
+        "uv_version": uv_version,
+        "lock": lock,
         "webframe": webframe,
         "system": system,
         "architecture": architecture,
     }
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def copy_python_tree(source: Path, target: Path) -> None:
+    """Copy a standalone CPython tree with no symlinks and no stale bytecode.
+
+    Internal file links (python, python3, pydoc3, ...) become regular copies,
+    internal directory links are dropped, and any link out of the tree fails.
+    """
+    real_source = Path(os.path.realpath(source))
+    for directory, directories, files in os.walk(source):
+        current = Path(directory)
+        relative = current.relative_to(source)
+        (target / relative).mkdir(parents=True, exist_ok=True)
+        kept = []
+        for name in sorted(directories):
+            path = current / name
+            if path.is_symlink():
+                if not _inside(Path(os.path.realpath(path)), real_source):
+                    raise BuildError(f"Python build symlink points outside the build: {path}")
+            elif name != "__pycache__":
+                kept.append(name)
+        directories[:] = kept
+        for name in sorted(files):
+            path = current / name
+            if path.is_symlink():
+                resolved = Path(os.path.realpath(path))
+                if not _inside(resolved, real_source):
+                    raise BuildError(f"Python build symlink points outside the build: {path}")
+                if not resolved.is_file():
+                    raise BuildError(f"Python build symlink target is not a file: {path}")
+                path = resolved
+            elif not path.is_file():
+                raise BuildError(f"Python build contains an unsupported file: {path}")
+            shutil.copyfile(path, target / relative / name)
+            shutil.copymode(path, target / relative / name)
+
+
+def installed_pins(site_packages: Path) -> set[str]:
+    pins = set()
+    for metadata in site_packages.glob("*.dist-info/METADATA"):
+        headers = HeaderParser().parsestr(metadata.read_text(encoding="utf-8", errors="replace"))
+        name = re.sub(r"[-_.]+", "-", headers.get("Name", "")).lower()
+        pins.add(f"{name}=={headers.get('Version', '')}")
+    return pins
+
+
+def relocate_python_build(python_root: Path, python_build: Path) -> None:
+    """Remove the install path uv wrote into sysconfig data and libpython's id."""
+    prefixes = sorted({str(python_build), os.path.realpath(python_build)}, key=len, reverse=True)
+    for sysconfig in (python_root / "lib" / "python3.11").glob("_sysconfigdata_*.py"):
+        text = sysconfig.read_text(encoding="utf-8")
+        for prefix in prefixes:
+            text = text.replace(prefix, STANDALONE_PREFIX)
+        sysconfig.write_text(text, encoding="utf-8")
+    library = python_root / "lib" / "libpython3.11.dylib"
+    environment = {"PATH": BUILD_PATH}
+    if command_output(["otool", "-D", str(library)], environment).splitlines()[-1] != LIBPYTHON_ID:
+        run_build_step(["install_name_tool", "-id", LIBPYTHON_ID, str(library)], environment)
+        # Changing a load command invalidates the linker's ad-hoc signature.
+        run_build_step(["codesign", "--force", "--sign", "-", str(library)], environment)
+
+
+def rewrite_console_scripts(bin_dir: Path, python: Path) -> list[str]:
+    """Replace shebangs naming the staged interpreter with a relocatable trampoline.
+
+    uv writes ``#!<python>`` or, for long or spaced paths, a sh polyglot whose
+    exec line quotes the interpreter; only those exact headers are rewritten,
+    for the lexical and the symlink-free spelling of the interpreter path.
+    """
+    spellings = sorted({str(python), os.path.realpath(python)})
+    headers = [
+        header
+        for spelling in spellings
+        for header in (
+            f"#!/bin/sh\n'''exec' '{spelling}' \"$0\" \"$@\"\n' '''\n".encode(),
+            f"#!{spelling}\n".encode(),
+        )
+    ]
+    rewritten = []
+    for script in sorted(bin_dir.iterdir()):
+        if script.is_symlink() or not script.is_file():
+            continue
+        content = script.read_bytes()
+        for header in headers:
+            if content.startswith(header):
+                script.write_bytes(SCRIPT_TRAMPOLINE.encode() + content[len(header):])
+                rewritten.append(script.name)
+                break
+    stale = [
+        script.name
+        for script in sorted(bin_dir.iterdir())
+        if script.is_file()
+        and any(spelling.encode() in script.read_bytes() for spelling in spellings)
+    ]
+    if stale:
+        raise BuildError(f"console scripts still name the staging python: {stale}")
+    return rewritten
+
+
+def write_runtime_config(
+    config: Path, *, lock_sha256: str, distributions_sha256: str, distribution_count: int
+) -> None:
+    payload = {
+        "schema_version": BUNDLED_SCHEMA_VERSION,
+        "kind": "bundled",
+        "runtime_root": "../../runtime",
+        "python": "python/bin/python3.11",
+        "uv": "tools/uv",
+        "seeknal_shim": "tools/seeknal",
+        "lock_sha256": lock_sha256,
+        "distributions_sha256": distributions_sha256,
+        "distribution_count": distribution_count,
+        "expected_seeknal_version": SUPPORTED_SEEKNAL_VERSION,
+    }
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _thin_macho_minos(source: BinaryIO, offset: int) -> list[tuple[int, int, int]]:
+    source.seek(offset)
+    header = source.read(32)
+    if len(header) < 28:
+        return []
+    magic = struct.unpack_from("<I", header)[0]
+    if magic not in (0xFEEDFACF, 0xFEEDFACE):
+        return []
+    ncmds, sizeofcmds = struct.unpack_from("<II", header, 16)
+    source.seek(offset + (32 if magic == 0xFEEDFACF else 28))
+    commands = source.read(sizeofcmds)
+    versions = []
+    position = 0
+    for _ in range(ncmds):
+        if position + 16 > len(commands):
+            break
+        command, size = struct.unpack_from("<II", commands, position)
+        if command == 0x32:  # LC_BUILD_VERSION; platform 1 is macOS
+            platform_id, minos = struct.unpack_from("<II", commands, position + 8)
+            if platform_id == 1:
+                versions.append(minos)
+        elif command == 0x24:  # LC_VERSION_MIN_MACOSX
+            versions.append(struct.unpack_from("<I", commands, position + 8)[0])
+        if size < 8:
+            break
+        position += size
+    return [(value >> 16, (value >> 8) & 0xFF, value & 0xFF) for value in versions]
+
+
+def macho_minos(path: Path) -> list[tuple[int, int, int]] | None:
+    """Return a Mach-O file's minimum macOS versions, or None for other files."""
+    with path.open("rb") as source:
+        magic = source.read(4)
+        if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+            return _thin_macho_minos(source, 0)
+        if magic not in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+            return None
+        count_bytes = source.read(4)
+        count = struct.unpack(">I", count_bytes)[0] if len(count_bytes) == 4 else 0
+        if not 0 < count < 20:  # Java class files share the fat magic
+            return None
+        wide = magic == b"\xca\xfe\xba\xbf"
+        entries = [source.read(32 if wide else 20) for _ in range(count)]
+        versions: list[tuple[int, int, int]] = []
+        for entry in entries:
+            offset = struct.unpack_from(">Q" if wide else ">I", entry, 8)[0]
+            versions.extend(_thin_macho_minos(source, offset))
+        return versions
+
+
+def max_macho_minos(root: Path) -> tuple[tuple[int, int, int], int]:
+    highest = (0, 0, 0)
+    count = 0
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        versions = macho_minos(path)
+        if versions is None:
+            continue
+        count += 1
+        highest = max([highest, *versions])
+    return highest, count
+
+
+def version_text(version: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in (version if version[2] else version[:2]))
+
+
+def tree_sha256(root: Path) -> tuple[str, int]:
+    """Digest relative paths and contents, like the package acceptance harness."""
+    digest = hashlib.sha256()
+    files = sorted(path for path in root.rglob("*") if path.is_file() and not path.is_symlink())
+    for path in files:
+        relative = path.relative_to(root).as_posix()
+        digest.update(relative.encode() + b"\0" + sha256(path).encode() + b"\n")
+    return digest.hexdigest(), len(files)
+
+
+def home_directories() -> list[str]:
+    """The builder's home, also from the password database so HOME cannot hide it."""
+    homes = {str(Path.home())}
+    try:
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        pass
+    return sorted(home for home in homes if home and home != "/")
+
+
+def files_containing(root: Path, needles: list[str]) -> list[str]:
+    encoded = [needle.encode() for needle in needles if needle]
+    overlap = max(len(needle) for needle in encoded) - 1
+    found = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        tail = b""
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                window = tail + chunk
+                if any(needle in window for needle in encoded):
+                    found.append(path.relative_to(root).as_posix())
+                    break
+                tail = window[-overlap:]
+    return found
+
+
+def stage_runtime(
+    staging_runtime: Path,
+    python_build: Path,
+    uv: Path,
+    lock: Path,
+    *,
+    cache_dir: Path | None = None,
+) -> tuple[RuntimeInfo, dict[str, object]]:
+    """Stage Contents/Resources/runtime and verify it through the resolver.
+
+    *lock* is the packaged copy in Contents/Resources/studio; the schema-2
+    config is written beside it in studio/.runtime. The uv cache always lives
+    outside the bundle.
+    """
+
+    given_staging = str(staging_runtime)
+    # Canonical paths, so every spelling uv or Python records can be found.
+    staging_runtime = Path(os.path.realpath(staging_runtime))
+    lock = Path(os.path.realpath(lock))
+    python_root = staging_runtime / "python"
+    python = python_root / "bin" / "python3.11"
+    tools = staging_runtime / "tools"
+    config = lock.parent / ".runtime" / "runtime-config.json"
+    copy_python_tree(python_build, python_root)
+
+    pins = locked_pins(lock)
+    with tempfile.TemporaryDirectory(prefix="seeknal-studio-uv-cache-") as temporary:
+        environment = {
+            "PATH": BUILD_PATH,
+            "HOME": os.environ.get("HOME") or str(Path.home()),
+            "UV_CACHE_DIR": str(cache_dir or temporary),
+            "UV_PYTHON_DOWNLOADS": "never",
+        }
+        uv_pip = [str(uv), "--no-config", "pip"]
+        target = ["--python", str(python), "--break-system-packages"]
+        run_build_step(
+            [
+                *uv_pip, "sync", *target, "--require-hashes", "--no-build",
+                "--link-mode", "copy", str(lock),
+            ],
+            environment,
+        )
+        # --no-build: only hash-pinned wheels, never an sdist's build backend.
+        # uv sync keeps the build's seed pip and setuptools; nothing unlocked ships.
+        site_packages = python_root / "lib" / "python3.11" / "site-packages"
+        extras = sorted(pin.split("==")[0] for pin in installed_pins(site_packages) - set(pins))
+        if extras:
+            run_build_step([*uv_pip, "uninstall", *target, *extras], environment)
+
+    relocate_python_build(python_root, python_build)
+    # Isolated: -m would otherwise put the builder's cwd first on sys.path.
+    run_build_step(
+        [
+            str(python), "-I", "-B", "-m", "compileall", "-q", "-f", "-j0",
+            "--invalidation-mode", BYTECODE_MODE,
+            "-s", str(python_root), "-p", "python", str(python_root / "lib"),
+        ],
+        {"PATH": BUILD_PATH, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    rewritten = rewrite_console_scripts(python_root / "bin", python)
+
+    tools.mkdir()
+    shutil.copyfile(uv, tools / "uv")
+    (tools / "seeknal").write_text(SEEKNAL_SHIM)
+    for path in [staging_runtime, *staging_runtime.rglob("*")]:
+        executable = path.is_dir() or path.parent == tools or path.stat().st_mode & 0o111
+        path.chmod(0o755 if executable else 0o644)
+
+    try:
+        identity = runtime_identity(python)
+    except RuntimeResolutionError as error:
+        raise BuildError(f"staged runtime cannot be identified: {error}") from error
+    if (
+        identity.distribution_count != len(pins)
+        or identity.distributions_sha256 != distributions_digest(pins)
+    ):
+        raise BuildError(
+            f"staged runtime has {identity.distribution_count} distributions that "
+            f"differ from the {len(pins)} locked pins"
+        )
+    lock_sha256 = sha256(lock)
+    write_runtime_config(
+        config,
+        lock_sha256=lock_sha256,
+        distributions_sha256=identity.distributions_sha256,
+        distribution_count=identity.distribution_count,
+    )
+    try:
+        runtime = resolve_runtime(config_path=config, environ={})
+    except RuntimeResolutionError as error:
+        raise BuildError(f"staged runtime failed verification: {error}") from error
+    if runtime.runtime_root != staging_runtime:
+        raise BuildError(f"staged runtime resolved to another root: {runtime.runtime_root}")
+
+    minos, macho_count = max_macho_minos(staging_runtime)
+    check_minimum_system(minos)
+    # The resolver proved the <bundle>/Contents/Resources/runtime layout, and
+    # the whole-bundle scan skips this tree, so the bundle root is a needle here.
+    leaked = files_containing(
+        staging_runtime,
+        [
+            given_staging,
+            str(staging_runtime),
+            str(Path(given_staging).parents[2]),
+            str(staging_runtime.parents[2]),
+            str(python_build),
+            os.path.realpath(python_build),
+            str(ROOT),
+            *home_directories(),
+        ],
+    )
+    if leaked:
+        raise BuildError(f"bundled runtime files embed a build or home path: {leaked[:10]}")
+
+    tree_digest, file_count = tree_sha256(staging_runtime)
+    return runtime, {
+        "kind": "bundled",
+        "python_build": python_build.name,
+        "python_sha256": sha256(python),
+        "libpython_sha256": sha256(python_root / "lib" / "libpython3.11.dylib"),
+        "lock_sha256": lock_sha256,
+        "distributions_sha256": identity.distributions_sha256,
+        "distribution_count": identity.distribution_count,
+        "seeknal_version": runtime.dist_version,
+        "uv_sha256": sha256(tools / "uv"),
+        "tree_sha256": tree_digest,
+        "file_count": file_count,
+        "max_macho_minos": version_text(minos),
+        "macho_file_count": macho_count,
+        "bytecode": BYTECODE_MODE,
+        "rewritten_console_scripts": len(rewritten),
+    }
+
+
+def check_minimum_system(minos: tuple[int, int, int]) -> None:
+    minimum = tuple(int(part) for part in MINIMUM_SYSTEM_VERSION.split("."))
+    if minos > (minimum + (0, 0, 0))[:3]:
+        raise BuildError(
+            f"bundled Mach-O requires macOS {version_text(minos)}, above "
+            f"LSMinimumSystemVersion {MINIMUM_SYSTEM_VERSION}"
+        )
+
+
+def scan_bundle_for_host_paths(staging: Path, lock: Path, webframe: Path) -> dict[str, str]:
+    """Fail on any staging, checkout or home path outside the runtime tree.
+
+    stage_runtime already scanned Contents/Resources/runtime with the same
+    needles. Two inputs this build may not change are exempt, by exact file and
+    for the home path only: the byte-identical lock's ``#`` comment lines (uv
+    pip compile records its host python) and the third-party Webframe binary
+    (Go module-cache paths). Each exemption is returned for the manifest.
+    """
+    homes = home_directories()
+    needles = sorted({str(staging), os.path.realpath(staging), str(ROOT), *homes})
+    runtime = staging / "Contents" / "Resources" / "runtime"
+    exemptions: dict[str, str] = {}
+    for path in sorted(staging.rglob("*")):
+        if path.is_symlink() or not path.is_file() or runtime in path.parents:
+            continue
+        data = path.read_bytes()
+        hits = [needle for needle in needles if needle.encode() in data]
+        if not hits:
+            continue
+        relative = path.relative_to(staging).as_posix()
+        home_only = all(hit in homes for hit in hits)
+        comment_only = all(
+            line.lstrip().startswith(b"#")
+            for line in data.splitlines()
+            if any(home.encode() in line for home in homes)
+        )
+        if home_only and path == lock and comment_only:
+            exemptions[relative] = "home path in '#' comment lines of the byte-identical lock"
+        elif home_only and path == webframe:
+            exemptions[relative] = "home path in the third-party Webframe binary"
+        else:
+            raise BuildError(f"bundle file embeds a build, checkout or home path: {relative}")
+    return exemptions
 
 
 def build(
@@ -180,6 +753,9 @@ def build(
     *,
     system: str | None = None,
     architecture: str | None = None,
+    python_build: Path | None = None,
+    uv: Path | None = None,
+    uv_cache: Path | None = None,
 ) -> Path:
     destination = output_path(destination)
     environment = os.environ if environment is None else environment
@@ -188,16 +764,17 @@ def build(
         environment,
         system=system,
         architecture=architecture,
+        python_build=python_build,
+        uv=uv,
     )
-    runtime = cast(RuntimeInfo, inputs["runtime"])
-    runtime_config = inputs["runtime_config"]
     webframe = inputs["webframe"]
-    assert isinstance(runtime_config, Path)
     assert isinstance(webframe, Path)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # Stage under the symlink-free parent so recorded paths have one spelling.
+    canonical = Path(os.path.realpath(destination.parent)) / destination.name
     staging = Path(
-        tempfile.mkdtemp(prefix=f".{destination.name}.build-", dir=destination.parent)
+        tempfile.mkdtemp(prefix=f".{destination.name}.build-", dir=canonical.parent)
     )
     try:
         executable = staging / "Contents" / "MacOS" / "Seeknal Studio"
@@ -211,9 +788,6 @@ def build(
             shutil.copy2(source, resources / name)
             source_hashes[name] = sha256(source)
 
-        packaged_runtime = resources / ".runtime" / "runtime-config.json"
-        packaged_runtime.parent.mkdir()
-        shutil.copy2(runtime_config, packaged_runtime)
         demo_hashes: dict[str, str] = {}
         for relative in DEMO_FILES:
             source = ROOT / "demo" / relative
@@ -225,12 +799,21 @@ def build(
         packaged_webframe.parent.mkdir()
         shutil.copy2(webframe, packaged_webframe)
 
-        executable.write_text(
-            "#!/bin/sh\n"
-            "APP_RESOURCES=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")/../Resources/studio\" && pwd)\"\n"
-            "export PYTHONDONTWRITEBYTECODE=1\n"
-            f"exec {shlex.quote(str(runtime.python))} \"$APP_RESOURCES/launch.py\" \"$@\"\n"
+        runtime, runtime_manifest = stage_runtime(
+            staging / "Contents" / "Resources" / "runtime",
+            cast(Path, inputs["python_build"]),
+            cast(Path, inputs["uv"]),
+            resources / LOCK_NAME,
+            cache_dir=uv_cache,
         )
+        runtime_manifest.update(
+            python_version=inputs["python_version"],
+            uv_version=inputs["uv_version"],
+            build_host={"os": platform.platform(), "arch": platform.machine()},
+        )
+        packaged_runtime = resources / ".runtime" / "runtime-config.json"
+
+        executable.write_text(LAUNCHER)
         executable.chmod(0o755)
         with (staging / "Contents" / "Info.plist").open("wb") as output:
             plistlib.dump(
@@ -242,29 +825,42 @@ def build(
                     "CFBundlePackageType": "APPL",
                     "CFBundleShortVersionString": VERSION,
                     "CFBundleVersion": VERSION,
-                    "LSMinimumSystemVersion": "26.2",
+                    "LSMinimumSystemVersion": MINIMUM_SYSTEM_VERSION,
                     "NSHighResolutionCapable": True,
                 },
                 output,
             )
 
+        host_path_exemptions = scan_bundle_for_host_paths(
+            staging, resources / LOCK_NAME, packaged_webframe
+        )
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
             "studio_version": VERSION,
-            "distribution": "unsigned-host-bound",
-            "platform": "macOS 26.2",
+            "distribution": "unsigned-bundled-runtime",
+            "platform": f"macOS {MINIMUM_SYSTEM_VERSION}",
             "architecture": inputs["architecture"],
             "seeknal_version": runtime.dist_version,
             "runtime_provenance": runtime.provenance,
             "sources": source_hashes,
             "demo_sources": demo_hashes,
-            "runtime_config_sha256": sha256(runtime_config),
+            "runtime_config_sha256": sha256(packaged_runtime),
             "webframe_sha256": sha256(webframe),
+            "runtime": runtime_manifest,
+            "host_path_exemptions": host_path_exemptions,
         }
-        (resources / "source-manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-        )
-        os.replace(staging, destination)
+        manifest_path = resources / "source-manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+        forbidden = [str(staging), str(ROOT), *home_directories(), "miniconda"]
+        for owned in (executable, packaged_runtime, manifest_path):
+            text = owned.read_text()
+            if any(needle in text for needle in forbidden):
+                raise BuildError(f"{owned.name} embeds a build, checkout or home path")
+        linked = [path for path in staging.rglob("*") if path.is_symlink()]
+        if linked:
+            raise BuildError(f"bundle must not contain symlinks: {linked[0].relative_to(staging)}")
+        os.replace(staging, canonical)
     except BaseException:
         if staging.exists():
             shutil.rmtree(staging)
@@ -279,19 +875,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=str(DEFAULT_DESTINATION),
         help="new .app destination (must not already exist)",
     )
+    parser.add_argument(
+        "--python-build",
+        type=Path,
+        help=f"standalone CPython {PYTHON_VERSION} tree (default: uv's managed {PYTHON_BUILD_NAME})",
+    )
+    parser.add_argument("--uv", type=Path, help="uv executable to bundle (default: the discovered uv)")
+    parser.add_argument(
+        "--uv-cache",
+        type=Path,
+        help="uv cache directory outside the bundle (default: a temporary directory)",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        destination = build(output_path(args.output))
+        destination = build(
+            output_path(args.output),
+            python_build=args.python_build,
+            uv=args.uv,
+            uv_cache=output_path(args.uv_cache) if args.uv_cache else None,
+        )
     except BuildError as error:
         raise SystemExit(str(error)) from error
     print(
         f"Built {destination}\n"
-        "Seeknal Studio v1 is unsigned and host-bound to the verified external "
-        "Seeknal 2.14.0 runtime."
+        "Seeknal Studio v1 is unsigned and carries its own relocatable "
+        f"Seeknal {SUPPORTED_SEEKNAL_VERSION} runtime."
     )
     return 0
 

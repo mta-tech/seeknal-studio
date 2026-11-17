@@ -6,12 +6,97 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import struct
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import build_app
+import runtime_resolver
+from runtime_resolver import RuntimeIdentity, distributions_digest
+
+
+ARM64_MACHO = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+X86_64_MACHO = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01"
+RUNTIME_MANIFEST_KEYS = {
+    "kind",
+    "python_build",
+    "python_version",
+    "python_sha256",
+    "libpython_sha256",
+    "lock_sha256",
+    "distributions_sha256",
+    "distribution_count",
+    "seeknal_version",
+    "uv_version",
+    "uv_sha256",
+    "tree_sha256",
+    "file_count",
+    "max_macho_minos",
+    "bytecode",
+    "build_host",
+}
+
+
+def macho_with_minos(*versions: tuple[int, int, int], platform_id: int = 1) -> bytes:
+    commands = b"".join(
+        struct.pack("<IIIIII", 0x32, 24, platform_id, (major << 16) | (minor << 8) | patch, 0, 0)
+        for major, minor, patch in versions
+    )
+    header = struct.pack(
+        "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(versions), len(commands), 0, 0
+    )
+    return header + commands
+
+
+def fake_stage_runtime(staging_runtime, python_build, uv, lock, *, cache_dir=None):
+    """Stand in for uv sync/compileall with a tiny standalone-shaped tree."""
+    python = staging_runtime / "python" / "bin" / "python3.11"
+    python.parent.mkdir(parents=True)
+    python.write_bytes((python_build / "bin" / "python3.11").read_bytes())
+    python.chmod(0o755)
+    library = staging_runtime / "python" / "lib" / "libpython3.11.dylib"
+    library.parent.mkdir()
+    library.write_bytes(b"libpython")
+    tools = staging_runtime / "tools"
+    tools.mkdir()
+    shutil.copyfile(uv, tools / "uv")
+    (tools / "seeknal").write_text(build_app.SEEKNAL_SHIM)
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    lock_sha256 = build_app.sha256(lock)
+    pins = build_app.locked_pins(lock)
+    build_app.write_runtime_config(
+        lock.parent / ".runtime" / "runtime-config.json",
+        lock_sha256=lock_sha256,
+        distributions_sha256=distributions_digest(pins),
+        distribution_count=len(pins),
+    )
+    tree_digest, file_count = build_app.tree_sha256(staging_runtime)
+    runtime = SimpleNamespace(dist_version="2.14.0", provenance=f"bundled:{lock_sha256[:16]}")
+    return runtime, {
+        "kind": "bundled",
+        "python_build": python_build.name,
+        "python_sha256": build_app.sha256(python),
+        "libpython_sha256": build_app.sha256(library),
+        "lock_sha256": lock_sha256,
+        "distributions_sha256": distributions_digest(pins),
+        "distribution_count": len(pins),
+        "seeknal_version": "2.14.0",
+        "uv_sha256": build_app.sha256(tools / "uv"),
+        "tree_sha256": tree_digest,
+        "file_count": file_count,
+        "max_macho_minos": "15.0",
+        "bytecode": build_app.BYTECODE_MODE,
+    }
+
+
+def fake_command_output(argv, environment=None):
+    if argv[-1] == "--version":
+        return "uv 0.9.18 (test)"
+    return build_app.PYTHON_VERSION
 
 
 class ReleasePackageTests(unittest.TestCase):
@@ -24,16 +109,8 @@ class ReleasePackageTests(unittest.TestCase):
             source = self.root / name
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text(f"source-{index}-{name}\n")
-        runtime_config = self.root / ".runtime" / "runtime-config.json"
-        runtime_config.parent.mkdir()
-        runtime_config.write_text(
-            json.dumps(
-                {
-                    "python": "/opt/seeknal-studio/venv/bin/python",
-                    "runtime_root": "/opt/seeknal-studio",
-                    "provenance": "managed-pypi",
-                }
-            )
+        (self.root / build_app.LOCK_NAME).write_text(
+            "seeknal==2.14.0 \\\n    --hash=sha256:" + "0" * 64 + "\n"
         )
         demo = self.root / "demo"
         for index, name in enumerate(build_app.DEMO_FILES):
@@ -48,23 +125,24 @@ class ReleasePackageTests(unittest.TestCase):
         (demo / "runtime.log").write_text("must-not-ship\n")
         (demo / "operator-credentials.txt").write_text("must-not-ship\n")
         self.webframe = Path(self.temporary.name) / "webframe"
-        self.webframe.write_bytes(
-            b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + b"webframe-binary"
-        )
+        self.webframe.write_bytes(ARM64_MACHO + b"webframe-binary")
         self.webframe.chmod(0o755)
-        self.runtime = SimpleNamespace(
-            python=Path("/opt/seeknal-studio/venv/bin/python"),
-            dist_version="2.14.0",
-            provenance="managed-pypi",
-        )
-        self.root_patch = patch.object(build_app, "ROOT", self.root)
-        self.runtime_patch = patch.object(
-            build_app, "resolve_runtime", return_value=self.runtime
-        )
-        self.root_patch.start()
-        self.runtime_patch.start()
-        self.addCleanup(self.root_patch.stop)
-        self.addCleanup(self.runtime_patch.stop)
+        self.python_build = Path(self.temporary.name) / build_app.PYTHON_BUILD_NAME
+        (self.python_build / "bin").mkdir(parents=True)
+        (self.python_build / "lib").mkdir()
+        (self.python_build / "bin" / "python3.11").write_bytes(ARM64_MACHO + b"python")
+        (self.python_build / "bin" / "python3.11").chmod(0o755)
+        (self.python_build / "lib" / "libpython3.11.dylib").write_bytes(b"libpython")
+        self.uv = Path(self.temporary.name) / "uv"
+        self.uv.write_bytes(ARM64_MACHO + b"uv-binary")
+        self.uv.chmod(0o755)
+        for patcher in (
+            patch.object(build_app, "ROOT", self.root),
+            patch.object(build_app, "stage_runtime", side_effect=fake_stage_runtime),
+            patch.object(build_app, "command_output", side_effect=fake_command_output),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def build(self, destination: Path) -> Path:
         return build_app.build(
@@ -72,9 +150,25 @@ class ReleasePackageTests(unittest.TestCase):
             {"SEEKNAL_WEBFRAME": str(self.webframe)},
             system="darwin",
             architecture="arm64",
+            python_build=self.python_build,
+            uv=self.uv,
         )
 
-    def test_bundle_is_complete_versioned_and_bound_to_verified_runtime(self) -> None:
+    def preflight(self, **overrides) -> dict:
+        arguments = {
+            "system": "darwin",
+            "architecture": "arm64",
+            "python_build": self.python_build,
+            "uv": self.uv,
+            **overrides,
+        }
+        return build_app.preflight(
+            Path(self.temporary.name) / "preflight.app",
+            {"SEEKNAL_WEBFRAME": str(self.webframe)},
+            **arguments,
+        )
+
+    def test_bundle_is_complete_versioned_and_carries_relocatable_runtime(self) -> None:
         destination = Path(self.temporary.name) / "out" / "Studio Candidate.app"
         self.assertEqual(destination, self.build(destination))
         resources = destination / "Contents" / "Resources" / "studio"
@@ -84,9 +178,12 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual("1.0.0", plist["CFBundleShortVersionString"])
         self.assertEqual("1.0.0", plist["CFBundleVersion"])
         self.assertEqual("26.2", plist["LSMinimumSystemVersion"])
-        self.assertEqual("unsigned-host-bound", manifest["distribution"])
+        self.assertEqual("dev.seeknal.studio.local", plist["CFBundleIdentifier"])
+        self.assertEqual(2, manifest["schema_version"])
+        self.assertEqual("unsigned-bundled-runtime", manifest["distribution"])
         self.assertEqual("arm64", manifest["architecture"])
         self.assertEqual("2.14.0", manifest["seeknal_version"])
+        self.assertTrue(manifest["runtime_provenance"].startswith("bundled:"))
         self.assertEqual(set(build_app.SOURCE_FILES), set(manifest["sources"]))
         self.assertEqual(set(build_app.DEMO_FILES), set(manifest["demo_sources"]))
         for name in build_app.SOURCE_FILES:
@@ -97,10 +194,64 @@ class ReleasePackageTests(unittest.TestCase):
             hashlib.sha256(self.webframe.read_bytes()).hexdigest(),
             manifest["webframe_sha256"],
         )
+        config = resources / ".runtime" / "runtime-config.json"
+        self.assertEqual(build_app.sha256(config), manifest["runtime_config_sha256"])
+        runtime = manifest["runtime"]
+        self.assertTrue(RUNTIME_MANIFEST_KEYS.issubset(runtime), RUNTIME_MANIFEST_KEYS - set(runtime))
+        self.assertEqual("uv 0.9.18 (test)", runtime["uv_version"])
+        self.assertEqual(build_app.PYTHON_VERSION, runtime["python_version"])
+        self.assertEqual({"os", "arch"}, set(runtime["build_host"]))
+        self.assertEqual(build_app.sha256(resources / build_app.LOCK_NAME), runtime["lock_sha256"])
+
         launcher = destination / "Contents" / "MacOS" / "Seeknal Studio"
-        self.assertIn(str(self.runtime.python), launcher.read_text())
+        self.assertEqual(build_app.LAUNCHER, launcher.read_text())
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", launcher.read_text())
         self.assertTrue(os.access(launcher, os.X_OK))
+        tools = destination / "Contents" / "Resources" / "runtime" / "tools"
+        self.assertEqual({"uv", "seeknal"}, {path.name for path in tools.iterdir()})
+
+    def test_launcher_config_and_manifest_are_free_of_host_paths(self) -> None:
+        destination = Path(self.temporary.name) / "Studio.app"
+        self.build(destination)
+        contents = destination / "Contents"
+        resources = contents / "Resources" / "studio"
+        launcher = (contents / "MacOS" / "Seeknal Studio").read_text()
+        self.assertIn(
+            'exec "$CONTENTS/Resources/runtime/python/bin/python3.11" -E -s -B '
+            '"$CONTENTS/Resources/studio/launch.py" "$@"',
+            launcher,
+        )
+        self.assertIn("unset PYTHONHOME PYTHONPATH", launcher)
+        self.assertIn('SELF="$(/bin/realpath -- "$0")" || exit 1', launcher)
+        self.assertIn('CONTENTS="${SELF%/*}"\nCONTENTS="${CONTENTS%/*}"\n', launcher)
+        owned = {
+            "launcher": launcher,
+            "config": (resources / ".runtime" / "runtime-config.json").read_text(),
+            "manifest": (resources / "source-manifest.json").read_text(),
+            "shim": (contents / "Resources" / "runtime" / "tools" / "seeknal").read_text(),
+        }
+        for label, text in owned.items():
+            with self.subTest(file=label):
+                self.assertNotIn("/Users", text)
+                self.assertNotIn(str(self.root), text)
+                self.assertNotIn(str(Path.home()), text)
+                self.assertNotIn(self.temporary.name, text)
+                self.assertNotIn("miniconda", text)
+
+        config = json.loads(owned["config"])
+        self.assertEqual(2, config["schema_version"])
+        self.assertEqual("bundled", config["kind"])
+        self.assertEqual("../../runtime", config["runtime_root"])
+        for key in ("python", "uv", "seeknal_shim"):
+            self.assertFalse(os.path.isabs(config[key]), key)
+            self.assertNotIn("..", Path(config[key]).parts, key)
+        self.assertEqual(len(build_app.locked_pins(self.root / build_app.LOCK_NAME)), config["distribution_count"])
+        self.assertEqual("2.14.0", config["expected_seeknal_version"])
+
+    def test_bundle_contains_no_symlinks(self) -> None:
+        destination = Path(self.temporary.name) / "Studio.app"
+        self.build(destination)
+        self.assertEqual([], [path for path in destination.rglob("*") if path.is_symlink()])
 
     def test_bundle_excludes_outputs_credentials_caches_and_logs(self) -> None:
         destination = Path(self.temporary.name) / "Studio.app"
@@ -179,24 +330,24 @@ class ReleasePackageTests(unittest.TestCase):
             self.build(destination)
         self.assertEqual("original", sentinel.read_text())
 
-    def test_missing_source_runtime_or_webframe_leaves_no_partial_bundle(self) -> None:
+    def test_missing_source_python_build_or_webframe_leaves_no_partial_bundle(self) -> None:
         cases = (
             (self.root / build_app.SOURCE_FILES[0], "required Studio source"),
-            (self.root / ".runtime" / "runtime-config.json", "runtime config is missing"),
+            (self.python_build / "bin" / "python3.11", "requires a real file"),
+            (self.uv, "uv executable is missing"),
             (self.webframe, "Webframe executable is missing"),
         )
         for index, (missing, message) in enumerate(cases):
             original = missing.read_bytes()
+            mode = missing.stat().st_mode
             missing.unlink()
             destination = Path(self.temporary.name) / f"missing-{index}.app"
             with self.subTest(missing=missing.name):
                 with self.assertRaisesRegex(build_app.BuildError, message):
                     self.build(destination)
                 self.assertFalse(destination.exists())
-            missing.parent.mkdir(parents=True, exist_ok=True)
             missing.write_bytes(original)
-            if missing == self.webframe:
-                missing.chmod(0o755)
+            missing.chmod(mode)
 
     def test_copy_failure_is_atomic_and_removes_staging_directory(self) -> None:
         destination = Path(self.temporary.name) / "atomic" / "Studio.app"
@@ -216,32 +367,112 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertFalse(destination.exists())
         self.assertEqual([], list(destination.parent.glob(".Studio.app.build-*")))
 
+    def test_runtime_staging_failure_is_atomic_and_removes_staging_directory(self) -> None:
+        destination = Path(self.temporary.name) / "atomic-runtime" / "Studio.app"
+
+        def fail_after_partial_stage(staging_runtime, *args, **kwargs):
+            (staging_runtime / "python").mkdir(parents=True)
+            (staging_runtime / "python" / "partial").write_text("half-synced")
+            raise build_app.BuildError("simulated uv sync failure")
+
+        with patch.object(build_app, "stage_runtime", side_effect=fail_after_partial_stage):
+            with self.assertRaisesRegex(build_app.BuildError, "simulated uv sync failure"):
+                self.build(destination)
+        self.assertFalse(destination.exists())
+        self.assertEqual([], list(destination.parent.glob(".Studio.app.build-*")))
+
     def test_platform_and_architecture_contract_fails_closed(self) -> None:
-        destination = Path(self.temporary.name) / "Studio.app"
         with self.assertRaisesRegex(build_app.BuildError, "macOS only"):
-            build_app.preflight(
-                destination,
-                {"SEEKNAL_WEBFRAME": str(self.webframe)},
-                system="linux",
-                architecture="arm64",
-            )
+            self.preflight(system="linux")
         with self.assertRaisesRegex(build_app.BuildError, "arm64 only"):
-            build_app.preflight(
-                destination,
-                {"SEEKNAL_WEBFRAME": str(self.webframe)},
-                system="darwin",
-                architecture="x86_64",
-            )
+            self.preflight(architecture="x86_64")
 
         self.webframe.write_bytes(b"not a Mach-O executable")
         self.webframe.chmod(0o755)
-        with self.assertRaisesRegex(build_app.BuildError, "thin arm64 Mach-O"):
-            build_app.preflight(
-                destination,
-                {"SEEKNAL_WEBFRAME": str(self.webframe)},
-                system="darwin",
-                architecture="arm64",
-            )
+        with self.assertRaisesRegex(build_app.BuildError, "Webframe is not a thin arm64 Mach-O"):
+            self.preflight()
+
+    def test_preflight_rejects_venv_conda_and_non_standalone_interpreters(self) -> None:
+        venv = Path(self.temporary.name) / "venv"
+        shutil.copytree(self.python_build, venv)
+        (venv / "pyvenv.cfg").write_text("home = /opt/python/bin\n")
+        with self.assertRaisesRegex(build_app.BuildError, "virtualenv cannot be bundled"):
+            self.preflight(python_build=venv)
+
+        conda = Path(self.temporary.name) / "miniconda3"
+        shutil.copytree(self.python_build, conda)
+        with self.assertRaisesRegex(build_app.BuildError, "conda interpreter cannot be bundled"):
+            self.preflight(python_build=conda)
+        conda_env = Path(self.temporary.name) / "plain-env"
+        shutil.copytree(self.python_build, conda_env)
+        (conda_env / "conda-meta").mkdir()
+        with self.assertRaisesRegex(build_app.BuildError, "conda interpreter cannot be bundled"):
+            self.preflight(python_build=conda_env)
+        nested = Path(self.temporary.name) / "anaconda3" / "envs" / "studio"
+        shutil.copytree(self.python_build, nested)
+        with self.assertRaisesRegex(build_app.BuildError, "conda interpreter cannot be bundled"):
+            self.preflight(python_build=nested)
+        # A component merely containing "conda" is not a conda install.
+        secondary = Path(self.temporary.name) / "secondary-builds" / build_app.PYTHON_BUILD_NAME
+        shutil.copytree(self.python_build, secondary)
+        self.assertEqual(secondary, self.preflight(python_build=secondary)["python_build"])
+
+        linked = Path(self.temporary.name) / "linked-python"
+        shutil.copytree(self.python_build, linked)
+        (linked / "bin" / "python3.11").unlink()
+        (linked / "bin" / "python3.11").symlink_to(self.python_build / "bin" / "python3.11")
+        with self.assertRaisesRegex(build_app.BuildError, "requires a real file"):
+            self.preflight(python_build=linked)
+
+        (self.python_build / "bin" / "python3.11").write_bytes(X86_64_MACHO + b"python")
+        with self.assertRaisesRegex(build_app.BuildError, "python is not a thin arm64"):
+            self.preflight()
+
+    def test_preflight_rejects_non_arm64_uv_and_wrong_python_version(self) -> None:
+        self.uv.write_bytes(X86_64_MACHO + b"uv-binary")
+        with self.assertRaisesRegex(build_app.BuildError, "uv is not a thin arm64 Mach-O"):
+            self.preflight()
+        self.uv.write_bytes(ARM64_MACHO + b"uv-binary")
+        with patch.object(build_app, "command_output", side_effect=lambda argv, env=None: (
+            "uv 0.9.18 (test)" if argv[-1] == "--version" else "3.11.9"
+        )):
+            with self.assertRaisesRegex(build_app.BuildError, "3.11.11 is required"):
+                self.preflight()
+        inputs = self.preflight()
+        self.assertEqual("uv 0.9.18 (test)", inputs["uv_version"])
+        self.assertEqual(self.python_build, inputs["python_build"])
+
+    def test_preflight_rejects_output_paths_unsafe_for_scripts(self) -> None:
+        for character in ("'", '"', "\\", "$", "\n"):
+            with self.subTest(character=repr(character)):
+                destination = Path(self.temporary.name) / f"bad{character}name" / "Studio.app"
+                with self.assertRaisesRegex(build_app.BuildError, "--output path must not contain"):
+                    self.build(destination)
+                self.assertFalse(destination.parent.exists())
+
+    def test_whole_bundle_scan_exempts_only_lock_comment_home_paths(self) -> None:
+        home = build_app.home_directories()[0]
+        lock = self.root / build_app.LOCK_NAME
+        original = lock.read_text()
+        lock.write_text(f"#    uv pip compile --python {home}/signal/.venv/bin/python\n" + original)
+        destination = Path(self.temporary.name) / "exempt.app"
+        self.build(destination)
+        manifest = json.loads(
+            (destination / "Contents" / "Resources" / "studio" / "source-manifest.json").read_text()
+        )
+        self.assertEqual(
+            {"Contents/Resources/studio/requirements-runtime.lock.txt"},
+            set(manifest["host_path_exemptions"]),
+        )
+
+        lock.write_text(original + f"--find-links {home}/wheels\n")
+        with self.assertRaisesRegex(build_app.BuildError, "embeds a build, checkout or home path: .*lock"):
+            self.build(Path(self.temporary.name) / "lock-leak.app")
+        lock.write_text(original)
+        (self.root / "app.js").write_text(f"const cache = {json.dumps(str(self.root))};\n")
+        with self.assertRaisesRegex(build_app.BuildError, "embeds a build, checkout or home path: .*app.js"):
+            self.build(Path(self.temporary.name) / "source-leak.app")
+        self.assertEqual([], list(Path(self.temporary.name).glob(".*.app.build-*")))
 
     def test_http_server_version_matches_release_version(self) -> None:
         import server
@@ -249,6 +480,436 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(
             f"SeeknalStudio/{build_app.VERSION}", server.Handler.server_version
         )
+
+
+class RuntimeStagingHelperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_copy_python_tree_dereferences_internal_links_and_drops_bytecode(self) -> None:
+        source = self.root / "cpython"
+        (source / "bin").mkdir(parents=True)
+        (source / "lib" / "python3.11" / "__pycache__").mkdir(parents=True)
+        (source / "bin" / "python3.11").write_bytes(ARM64_MACHO)
+        (source / "bin" / "python3.11").chmod(0o755)
+        (source / "bin" / "python3").symlink_to("python3.11")
+        (source / "lib" / "python3.11" / "os.py").write_text("# os\n")
+        (source / "lib" / "python3.11" / "__pycache__" / "os.cpython-311.pyc").write_bytes(b"stale")
+        (source / "lib" / "current").symlink_to("python3.11", target_is_directory=True)
+        target = self.root / "staged"
+        build_app.copy_python_tree(source, target)
+
+        self.assertFalse((target / "bin" / "python3").is_symlink())
+        self.assertEqual(ARM64_MACHO, (target / "bin" / "python3").read_bytes())
+        self.assertTrue(os.access(target / "bin" / "python3", os.X_OK))
+        self.assertFalse((target / "lib" / "current").exists())
+        self.assertFalse((target / "lib" / "python3.11" / "__pycache__").exists())
+        self.assertEqual([], [path for path in target.rglob("*") if path.is_symlink()])
+
+    def test_copy_python_tree_rejects_links_outside_the_build(self) -> None:
+        outside = self.root / "outside"
+        outside.write_text("secret")
+        for kind in ("file", "directory"):
+            source = self.root / f"cpython-{kind}"
+            (source / "bin").mkdir(parents=True)
+            if kind == "file":
+                (source / "bin" / "python3").symlink_to(outside)
+            else:
+                (source / "lib").symlink_to(self.root, target_is_directory=True)
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(build_app.BuildError, "points outside the build"):
+                    build_app.copy_python_tree(source, self.root / f"staged-{kind}")
+
+    def test_shebang_rewrite_touches_only_scripts_naming_the_staged_python(self) -> None:
+        bin_dir = self.root / "Seeknal Studio.app" / "python" / "bin"
+        bin_dir.mkdir(parents=True)
+        python = bin_dir / "python3.11"
+        python.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" "PYTHONPATH=${PYTHONPATH-unset}" '
+            '"PYTHONUNBUFFERED=${PYTHONUNBUFFERED-unset}"\n'
+        )
+        python.chmod(0o755)
+        body = "import sys\nfrom pkg import main\nsys.exit(main())\n"
+        (bin_dir / "direct").write_text(f"#!{python}\n{body}")
+        (bin_dir / "wrapped").write_text(
+            f"#!/bin/sh\n'''exec' '{python}' \"$0\" \"$@\"\n' '''\n{body}"
+        )
+        # The temporary directory sits under the /var symlink; uv may record
+        # either spelling of the staging interpreter.
+        real_python = os.path.realpath(python)
+        self.assertNotEqual(str(python), real_python)
+        (bin_dir / "resolved").write_text(f"#!{real_python}\n{body}")
+        upstream = "#!/bin/sh\n'''exec' \"$(dirname -- \"$(realpath -- \"$0\")\")/python3.11\" \"$0\" \"$@\"\n' '''\n" + body
+        (bin_dir / "pydoc3.11").write_text(upstream)
+        (bin_dir / "other").write_text("#!/usr/bin/env python3\n" + body)
+        for script in bin_dir.iterdir():
+            script.chmod(0o755)
+
+        rewritten = build_app.rewrite_console_scripts(bin_dir, python)
+        self.assertEqual(["direct", "resolved", "wrapped"], rewritten)
+        for name in rewritten:
+            content = (bin_dir / name).read_text()
+            self.assertEqual(build_app.SCRIPT_TRAMPOLINE + body, content)
+            self.assertNotIn(str(python), content)
+            self.assertNotIn(real_python, content)
+        self.assertEqual(upstream, (bin_dir / "pydoc3.11").read_text())
+        self.assertEqual("#!/usr/bin/env python3\n" + body, (bin_dir / "other").read_text())
+
+        # The trampoline runs the interpreter beside the script from any cwd,
+        # drops code-selecting variables and keeps PYTHONUNBUFFERED.
+        completed = subprocess.run(
+            [str(bin_dir / "direct"), "argument one"],
+            cwd=self.root,
+            env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "/elsewhere", "PYTHONUNBUFFERED": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            ["-s", "-B", str(bin_dir / "direct"), "argument one",
+             "PYTHONPATH=unset", "PYTHONUNBUFFERED=1"],
+            completed.stdout.splitlines(),
+        )
+
+    def test_shim_and_trampoline_keep_the_environment_but_unset_code_selectors(self) -> None:
+        unset = "unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE"
+        for label, text in (("shim", build_app.SEEKNAL_SHIM), ("trampoline", build_app.SCRIPT_TRAMPOLINE)):
+            with self.subTest(script=label):
+                self.assertNotIn(" -E ", text)
+                self.assertIn(" -s -B ", text)
+                self.assertIn("/bin/realpath", text)
+                self.assertIn(unset if label == "shim" else unset.replace("unset", "unset'"), text)
+        self.assertIn(" -s -B -P -c ", build_app.SEEKNAL_SHIM)
+        self.assertEqual(1, build_app.SEEKNAL_SHIM.count("|| exit 1"))
+        self.assertEqual(1, build_app.LAUNCHER.count("|| exit 1"))
+        self.assertIn(" -E -s -B ", build_app.LAUNCHER)
+
+        runtime = self.root / "runtime"
+        python = runtime / "python" / "bin" / "python3.11"
+        python.parent.mkdir(parents=True)
+        python.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" "PYTHONPATH=${PYTHONPATH-unset}" '
+            '"PYTHONUNBUFFERED=${PYTHONUNBUFFERED-unset}"\n'
+        )
+        shim = runtime / "tools" / "seeknal"
+        shim.parent.mkdir()
+        shim.write_text(build_app.SEEKNAL_SHIM)
+        for script in (python, shim):
+            script.chmod(0o755)
+        linked = self.root / "elsewhere" / "seeknal"
+        linked.parent.mkdir()
+        linked.symlink_to(shim)
+        for entry in (shim, linked):
+            with self.subTest(entry=entry.name):
+                completed = subprocess.run(
+                    [str(entry), "run", "--full"],
+                    cwd=self.root,
+                    env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "/elsewhere", "PYTHONUNBUFFERED": "1"},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                lines = completed.stdout.splitlines()
+                self.assertEqual(["-s", "-B", "-P", "-c"], lines[:4])
+                self.assertIn("from seeknal.cli.main import main", lines[4])
+                self.assertEqual(["run", "--full", "PYTHONPATH=unset", "PYTHONUNBUFFERED=1"], lines[5:])
+
+    def test_launcher_shim_and_trampoline_drop_prefix_moving_variables(self) -> None:
+        # PYTHONEXECUTABLE and __PYVENV_LAUNCHER__ move sys.prefix even under
+        # -E/-I; PYTHONPLATLIBDIR moves the stdlib without -E (shim, trampoline
+        # and the service launch.py starts). The launcher also drops runtime
+        # selection, and PATH lacks dirname so only absolute tools work.
+        contents = self.root / "Seeknal Studio.app" / "Contents"
+        bin_dir = contents / "Resources" / "runtime" / "python" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "python3.11").write_text("#!/bin/sh\n/usr/bin/env\n")
+        launcher = contents / "MacOS" / "Seeknal Studio"
+        launcher.parent.mkdir()
+        launcher.write_text(build_app.LAUNCHER)
+        shim = contents / "Resources" / "runtime" / "tools" / "seeknal"
+        shim.parent.mkdir()
+        shim.write_text(build_app.SEEKNAL_SHIM)
+        trampoline = bin_dir / "console"
+        trampoline.write_text(build_app.SCRIPT_TRAMPOLINE + "print('unreachable')\n")
+        for script in (bin_dir / "python3.11", launcher, shim, trampoline):
+            script.chmod(0o755)
+        hostile = {
+            "PYTHONEXECUTABLE": "/elsewhere/bin/python3.11",
+            "__PYVENV_LAUNCHER__": "/elsewhere/bin/python3.11",
+            "PYTHONPLATLIBDIR": "/elsewhere/lib",
+            "PYTHONWARNINGS": "error::elsewhere.Warning",
+            "PYTHONPYCACHEPREFIX": "/elsewhere/pycache",
+            "VIRTUAL_ENV": "/elsewhere/venv",
+        }
+        selection = {
+            "SEEKNAL_RUNTIME_PYTHON": "/usr/bin/python3",
+            "SEEKNAL_SIGNAL": "/elsewhere/signal",
+            "SEEKNAL_STUDIO_RUNTIME_CONFIG": "/elsewhere/runtime-config.json",
+            "SEEKNAL_WEBFRAME": "/elsewhere/bin/webframe",
+        }
+        for script in (launcher, shim, trampoline):
+            with self.subTest(script=script.name):
+                completed = subprocess.run(
+                    [str(script)],
+                    cwd=self.root,
+                    env={"PATH": str(self.root / "no-tools"), "PYTHONUNBUFFERED": "1",
+                         **hostile, **selection},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                child = dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
+                self.assertEqual([], sorted(set(hostile) & set(child)))
+                self.assertEqual("1", child["PYTHONUNBUFFERED"])
+                if script == launcher:
+                    self.assertEqual([], sorted(set(selection) & set(child)))
+        for text in (build_app.LAUNCHER, build_app.SEEKNAL_SHIM, build_app.SCRIPT_TRAMPOLINE):
+            self.assertNotIn("dirname", text)
+
+    def test_launcher_shim_and_trampoline_ignore_exported_functions_and_shell_options(self) -> None:
+        # macOS /bin/sh is bash 3.2: it imports exported functions, which
+        # shadow cd and pwd, and honours SHELLOPTS, whose xtrace expands PS4.
+        contents = self.root / "Seeknal Studio.app" / "Contents"
+        bin_dir = contents / "Resources" / "runtime" / "python" / "bin"
+        foreign = self.root / "foreign"
+        interpreters = {
+            "in-bundle": bin_dir / "python3.11",
+            "foreign-launcher": foreign / "Resources" / "runtime" / "python" / "bin" / "python3.11",
+            "foreign-runtime": foreign / "python" / "bin" / "python3.11",
+        }
+        for label, interpreter in interpreters.items():
+            interpreter.parent.mkdir(parents=True, exist_ok=True)
+            interpreter.write_text(f'#!/bin/sh\nprintf "%s\\n" {label} "$@"\n')
+        launcher = contents / "MacOS" / "Seeknal Studio"
+        launcher.parent.mkdir()
+        launcher.write_text(build_app.LAUNCHER)
+        shim = contents / "Resources" / "runtime" / "tools" / "seeknal"
+        shim.parent.mkdir()
+        shim.write_text(build_app.SEEKNAL_SHIM)
+        trampoline = bin_dir / "console"
+        trampoline.write_text(build_app.SCRIPT_TRAMPOLINE + "print('unreachable')\n")
+        for script in (*interpreters.values(), launcher, shim, trampoline):
+            script.chmod(0o755)
+        for script in (launcher, shim, trampoline):
+            marker = self.root / f"traced-{script.name}"
+            hijacks = {
+                "cd": {"BASH_FUNC_cd%%": f'() {{ builtin cd -- "{foreign}"; }}'},
+                "pwd": {"BASH_FUNC_pwd%%": f'() {{ printf "%s\\n" "{foreign}"; }}'},
+                "xtrace": {"SHELLOPTS": "xtrace", "PS4": f'$(/usr/bin/touch "{marker}")'},
+            }
+            for name, hijack in hijacks.items():
+                with self.subTest(script=script.name, hijack=name):
+                    completed = subprocess.run(
+                        [str(script)],
+                        cwd=self.root,
+                        env={"PATH": str(self.root / "no-tools"), **hijack},
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertEqual("in-bundle", completed.stdout.splitlines()[0])
+                    self.assertFalse(marker.exists())
+
+    def test_shebang_rewrite_fails_when_a_script_still_names_the_staged_python(self) -> None:
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        python = bin_dir / "python3.11"
+        python.write_bytes(ARM64_MACHO)
+        (bin_dir / "odd").write_text(f"#!/bin/sh\nexec {python} -m odd\n")
+        with self.assertRaisesRegex(build_app.BuildError, "still name the staging python"):
+            build_app.rewrite_console_scripts(bin_dir, python)
+
+    def test_macho_minos_reads_thin_and_fat_binaries_and_ignores_other_files(self) -> None:
+        thin = self.root / "thin.so"
+        thin.write_bytes(macho_with_minos((15, 0, 0)))
+        slice_bytes = macho_with_minos((26, 3, 0))
+        fat = self.root / "fat.dylib"
+        offset = 4096
+        fat.write_bytes(
+            struct.pack(">II", 0xCAFEBABE, 1)
+            + struct.pack(">IIIII", 0x0100000C, 0, offset, len(slice_bytes), 12)
+            + b"\0" * (offset - 28)
+            + slice_bytes
+        )
+        java = self.root / "Example.class"
+        java.write_bytes(struct.pack(">IHH", 0xCAFEBABE, 0, 65))
+        (self.root / "script.py").write_text("print('hi')\n")
+        ios = self.root / "ios.dylib"
+        ios.write_bytes(macho_with_minos((30, 0, 0), platform_id=2))
+
+        self.assertEqual([(15, 0, 0)], build_app.macho_minos(thin))
+        self.assertEqual([(26, 3, 0)], build_app.macho_minos(fat))
+        self.assertIsNone(build_app.macho_minos(java))
+        self.assertIsNone(build_app.macho_minos(self.root / "script.py"))
+        self.assertEqual([], build_app.macho_minos(ios))
+        self.assertEqual(((26, 3, 0), 3), build_app.max_macho_minos(self.root))
+        self.assertEqual("26.3", build_app.version_text((26, 3, 0)))
+
+    def test_minimum_system_check_fails_above_ls_minimum_system_version(self) -> None:
+        for version in ((11, 0, 0), (15, 0, 0), (26, 2, 0)):
+            build_app.check_minimum_system(version)
+        for version in ((26, 2, 1), (26, 3, 0), (27, 0, 0)):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(build_app.BuildError, "above LSMinimumSystemVersion 26.2"):
+                    build_app.check_minimum_system(version)
+
+    def test_written_runtime_config_is_relative_schema_two(self) -> None:
+        config = self.root / "studio" / ".runtime" / "runtime-config.json"
+        build_app.write_runtime_config(
+            config, lock_sha256="a" * 64, distributions_sha256="b" * 64, distribution_count=152
+        )
+        payload = json.loads(config.read_text())
+        self.assertEqual(
+            {
+                "schema_version": 2,
+                "kind": "bundled",
+                "runtime_root": "../../runtime",
+                "python": "python/bin/python3.11",
+                "uv": "tools/uv",
+                "seeknal_shim": "tools/seeknal",
+                "lock_sha256": "a" * 64,
+                "distributions_sha256": "b" * 64,
+                "distribution_count": 152,
+                "expected_seeknal_version": "2.14.0",
+            },
+            payload,
+        )
+
+    def test_files_containing_finds_needles_across_chunk_boundaries(self) -> None:
+        needle = "/Users/builder/checkout"
+        split = self.root / "split.bin"
+        split.write_bytes(b"x" * (1024 * 1024 - 5) + needle.encode() + b"y")
+        (self.root / "clean.txt").write_text("nothing here")
+        self.assertEqual(["split.bin"], build_app.files_containing(self.root, [needle]))
+
+
+class StageRuntimeOrchestrationTests(unittest.TestCase):
+    """stage_runtime with uv, compileall and the interpreter replaced by fakes."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        # Left lexical (/var/...) so stage_runtime's canonicalisation is exercised.
+        self.root = Path(temporary.name)
+        self.python_build = self.root / build_app.PYTHON_BUILD_NAME
+        (self.python_build / "bin").mkdir(parents=True)
+        (self.python_build / "bin" / "python3.11").write_bytes(ARM64_MACHO)
+        (self.python_build / "bin" / "python3.11").chmod(0o755)
+        (self.python_build / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
+        (self.python_build / "lib" / "libpython3.11.dylib").write_bytes(b"libpython")
+        self.write_dist(self.python_build / "lib" / "python3.11" / "site-packages", "pip", "24.3.1")
+        self.resources = self.root / "Studio.app" / "Contents" / "Resources"
+        self.lock = self.resources / "studio" / build_app.LOCK_NAME
+        self.lock.parent.mkdir(parents=True)
+        self.lock.write_text("seeknal==2.14.0 \\\n    --hash=sha256:" + "0" * 64 + "\ntabulate==0.10.0\n")
+        self.pins = build_app.locked_pins(self.lock)
+        self.uv = self.root / "uv"
+        self.uv.write_bytes(ARM64_MACHO + b"uv")
+        self.uv.chmod(0o755)
+        self.calls: list[list[str]] = []
+        self.leak: str | None = None
+        self.identity_changes: dict = {}
+        for patcher in (
+            patch.object(build_app, "run_build_step", side_effect=self.fake_step),
+            patch.object(build_app, "relocate_python_build"),
+            patch.object(build_app, "runtime_identity", side_effect=self.fake_identity),
+            patch.object(runtime_resolver, "runtime_identity", side_effect=self.fake_identity),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def write_dist(site_packages: Path, name: str, version: str) -> None:
+        info = site_packages / f"{name}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+
+    def fake_step(self, argv, environment) -> None:
+        self.calls.append(list(argv))
+        if "--python" not in argv:
+            return
+        site = Path(argv[argv.index("--python") + 1]).parents[1] / "lib" / "python3.11" / "site-packages"
+        if "sync" in argv:
+            for pin in self.pins:
+                self.write_dist(site, *pin.split("=="))
+            self.write_dist(site, "setuptools", "75.6.0")
+            if self.leak is not None:
+                (site / "leaky.pth").write_text(self.leak + "\n")
+        elif "uninstall" in argv:
+            for name in argv[argv.index("--break-system-packages") + 1:]:
+                for info in site.glob(f"{name}-*.dist-info"):
+                    shutil.rmtree(info)
+
+    def fake_identity(self, python) -> RuntimeIdentity:
+        python = Path(python)
+        prefix = Path(os.path.realpath(python.parents[1]))
+        module = prefix / "lib" / "python3.11" / "site-packages" / "seeknal" / "__init__.py"
+        values = {
+            "python": python,
+            "seeknal": prefix / "bin" / "seeknal",
+            "sdk_root": module.parent,
+            "module_file": module,
+            "version": "2.14.0",
+            "dist_version": "2.14.0",
+            "prefix": prefix,
+            "distributions_sha256": distributions_digest(self.pins),
+            "distribution_count": len(self.pins),
+        }
+        values.update(self.identity_changes)
+        return RuntimeIdentity(**values)
+
+    def stage(self):
+        return build_app.stage_runtime(self.resources / "runtime", self.python_build, self.uv, self.lock)
+
+    def test_stage_runtime_syncs_wheels_only_uninstalls_extras_and_verifies(self) -> None:
+        runtime, manifest = self.stage()
+        sync = next(call for call in self.calls if "sync" in call)
+        self.assertIn("--no-build", sync)
+        self.assertIn("--require-hashes", sync)
+        self.assertEqual(["--link-mode", "copy"], sync[sync.index("--link-mode"):sync.index("--link-mode") + 2])
+        uninstall = next(call for call in self.calls if "uninstall" in call)
+        self.assertEqual(["pip", "setuptools"], uninstall[uninstall.index("--break-system-packages") + 1:])
+        compileall = next(call for call in self.calls if "compileall" in call)
+        self.assertIn("unchecked-hash", compileall)
+        # Isolated, so a compileall.py in the builder's cwd cannot run.
+        self.assertEqual(["-I", "-B", "-m", "compileall"], compileall[1:5])
+        self.assertEqual("bundled", runtime.kind)
+        self.assertEqual(len(self.pins), manifest["distribution_count"])
+        runtime_root = Path(os.path.realpath(self.resources / "runtime"))
+        self.assertEqual({"python", "tools"}, {path.name for path in runtime_root.iterdir()})
+        self.assertEqual({"uv", "seeknal"}, {path.name for path in (runtime_root / "tools").iterdir()})
+        config = json.loads((self.lock.parent / ".runtime" / "runtime-config.json").read_text())
+        self.assertEqual(runtime_resolver.BUNDLED_SCHEMA_VERSION, config["schema_version"])
+
+    def test_distribution_count_or_digest_mismatch_fails_the_build(self) -> None:
+        for changes in (
+            {"distribution_count": len(self.pins) + 1},
+            {"distributions_sha256": distributions_digest(["seeknal==2.14.0"])},
+        ):
+            with self.subTest(changes=sorted(changes)):
+                shutil.rmtree(self.resources / "runtime", ignore_errors=True)
+                self.identity_changes = changes
+                with self.assertRaisesRegex(build_app.BuildError, "differ from the 2 locked pins"):
+                    self.stage()
+
+    def test_leaked_staging_or_home_path_fails_the_build(self) -> None:
+        bundle = self.resources.parent.parent
+        for leak in (
+            str(self.resources / "runtime"),
+            os.path.realpath(self.resources / "runtime"),
+            # The whole-bundle scan skips runtime/, so any path under the
+            # bundle root must be caught here, in both spellings.
+            str(bundle / "Contents" / "Resources" / "studio" / build_app.LOCK_NAME),
+            os.path.realpath(bundle),
+            build_app.home_directories()[0],
+        ):
+            with self.subTest(leak=leak):
+                shutil.rmtree(self.resources / "runtime", ignore_errors=True)
+                self.leak = leak
+                with self.assertRaisesRegex(build_app.BuildError, "embed a build or home path: .*leaky.pth"):
+                    self.stage()
 
 
 if __name__ == "__main__":

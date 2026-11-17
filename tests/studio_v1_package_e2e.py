@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import csv
+from email.parser import HeaderParser
 import hashlib
 from decimal import Decimal
 import json
@@ -176,14 +178,73 @@ def expected_package_files() -> set[str]:
     return files
 
 
+def verify_runtime_tree(runtime_root: Path, lock: Path) -> dict[str, int]:
+    """Check the bundled runtime's shape independently of the builder's manifest.
+
+    runtime/ holds only python and tools; tools holds only uv and the seeknal
+    shim; the installed distributions are exactly the lock's pins; and every
+    site-packages file is owned by a distribution RECORD or is its bytecode.
+    """
+    entries = sorted(path.name for path in runtime_root.iterdir())
+    if entries != ["python", "tools"]:
+        raise AssertionError(f"unexpected runtime top-level entries: {entries}")
+    tools = sorted(path.name for path in (runtime_root / "tools").iterdir())
+    if tools != ["seeknal", "uv"] or not all(
+        (runtime_root / "tools" / name).is_file() for name in tools
+    ):
+        raise AssertionError(f"runtime tools must be exactly uv and seeknal: {tools}")
+    site = runtime_root / "python" / "lib" / "python3.11" / "site-packages"
+    installed = set()
+    owned: set[str] = set()
+    for info in site.glob("*.dist-info"):
+        headers = HeaderParser().parsestr((info / "METADATA").read_text(encoding="utf-8", errors="replace"))
+        name = re.sub(r"[-_.]+", "-", headers.get("Name", "")).lower()
+        installed.add(f"{name}=={headers.get('Version', '')}")
+        for row in csv.reader((info / "RECORD").read_text(encoding="utf-8").splitlines()):
+            if row:
+                owned.add(os.path.normpath(site / row[0]))
+    pins = set(build_app.locked_pins(lock))
+    if installed != pins:
+        raise AssertionError(
+            f"installed distributions differ from the lock: extra={sorted(installed - pins)}, "
+            f"missing={sorted(pins - installed)}"
+        )
+    # CPython ships site-packages/README.txt itself; nothing else may be unowned.
+    unowned = [
+        path.relative_to(site).as_posix()
+        for path in site.rglob("*")
+        if path.is_file()
+        and str(path) not in owned
+        and not (path.suffix == ".pyc" and path.parent.name == "__pycache__")
+        and path != site / "README.txt"
+    ]
+    if unowned:
+        raise AssertionError(f"site-packages files no distribution owns: {unowned[:10]}")
+    return {"distributions": len(installed), "recorded_files": len(owned)}
+
+
 def verify_package(candidate: Path, expected: dict[str, dict[str, str]]) -> dict[str, Any]:
     symlinks = [path.relative_to(candidate).as_posix() for path in candidate.rglob("*") if path.is_symlink()]
     if symlinks:
         raise AssertionError(f"candidate contains symlinks: {symlinks}")
+    resources = candidate / "Contents" / "Resources" / "studio"
+    manifest = json.loads((resources / "source-manifest.json").read_text())
+    # The bundled runtime tree is too large to enumerate here; it is bound to
+    # the file count and tree digest the builder recorded in the manifest.
+    runtime_root = candidate / "Contents" / "Resources" / "runtime"
+    runtime = manifest.get("runtime") or {}
+    runtime_files = [path for path in runtime_root.rglob("*") if path.is_file()]
+    if (
+        runtime.get("kind") != "bundled"
+        or len(runtime_files) != runtime.get("file_count")
+        or tree_digest(runtime_root) != runtime.get("tree_sha256")
+    ):
+        raise AssertionError("candidate runtime tree does not match its manifest")
+    verify_runtime_tree(runtime_root, resources / build_app.LOCK_NAME)
     actual_files = {
         path.relative_to(candidate).as_posix()
         for path in candidate.rglob("*")
-        if path.is_file()
+        if path.is_file() and runtime_root not in path.parents
     }
     unexpected = actual_files - expected_package_files()
     missing = expected_package_files() - actual_files
@@ -191,8 +252,6 @@ def verify_package(candidate: Path, expected: dict[str, dict[str, str]]) -> dict
         raise AssertionError(
             f"candidate file set differs: unexpected={sorted(unexpected)}, missing={sorted(missing)}"
         )
-    resources = candidate / "Contents" / "Resources" / "studio"
-    manifest = json.loads((resources / "source-manifest.json").read_text())
     if manifest.get("sources") != expected["sources"]:
         raise AssertionError("candidate source manifest does not match current sources")
     if manifest.get("demo_sources") != expected["demo_sources"]:
@@ -401,13 +460,22 @@ def main() -> int:
             project = copy_demo(workspace)
             candidate = workspace / "artifact" / "Seeknal Studio-v1.0.0.app"
             initial_identity = source_identity()
+            # The sanitized HOME hides the builder's uv and its managed CPython,
+            # so both inputs are located with the real environment first.
+            uv = build_app.find_uv()
+            if uv is None:
+                raise AssertionError("uv is required to build the bundled runtime")
+            python_build = build_app.default_python_build(Path(uv))
             build = subprocess.run(
-                [sys.executable, str(ROOT / "build_app.py"), "--output", str(candidate)],
+                [
+                    sys.executable, str(ROOT / "build_app.py"), "--output", str(candidate),
+                    "--uv", uv, "--python-build", str(python_build),
+                ],
                 cwd=outside,
                 env=environment,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=1800,
             )
             if build.returncode != 0:
                 raise AssertionError(f"v1 artifact build failed with exit {build.returncode}")

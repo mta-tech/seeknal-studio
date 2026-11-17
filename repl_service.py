@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Callable
 
 from environment_service import HOST_CONTROL_ENV
+from runtime_resolver import selects_python_code
 
 
 MAX_SQL_BYTES = 100_000
@@ -290,12 +291,14 @@ class ReplService:
                 or key in HOST_CONTROL_ENV
                 or _PROVIDER_SECRET.fullmatch(key)
                 or key in {"SIGNAL_ENV", "SEEKNAL_SIGNAL_ENV"}
-                or key in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}
+                or selects_python_code(key)
             ):
                 continue
             if isinstance(value, str):
                 environment[key] = value
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
         return environment
 
     def execute(self, sql: str) -> dict[str, Any]:
