@@ -149,16 +149,16 @@ refuses to launch.
 The harness also has a `--hide-checkout-runtime` option, which renames the
 checkout's `.runtime` away for the build and the session and restores it
 afterwards. It must be run under an interpreter outside `.runtime`, such as
-uv's managed standalone CPython. One run with this option has passed: the build
+uv's managed standalone CPython. Runs with this option have passed: the build
 and the relocated app both worked with `.runtime` absent, its absence was
 asserted after launch, after the native run and Python node, and after shutdown
 and the tamper control, and the bundle tree digest was the same before and after
 the session.
 
-That run recorded `git_head` `d99efd3` with a dirty working tree (documentation
-and the harness option above, then uncommitted), so it is not a clean commit-bound
-receipt. A clean re-run is planned. All runs so far were on the build machine;
-no second clean Mac has run the app.
+The latest such run recorded `git_head` `75056e1` with a clean working tree, and
+`.runtime` was restored afterwards as the same directory. Its receipt is not
+stored in this repository. All runs so far were on the build machine; no second
+clean Mac has run the app.
 
 The latest measured build is about 967 MB with 38,704 files, no symlinks and
 381 Mach-O files. The highest minimum macOS among those Mach-O files is 15.0,

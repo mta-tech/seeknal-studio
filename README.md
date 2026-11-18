@@ -308,8 +308,8 @@ prerequisites, the launch environment and platform limits.
 `tests/studio_relocatable_runtime_e2e.py` builds the app, copies it to another
 directory, and runs the copy with a temporary HOME, a bare PATH and uv offline;
 `--hide-checkout-runtime` also renames the checkout's `.runtime` away for the
-run. Its latest passing run, with that option, recorded commit `d99efd3` on a
-dirty working tree, so a clean commit-bound re-run is still planned. It ran on
+run. Its latest passing run, with that option, recorded commit `75056e1` on a
+clean working tree; the receipt is not stored in this repository. It ran on
 the build machine only; the app has not been run on a second machine.
 Historical package evidence at
 [evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)

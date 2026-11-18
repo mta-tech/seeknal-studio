@@ -104,6 +104,6 @@ python3 build_app.py
 open 'dist/Seeknal Studio.app'
 ```
 
-The app is designed to run on another Apple silicon Mac without provisioning a runtime, but that has not been tested on a second machine. On the build machine, the relocatable-runtime harness has also built and run the app with the checkout's `.runtime` renamed away (`--hide-checkout-runtime`); that run is not yet a clean commit-bound receipt (see the [distribution contract](studio-v1-distribution.md#verification-and-limitations)).
+The app is designed to run on another Apple silicon Mac without provisioning a runtime, but that has not been tested on a second machine. On the build machine, the relocatable-runtime harness has also built and run the app with the checkout's `.runtime` renamed away (`--hide-checkout-runtime`); the latest such run passed on a clean tree at commit `75056e1` (see the [distribution contract](studio-v1-distribution.md#verification-and-limitations)).
 
 If the pinned CPython is absent, the builder names the missing tree and suggests `uv python install 3.11.11` or `--python-build`; if uv is not found, it asks for `--uv`.
