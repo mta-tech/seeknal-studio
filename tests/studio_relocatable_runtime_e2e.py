@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shlex
 import signal
@@ -76,6 +77,47 @@ def {PROBE_NODE}(ctx):
 # binary embeds its module-cache paths. Both are recorded, never silently passed.
 LOCK_RELATIVE = f"Contents/Resources/studio/{build_app.LOCK_NAME}"
 WEBFRAME_RELATIVE = "Contents/Resources/studio/bin/webframe"
+# Run by the app's own signed python3.11 (hardened runtime, python.plist's
+# entitlements). MAP_JIT memory is what JIT compilers in user wheels allocate:
+# it is mapped, written with pthread_jit_write_protect_np(0), made executable
+# again and run (arm64 "mov w0, #42; ret"). Without allow-jit the hardened
+# runtime fails the mmap with EINVAL. qsort with a ctypes comparator runs
+# libffi closures, as cffi and ctypes callbacks do.
+JIT_PROBE = """
+import ctypes, json
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.pthread_jit_write_protect_np.argtypes = [ctypes.c_int]
+libc.pthread_jit_write_protect_np.restype = None
+libc.sys_icache_invalidate.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.sys_icache_invalidate.restype = None
+PROT_RWX, MAP_PRIVATE, MAP_ANON, MAP_JIT, SIZE = 7, 0x2, 0x1000, 0x800, 16384
+result = {}
+address = libc.mmap(None, SIZE, PROT_RWX, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0)
+if address is None or address == ctypes.c_void_p(-1).value:
+    result["map_jit"] = {"mapped": False, "errno": ctypes.get_errno()}
+else:
+    code = (0x52800540).to_bytes(4, "little") + (0xD65F03C0).to_bytes(4, "little")
+    libc.pthread_jit_write_protect_np(0)
+    ctypes.memmove(address, code, len(code))
+    libc.pthread_jit_write_protect_np(1)
+    libc.sys_icache_invalidate(address, len(code))
+    result["map_jit"] = {"mapped": True, "returned": ctypes.CFUNCTYPE(ctypes.c_int)(address)()}
+    libc.munmap(address, SIZE)
+values = (ctypes.c_int * 5)(5, 1, 4, 2, 3)
+compare = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+calls = []
+def order(left, right):
+    calls.append(1)
+    return left[0] - right[0]
+libc.qsort.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, compare]
+libc.qsort(values, len(values), ctypes.sizeof(ctypes.c_int), compare(order))
+result["ctypes_callback"] = {"sorted": list(values), "calls": len(calls)}
+print(json.dumps(result))
+"""
+JIT_ENTITLEMENT = "com.apple.security.cs.allow-jit"
 PINS_SCRIPT = (
     "import importlib.metadata as m, json, re; "
     "print(json.dumps(sorted(re.sub(r'[-_.]+', '-', str(d.metadata['Name'])).lower() "
@@ -109,7 +151,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="rename the checkout .runtime away for the build and session, restoring it afterwards; "
         "run the harness with an interpreter outside .runtime",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--app",
+        help="exercise this built app instead of building one; it is still verified against the current sources",
+    )
+    parser.add_argument(
+        "--in-place", action="store_true",
+        help="run the --app where it is (e.g. on a read-only mounted image) instead of a ditto copy of it",
+    )
+    args = parser.parse_args(argv)
+    if args.in_place and not args.app:
+        parser.error("--in-place needs --app")
+    return args
 
 
 CHECKOUT_RUNTIME = ROOT / ".runtime"
@@ -280,8 +333,42 @@ def static_scan(app: Path, lock: Path) -> dict[str, Any]:
     }
 
 
+def jit_check(app: Path) -> dict[str, Any]:
+    """The app's signed python maps, writes and runs MAP_JIT code and runs ctypes callbacks."""
+    python = app / "Contents" / "Resources" / "runtime" / "python" / "bin" / "python3.11"
+    entitlements = subprocess.run(
+        ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(python)],
+        capture_output=True, timeout=60,
+    )
+    granted = plistlib.loads(entitlements.stdout) if entitlements.returncode == 0 and entitlements.stdout.strip() else {}
+    flags = subprocess.run(
+        ["/usr/bin/codesign", "-d", "-vv", str(python)], capture_output=True, text=True, timeout=60
+    ).stderr
+    hardened = re.search(r"flags=0x[0-9a-f]+\(([^)]*)\)", flags)
+    probe = subprocess.run(
+        [str(python), "-I", "-B", "-c", JIT_PROBE],
+        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60,
+    )
+    if probe.returncode != 0:
+        raise AssertionError(f"the JIT probe crashed the signed python (exit {probe.returncode}): {probe.stderr[-800:]}")
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+    receipt = {
+        "python": python.relative_to(app).as_posix(),
+        "hardened_runtime": bool(hardened and "runtime" in hardened.group(1).split(",")),
+        "allow_jit_entitlement": granted.get(JIT_ENTITLEMENT) is True,
+        **result,
+    }
+    if not receipt["hardened_runtime"] or not receipt["allow_jit_entitlement"]:
+        raise AssertionError(f"the app's python is not hardened with {JIT_ENTITLEMENT}: {receipt}")
+    if result["map_jit"] != {"mapped": True, "returned": 42}:
+        raise AssertionError(f"the signed python cannot run MAP_JIT code: {result['map_jit']}")
+    if result["ctypes_callback"]["sorted"] != [1, 2, 3, 4, 5] or not result["ctypes_callback"]["calls"]:
+        raise AssertionError(f"ctypes callbacks failed in the signed python: {result['ctypes_callback']}")
+    return receipt
+
+
 def process_executables() -> dict[int, tuple[int, str]]:
-    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,comm="], text=True)
+    output = subprocess.check_output([v1.PS, "-axo", "pid=,ppid=,comm="], text=True)
     rows: dict[int, tuple[int, str]] = {}
     for line in output.splitlines():
         parts = line.strip().split(None, 2)
@@ -475,24 +562,30 @@ def main(argv: list[str] | None = None) -> int:
         if hidden is not None:
             os.rename(CHECKOUT_RUNTIME, hidden)
             receipt["independence"].update(checkout_runtime_hidden=True, hidden_as=str(hidden))
-        uv = build_app.find_uv()
-        if uv is None:
-            raise AssertionError("uv is required to build the bundled runtime")
-        python_build = build_app.default_python_build(Path(uv))
-        built = output_dir / "build" / "Seeknal Studio.app"
-        command = [
-            sys.executable, str(ROOT / "build_app.py"), "--output", str(built),
-            "--uv", uv, "--python-build", str(python_build),
-        ]
-        if args.uv_cache:
-            command += ["--uv-cache", str(build_app.output_path(args.uv_cache))]
-        started = time.monotonic()
-        build = subprocess.run(
-            command, cwd=output_dir, env=build_environment(), capture_output=True, text=True, timeout=1800
-        )
-        (output_dir / "build.log").write_text(build.stdout + build.stderr)
-        if build.returncode != 0:
-            raise AssertionError(f"build failed with exit {build.returncode}: {build.stderr[-1500:]}")
+        if args.app:
+            built = build_app.output_path(args.app)
+            if not built.is_dir():
+                raise AssertionError(f"--app is not an app directory: {built}")
+            started = time.monotonic()
+        else:
+            uv = build_app.find_uv()
+            if uv is None:
+                raise AssertionError("uv is required to build the bundled runtime")
+            python_build = build_app.default_python_build(Path(uv))
+            built = output_dir / "build" / "Seeknal Studio.app"
+            command = [
+                sys.executable, str(ROOT / "build_app.py"), "--output", str(built),
+                "--uv", uv, "--python-build", str(python_build),
+            ]
+            if args.uv_cache:
+                command += ["--uv-cache", str(build_app.output_path(args.uv_cache))]
+            started = time.monotonic()
+            build = subprocess.run(
+                command, cwd=output_dir, env=build_environment(), capture_output=True, text=True, timeout=1800
+            )
+            (output_dir / "build.log").write_text(build.stdout + build.stderr)
+            if build.returncode != 0:
+                raise AssertionError(f"build failed with exit {build.returncode}: {build.stderr[-1500:]}")
         manifest = v1.verify_package(built, v1.source_identity())
         built_digest = v1.tree_digest(built)
         receipt["build"] = {
@@ -503,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
             "runtime_provenance": manifest["runtime_provenance"],
             "host_path_exemptions": manifest.get("host_path_exemptions"),
         }
+        if args.app:
+            # "seconds" then times the package verification, not a build.
+            receipt["build"].update(supplied=True, in_place=args.in_place)
         exempted = set(manifest.get("host_path_exemptions") or {})
         if not exempted <= {LOCK_RELATIVE, WEBFRAME_RELATIVE}:
             raise AssertionError(f"builder exempted unexpected files from its path scan: {sorted(exempted)}")
@@ -515,15 +611,20 @@ def main(argv: list[str] | None = None) -> int:
         if manifest.get("schema_version") != 2 or missing_keys:
             raise AssertionError(f"manifest v2 runtime block is incomplete: {sorted(missing_keys)}")
 
-        relocated = output_dir / "relocated" / "Moved Seeknal Studio.app"
-        relocated.parent.mkdir(parents=True)
-        subprocess.run(["ditto", str(built), str(relocated)], check=True, timeout=600)
+        if args.in_place:
+            # The app is only read, so a read-only mounted image works as it is.
+            relocated = built
+        else:
+            relocated = output_dir / "relocated" / "Moved Seeknal Studio.app"
+            relocated.parent.mkdir(parents=True)
+            subprocess.run(["ditto", str(built), str(relocated)], check=True, timeout=600)
         relocated_lock = relocated / "Contents" / "Resources" / "studio" / build_app.LOCK_NAME
         receipt["relocated_app"] = str(relocated)
         receipt["static_scan"] = static_scan(relocated, relocated_lock)
         before = v1.tree_digest(relocated)
         if before != built_digest:
             raise AssertionError("ditto changed the app tree")
+        receipt["jit"] = jit_check(relocated)
 
         workspace = output_dir / "session"
         home = workspace / "home"
@@ -639,7 +740,8 @@ def main(argv: list[str] | None = None) -> int:
             raise AssertionError(f"owned processes ran executables outside the app: {foreign}")
         app_executables = [path for path in executables if path not in SHIM_EXECUTABLES]
         independence_paths = [*app_executables, runtime_state["python"], *(marker[key] for key in ("executable", "prefix", "base_prefix", "seeknal_file"))]
-        for root in (ROOT, built, Path.home() / "miniconda3"):
+        # In place, the session runs from the supplied app itself, so only a copy is a foreign root.
+        for root in (ROOT, *(() if args.in_place else (built,)), Path.home() / "miniconda3"):
             hits = [path for path in independence_paths if inside(path, root)]
             if hits:
                 raise AssertionError(f"session depends on {root}: {hits}")

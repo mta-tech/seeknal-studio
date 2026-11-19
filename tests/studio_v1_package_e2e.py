@@ -39,6 +39,8 @@ from local_access import (  # noqa: E402
 EVIDENCE = ROOT / "evidence" / "studio-v1"
 MARKER = "v1 package acceptance"
 TERMINAL = {"succeeded", "success", "failed", "cancelled", "canceled", "timeout"}
+# The system ps: a "ps" earlier on PATH must not decide whether a process stopped.
+PS = "/bin/ps"
 
 
 def sha256(path: Path) -> str:
@@ -167,6 +169,8 @@ def expected_package_files() -> set[str]:
     files = {
         "Contents/Info.plist",
         "Contents/MacOS/Seeknal Studio",
+        "Contents/_CodeSignature/CodeResources",
+        "Contents/Resources/AppIcon.icns",
         "Contents/Resources/studio/.runtime/runtime-config.json",
         "Contents/Resources/studio/bin/webframe",
         "Contents/Resources/studio/source-manifest.json",
@@ -311,7 +315,7 @@ def run_native_control(
 
 def process_rows() -> dict[int, tuple[int, str]]:
     output = subprocess.check_output(
-        ["ps", "-axo", "pid=,ppid=,command="], text=True
+        [PS, "-axo", "pid=,ppid=,command="], text=True
     )
     rows: dict[int, tuple[int, str]] = {}
     for line in output.splitlines():
@@ -337,13 +341,31 @@ def descendants(root_pid: int) -> dict[int, str]:
 
 
 def process_exists(pid: int) -> bool:
+    """Whether *pid* still runs; an exited child its parent has not reaped is not running."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    # kill(pid, 0) also succeeds for a zombie: a harness that started the
+    # launcher itself reaps it only after checking that everything stopped.
+    # Only ps's own "no such process" (exit 1, no row) or a zombie row counts as
+    # gone; any other ps failure is not evidence that the process stopped.
+    try:
+        completed = subprocess.run(
+            [PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"cannot check process {pid} with {PS}: {error}") from error
+    state = completed.stdout.strip()
+    if completed.returncode == 1 and not state:
+        return False
+    if completed.returncode != 0 or not state:
+        raise RuntimeError(
+            f"cannot check process {pid}: {PS} exited {completed.returncode}: {completed.stderr.strip()[-300:]}"
+        )
+    return not state.startswith("Z")
 
 
 def wait_processes_gone(pids: set[int], timeout: float = 15) -> bool:
