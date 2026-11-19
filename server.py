@@ -23,6 +23,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from app_paths import inside_app_bundle
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
 from project_service import ProjectService
@@ -36,7 +37,13 @@ from agent_worker import _safe_drafts_root
 from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 
 ROOT = Path(__file__).resolve().parent
+# Inside an app bundle the launcher always names a project outside it; the
+# bundled demo is a read-only template and is never opened in place.
+if inside_app_bundle(ROOT) and not os.environ.get("SEEKNAL_STUDIO_PROJECT"):
+    raise SystemExit("An app-bundled Studio service needs SEEKNAL_STUDIO_PROJECT; start Studio through the app")
 PROJECT = Path(os.environ.get("SEEKNAL_STUDIO_PROJECT", ROOT / "demo")).resolve()
+if inside_app_bundle(PROJECT):
+    raise SystemExit(f"Refusing to open a project inside an application bundle: {PROJECT}")
 try:
     RUNTIME = resolve_runtime()
     RUNTIME_ERROR = None

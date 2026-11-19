@@ -85,6 +85,7 @@ SOURCE_FILES = (
     "studio_lint.py",
     "local_access.py",
     "project_lock.py",
+    "app_paths.py",
     "requirements-runtime.txt",
     "requirements-runtime.lock.txt",
 )

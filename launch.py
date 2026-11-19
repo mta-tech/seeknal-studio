@@ -21,6 +21,7 @@ import urllib.request
 import webbrowser
 from typing import NamedTuple, Optional, Tuple, Union
 
+from app_paths import ensure_user_demo, inside_app_bundle
 from local_access import LISTEN_FD_ENV, READY_PATH, SECRET_ENV, WINDOW_ENV, bootstrap_url, readiness_proof
 from remote_workspace import RemoteSession, RemoteTarget
 from runtime_resolver import resolve_runtime
@@ -224,6 +225,15 @@ def remembered_project() -> Optional[Path]:
         return None
 
 
+def default_project() -> Path:
+    from project_service import validate_project
+
+    # An app's own demo is a read-only template; the user works on a copy.
+    # The bundle is recognised by where this file sits, never by environment.
+    demo = ROOT / "demo"
+    return validate_project(str(ensure_user_demo(demo) if inside_app_bundle(ROOT) else demo))
+
+
 def main() -> int:
     try:
         runtime = resolve_runtime()
@@ -245,7 +255,7 @@ def main() -> int:
         parser.error("--port must be between 0 and 65535")
     try:
         baseline, pilot_authority = consume_baseline(os.environ.copy())
-        project = validate_project(str(args.project)) if args.project else (remembered_project() or validate_project(str(ROOT / "demo")))
+        project = validate_project(str(args.project)) if args.project else (remembered_project() or default_project())
         runtime = resolve_runtime(environ=baseline)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))

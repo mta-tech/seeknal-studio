@@ -249,5 +249,78 @@ class LauncherSecretTests(unittest.TestCase):
         self.assertNotIn(secret, run['output'])
 
 
+class DefaultProjectTests(unittest.TestCase):
+    """Without --project, an app launch opens a per-user copy of its demo."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.studio = self.root / 'Seeknal Studio.app' / 'Contents' / 'Resources' / 'studio'
+        (self.studio / 'demo').mkdir(parents=True)
+        (self.studio / 'demo' / 'seeknal_project.yml').write_text('name: demo\n')
+        self.config = self.root / 'private' / 'projects.json'
+        environment = {key: value for key, value in os.environ.items() if not key.startswith('SEEKNAL_STUDIO_')}
+        environment.update(HOME=str(self.home), SEEKNAL_STUDIO_PROJECTS_FILE=str(self.config))
+        patcher = patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        support = 'Library/Application Support/Seeknal Studio' if sys.platform == 'darwin' else '.config/seeknal-studio'
+        self.user_demo = self.home / support / 'Demo'
+
+    def remember(self, path):
+        self.config.parent.mkdir()
+        self.config.write_text(json.dumps({'last': str(path), 'recent': [str(path)]}))
+        self.config.chmod(0o600)
+
+    def launch_selection(self, *flags):
+        """Run main() up to the first service start and return its project."""
+        class Started(Exception):
+            pass
+
+        def popen(command, **kwargs):
+            raise Started(kwargs['env']['SEEKNAL_STUDIO_PROJECT'])
+
+        runtime = unittest.mock.Mock(python=Path(sys.executable))
+        with patch.object(sys, 'argv', ['launch.py', '--browser', *flags]), \
+                patch.object(launch, 'resolve_runtime', return_value=runtime), \
+                patch.object(launch.subprocess, 'Popen', side_effect=popen), \
+                patch.object(launch.signal, 'signal'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(Started) as started:
+                launch.main()
+        return Path(started.exception.args[0])
+
+    def test_dev_checkout_default_is_the_checkout_demo_and_copies_nothing(self):
+        self.assertEqual(launch.ROOT / 'demo', launch.default_project())
+        self.assertEqual(launch.ROOT / 'demo', self.launch_selection())
+        self.assertFalse(self.user_demo.exists())
+
+    def test_app_default_is_the_user_copy_on_every_launch(self):
+        with patch.object(launch, 'ROOT', self.studio):
+            first = self.launch_selection()
+            (first / 'edited').write_text('kept\n')
+            second = self.launch_selection()
+        self.assertEqual((self.user_demo, self.user_demo), (first, second))
+        self.assertEqual('kept\n', (second / 'edited').read_text())
+        self.assertEqual(['seeknal_project.yml'], sorted(p.name for p in (self.studio / 'demo').iterdir()))
+
+    def test_remembered_bundle_demo_is_ignored_for_the_user_copy(self):
+        self.remember(self.studio / 'demo')
+        self.assertIsNone(launch.remembered_project())
+        with patch.object(launch, 'ROOT', self.studio):
+            self.assertEqual(self.user_demo, self.launch_selection())
+
+    def test_explicit_project_inside_an_app_bundle_is_refused(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exited:
+            self.launch_selection('--project', str(self.studio / 'demo'))
+        self.assertEqual(2, exited.exception.code)
+        self.assertIn('copy it out of the bundle', stderr.getvalue())
+        self.assertFalse(self.user_demo.exists())
+
+
 if __name__ == '__main__':
     unittest.main()

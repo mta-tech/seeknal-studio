@@ -47,6 +47,33 @@ class ProjectServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsafe"):
             validate_project(str(linked))
 
+    def test_projects_inside_an_app_bundle_are_refused_directly_and_through_links(self):
+        bundled = self.root / "Seeknal Studio.app" / "Contents" / "Resources" / "studio" / "demo"
+        bundled.mkdir(parents=True)
+        (bundled / "seeknal_project.yml").write_text("name: demo\n")
+        linked_app = self.root / "Studio"
+        linked_app.symlink_to(self.root / "Seeknal Studio.app", target_is_directory=True)
+        for path in (bundled, linked_app / "Contents" / "Resources" / "studio" / "demo"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "inside an application bundle"):
+                validate_project(str(path))
+        service = self.service()
+        with self.assertRaisesRegex(ValueError, "inside an application bundle"):
+            service.prepare_switch(str(bundled))
+        with self.assertRaisesRegex(ValueError, "inside an application bundle"):
+            service.save_workspace("Bundled demo", str(bundled))
+        self.assertFalse(self.control.exists())
+
+        # A bundle path remembered by an older Studio is dropped, never reopened.
+        self.config.parent.mkdir()
+        self.config.write_text(json.dumps({"last": str(bundled), "recent": [str(bundled), str(self.other)]}))
+        self.config.chmod(0o600)
+        self.assertEqual([str(self.other)], [entry["path"] for entry in service.status()["recent"]])
+        third = self.project("third")
+        service.queue_switch(service.prepare_switch(str(third)))
+        settings = json.loads(self.config.read_text())
+        self.assertEqual(str(third), settings["last"])
+        self.assertEqual([str(third), str(self.current), str(self.other)], settings["recent"])
+
     def test_switch_request_is_private_and_persists_only_project_paths(self):
         service = self.service()
         selected = service.prepare_switch(str(self.other))
