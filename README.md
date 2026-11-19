@@ -300,10 +300,17 @@ CPython 3.11 tree with the 152 locked distributions in
 refuses to launch if its bundled runtime fails the identity check. By default
 the builder takes uv's managed CPython (`uv python install 3.11.11`);
 `--python-build`, `--uv` and `--uv-cache` select other inputs. The app's
-launcher and runtime scripts are `#!/bin/sh -p` scripts, so they refuse to start
-on a Mac whose `/bin/sh` has been switched to dash (not tested on such a
-machine). See the [distribution contract](docs/studio-v1-distribution.md) for
-prerequisites, the launch environment and platform limits.
+launcher is a compiled program that drops inherited Python, native-code
+(`DYLD_*`, `LD_LIBRARY_PATH`, OpenSSL) and runtime-selection variables before it
+starts the bundled interpreter; the runtime's `seeknal` shim and console
+scripts are `#!/bin/sh -p` scripts, so they refuse to start on a Mac whose
+`/bin/sh` has been switched to dash (not tested on such a machine). The builder
+signs every Mach-O file ad-hoc with the hardened runtime and per-role
+entitlements, and the app declares macOS 15.0 or newer, although it has only
+run on the build machine's macOS 26.2. `build_dmg.py` packages a built app into
+an unsigned disk image for local acceptance. See the
+[distribution contract](docs/studio-v1-distribution.md) for prerequisites, the
+launch environment, signing, the disk image and platform limits.
 
 `tests/studio_relocatable_runtime_e2e.py` builds the app, copies it to another
 directory, and runs the copy with a temporary HOME, a bare PATH and uv offline;
@@ -313,9 +320,12 @@ clean working tree; the receipt is not stored in this repository. It ran on
 the build machine only; the app has not been run on a second machine.
 Historical package evidence at
 [evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)
-does not verify this candidate. The app is unsigned, not notarized and macOS
-arm64 only. Signing, notarization, a `.dmg`, automatic updates, and
-Windows/Linux installers remain future work.
+does not verify this candidate. The app is signed ad-hoc only, not notarized
+and macOS arm64 only. `tests/studio_dmg_e2e.py` builds the app and its disk
+image and runs the app from the read-only image, from a copy and through
+LaunchServices, on the build machine. Developer ID signing, notarization, a
+distributable disk image, automatic updates, and Windows/Linux installers
+remain future work.
 
 The editor uses an advisory HTTP interface rather than an LSP server or
 refactoring engine. The artifact supports trusted local pilot projects; v1
