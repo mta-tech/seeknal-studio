@@ -1134,6 +1134,146 @@ class RuntimeStagingHelperTests(unittest.TestCase):
         self.assertEqual(["split.bin"], build_app.files_containing(self.root, [needle]))
 
 
+SITE = build_app.SITE_PACKAGES
+# One staged path per RUNTIME_PRUNE rule, in rule order; the test fails if a
+# rule is added without an example here.
+PRUNE_EXAMPLES = (
+    f"{SITE}/pandas/tests/frame/test_api.py",
+    f"{SITE}/tornado/test/web_test.py",
+    f"{SITE}/numpy/_core/_umath_tests.cpython-311-darwin.so",
+    f"{SITE}/pyarrow/_pyarrow_cpp_tests.cpython-311-darwin.so",
+    "python/lib/python3.11/lib-dynload/_testclinic.cpython-311-darwin.so",
+    "python/lib/python3.11/tkinter/__init__.py",
+    "python/lib/python3.11/idlelib/idle.py",
+    "python/lib/python3.11/turtledemo/clock.py",
+    "python/lib/python3.11/turtle.py",
+    "python/lib/tcl8.6/init.tcl",
+    "python/lib/tcl8/8.6/http-2.9.8.tm",
+    "python/lib/tk8.6/tk.tcl",
+    "python/lib/itcl4.2.2/itcl.tcl",
+    "python/lib/thread2.8.7/ttrace.tcl",
+    "python/bin/idle3",
+    "python/bin/idle3.11",
+    "python/lib/python3.11/lib2to3/main.py",
+    "python/bin/2to3",
+    "python/bin/2to3-3.11",
+    "python/share/man/man1/python3.11.1",
+)
+# Near misses every rule must leave alone.
+PRUNE_SURVIVORS = (
+    f"{SITE}/jedi/third_party/django-stubs/django-stubs/test/client.pyi",
+    f"{SITE}/numpy/testing/__init__.py",
+    f"{SITE}/numpy/_core/_multiarray_umath.cpython-311-darwin.so",
+    f"{SITE}/pydantic_ai/models/test.py",
+    f"{SITE}/jinja2/tests.py",
+    f"{SITE}/pandas/_testing/__init__.py",
+    f"{SITE}/pandas-3.1.0.dist-info/METADATA",
+    "python/lib/python3.11/lib-dynload/_crypt.cpython-311-darwin.so",
+    "python/lib/python3.11/turtle_helpers.py",
+    "python/lib/python3.11/unittest/__init__.py",
+    "python/lib/libpython3.11.dylib",
+    "python/bin/python3.11",
+    "python/include/python3.11/Python.h",
+)
+
+
+class PruneRuntimeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.runtime = Path(os.path.realpath(temporary.name)) / "runtime"
+
+    def write(self, relative: str, data: bytes = b"x") -> Path:
+        path = self.runtime / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_every_rule_has_an_example_and_a_reason(self) -> None:
+        self.assertEqual(len(build_app.RUNTIME_PRUNE), len(PRUNE_EXAMPLES))
+        for (pattern, reason), example in zip(build_app.RUNTIME_PRUNE, PRUNE_EXAMPLES):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(reason.strip())
+                self.assertTrue(
+                    example == pattern
+                    or example.startswith(pattern + "/")
+                    or Path(example).match(pattern)
+                    or any(Path(parent).match(pattern) for parent in Path(example).parents),
+                    f"{example} does not exercise {pattern}",
+                )
+                self.assertFalse(pattern.startswith("/") or ".." in Path(pattern).parts)
+                self.assertNotIn(".dist-info", pattern)
+
+    def test_prune_removes_reviewed_paths_keeps_near_misses_and_records_counts(self) -> None:
+        macho = macho_with_minos((11, 0, 0))
+        for relative in PRUNE_EXAMPLES:
+            self.write(relative, macho if relative.endswith(".so") else b"pruned")
+        nested = self.write(f"{SITE}/pandas/tests/io/tests/test_nested.py", b"nested")
+        test_macho = self.write(f"{SITE}/greenlet/tests/_test_extension.cpython-311-darwin.so", macho)
+        for relative in PRUNE_SURVIVORS:
+            self.write(relative, b"kept")
+        record_bytes = (
+            b"pandas/_testing/__init__.py,sha256=a,4\r\n"
+            b"pandas/tests/frame/test_api.py,sha256=b,6\r\n"
+            b"pandas/tests/io/tests/test_nested.py,sha256=c,6\r\n"
+            b"pandas-3.1.0.dist-info/RECORD,,\r\n"
+        )
+        record = self.write(f"{SITE}/pandas-3.1.0.dist-info/RECORD", record_bytes)
+        untouched = self.write(f"{SITE}/jinja2-3.1.6.dist-info/RECORD", b"jinja2/tests.py,sha256=d,4\n")
+
+        result = build_app.prune_runtime(self.runtime)
+
+        for relative in PRUNE_EXAMPLES:
+            self.assertFalse((self.runtime / relative).exists(), relative)
+        self.assertFalse(nested.exists())
+        self.assertFalse(test_macho.exists())
+        for relative in PRUNE_SURVIVORS:
+            self.assertEqual(b"kept", (self.runtime / relative).read_bytes(), relative)
+        self.assertTrue((self.runtime / "python" / "bin").is_dir())
+        # Rows of pruned files go; every other byte of RECORD stays.
+        self.assertEqual(
+            b"pandas/_testing/__init__.py,sha256=a,4\r\npandas-3.1.0.dist-info/RECORD,,\r\n",
+            record.read_bytes(),
+        )
+        self.assertEqual(b"jinja2/tests.py,sha256=d,4\n", untouched.read_bytes())
+        self.assertEqual(2, result["record_rows_dropped"])
+        rules = result["rules"]
+        self.assertEqual([pattern for pattern, _ in build_app.RUNTIME_PRUNE], [rule["pattern"] for rule in rules])
+        self.assertTrue(all(rule["paths"] >= 1 and rule["reason"] for rule in rules))
+        # pandas/tests (its nested tests/ goes with it, counted once) and greenlet/tests.
+        self.assertEqual(2, rules[0]["paths"])
+        self.assertEqual(3, rules[0]["files"])
+        # tornado/test only: jedi's django.test stubs stay.
+        self.assertEqual(1, rules[1]["paths"])
+        self.assertEqual(len(PRUNE_EXAMPLES) + 2, result["files"])
+        self.assertEqual(sum(rule["files"] for rule in rules), result["files"])
+        self.assertEqual(sum(rule["bytes"] for rule in rules), result["bytes"])
+        self.assertEqual(sum(rule["macho_files"] for rule in rules), result["macho_files"])
+        # greenlet's test extension and the three named test extensions.
+        self.assertEqual(4, result["macho_files"])
+
+    def test_a_rule_that_matches_nothing_fails_the_build(self) -> None:
+        self.write("python/bin/python3.11")
+        with self.assertRaisesRegex(build_app.BuildError, "matched nothing.*review RUNTIME_PRUNE.*share/man"):
+            build_app.prune_runtime(self.runtime, (("python/share/man", "manual pages"),))
+        self.assertTrue((self.runtime / "python" / "bin" / "python3.11").is_file())
+
+    def test_prune_never_touches_distribution_metadata_or_symlinks(self) -> None:
+        self.write(f"{SITE}/pkg-1.0.dist-info/tests/METADATA")
+        with self.assertRaisesRegex(build_app.BuildError, "distribution metadata"):
+            build_app.prune_runtime(self.runtime, ((f"{SITE}/**/tests", "fixture"),))
+        self.assertTrue((self.runtime / SITE / "pkg-1.0.dist-info" / "tests" / "METADATA").is_file())
+
+        outside = self.runtime.parent / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("outside")
+        (self.runtime / "python" / "share").mkdir(parents=True)
+        (self.runtime / "python" / "share" / "man").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(build_app.BuildError, "symlink"):
+            build_app.prune_runtime(self.runtime, (("python/share/man", "fixture"),))
+        self.assertTrue((outside / "keep.txt").is_file())
+
+
 class StageRuntimeOrchestrationTests(unittest.TestCase):
     """stage_runtime with uv, compileall and the interpreter replaced by fakes."""
 
@@ -1165,9 +1305,12 @@ class StageRuntimeOrchestrationTests(unittest.TestCase):
             patch.object(build_app, "relocate_python_build"),
             patch.object(build_app, "runtime_identity", side_effect=self.fake_identity),
             patch.object(runtime_resolver, "runtime_identity", side_effect=self.fake_identity),
+            # The real list is exercised by PruneRuntimeTests and the release build.
+            patch.object(build_app, "RUNTIME_PRUNE", ((f"{SITE}/tabulate/tests", "fixture test suite"),)),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.pruned_before_compileall: bool | None = None
 
     @staticmethod
     def write_dist(site_packages: Path, name: str, version: str) -> None:
@@ -1177,12 +1320,21 @@ class StageRuntimeOrchestrationTests(unittest.TestCase):
 
     def fake_step(self, argv, environment) -> None:
         self.calls.append(list(argv))
+        if "compileall" in argv:
+            tests = Path(argv[-1]) / "python3.11" / "site-packages" / "tabulate" / "tests"
+            self.pruned_before_compileall = not tests.exists()
         if "--python" not in argv:
             return
         site = Path(argv[argv.index("--python") + 1]).parents[1] / "lib" / "python3.11" / "site-packages"
         if "sync" in argv:
             for pin in self.pins:
                 self.write_dist(site, *pin.split("=="))
+            (site / "tabulate" / "tests").mkdir(parents=True)
+            (site / "tabulate" / "tests" / "test_output.py").write_text("def test(): pass\n")
+            (site / "tabulate" / "__init__.py").write_text("")
+            (site / "tabulate-0.10.0.dist-info" / "RECORD").write_text(
+                "tabulate/__init__.py,sha256=e,0\ntabulate/tests/test_output.py,sha256=f,17\n"
+            )
             self.write_dist(site, "setuptools", "75.6.0")
             if self.leak is not None:
                 (site / "leaky.pth").write_text(self.leak + "\n")
@@ -1231,6 +1383,33 @@ class StageRuntimeOrchestrationTests(unittest.TestCase):
         self.assertEqual({"uv", "seeknal"}, {path.name for path in (runtime_root / "tools").iterdir()})
         config = json.loads((self.lock.parent / ".runtime" / "runtime-config.json").read_text())
         self.assertEqual(runtime_resolver.BUNDLED_SCHEMA_VERSION, config["schema_version"])
+
+    def test_stage_runtime_prunes_before_bytecode_and_records_it_without_touching_distributions(self) -> None:
+        runtime, manifest = self.stage()
+        site = Path(os.path.realpath(self.resources / "runtime")) / SITE
+        self.assertTrue(self.pruned_before_compileall)
+        self.assertFalse((site / "tabulate" / "tests").exists())
+        self.assertTrue((site / "tabulate" / "__init__.py").is_file())
+        self.assertEqual(
+            "tabulate/__init__.py,sha256=e,0\n", (site / "tabulate-0.10.0.dist-info" / "RECORD").read_text()
+        )
+        self.assertEqual(
+            {
+                "rules": [{
+                    "pattern": f"{SITE}/tabulate/tests", "reason": "fixture test suite",
+                    "paths": 1, "files": 1, "bytes": 17, "macho_files": 0,
+                }],
+                "files": 1,
+                "bytes": 17,
+                "macho_files": 0,
+                "record_rows_dropped": 1,
+            },
+            manifest["pruned"],
+        )
+        # The distributions, and so the resolver's digest and count, are unchanged.
+        self.assertEqual(len(self.pins), manifest["distribution_count"])
+        self.assertEqual(distributions_digest(self.pins), manifest["distributions_sha256"])
+        self.assertEqual("bundled", runtime.kind)
 
     def test_distribution_count_or_digest_mismatch_fails_the_build(self) -> None:
         for changes in (

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from email.parser import HeaderParser
 import hashlib
 import importlib.util
@@ -153,6 +154,46 @@ SCRIPT_TRAMPOLINE = (
     "exec \"${SELF%/*}/python3.11\" -s -B \"$0\" \"$@\"\n"
     "' '''\n"
 )
+SITE_PACKAGES = "python/lib/python3.11/site-packages"
+# The reviewed runtime prune list: (glob relative to Contents/Resources/runtime,
+# why nothing Studio, Seeknal or a user pipeline runs can load it). It is
+# applied after the locked install and before bytecode, signing and sealing,
+# so Gatekeeper's first-launch scan has fewer files and Mach-O to check. Whole
+# distributions are never pruned: every dist-info stays, so the resolver's
+# name==version digest and count are unchanged. Every rule must still match
+# something, so a CPython or wheel upgrade forces this list to be reviewed.
+# Deliberately kept: python/include (uv builds sdists for Python nodes against
+# it), package headers and Cython sources (numpy.get_include(), cffi), *.pyi
+# stubs (editor completion), ensurepip (python -m venv) and __pycache__.
+TEST_SUITE = "package test suite: run by pytest only, never imported at runtime"
+RUNTIME_PRUNE: tuple[tuple[str, str], ...] = (
+    (f"{SITE_PACKAGES}/**/tests", TEST_SUITE),
+    (f"{SITE_PACKAGES}/**/test", TEST_SUITE),
+    (f"{SITE_PACKAGES}/numpy/_core/_*_tests.cpython-311-darwin.so",
+     "numpy's compiled test helpers, imported only by its test suite and conftest"),
+    (f"{SITE_PACKAGES}/pyarrow/_pyarrow_cpp_tests.cpython-311-darwin.so",
+     "pyarrow's C++ test bindings, imported only by its test suite"),
+    ("python/lib/python3.11/lib-dynload/_testclinic.cpython-311-darwin.so",
+     "CPython's Argument Clinic test module"),
+    ("python/lib/python3.11/tkinter", "Tk GUI bindings: Studio's UI is Webframe and jobs are headless"),
+    ("python/lib/python3.11/idlelib", "the IDLE editor (Tk)"),
+    ("python/lib/python3.11/turtledemo", "turtle graphics demos (Tk)"),
+    ("python/lib/python3.11/turtle.py", "turtle graphics (Tk)"),
+    ("python/lib/tcl8.6", "Tcl script library, loaded only by tkinter"),
+    ("python/lib/tcl8", "Tcl modules, loaded only by tkinter"),
+    ("python/lib/tk8.6", "Tk script library, loaded only by tkinter"),
+    ("python/lib/itcl4.2.2", "Tcl [incr Tcl] extension, loaded only by tkinter"),
+    ("python/lib/thread2.8.7", "Tcl thread extension, loaded only by tkinter"),
+    ("python/bin/idle3", "IDLE launcher script (Tk)"),
+    ("python/bin/idle3.11", "IDLE launcher script (Tk)"),
+    ("python/lib/python3.11/lib2to3", "the deprecated 2to3 converter; nothing imports lib2to3"),
+    ("python/bin/2to3", "2to3 launcher script"),
+    ("python/bin/2to3-3.11", "2to3 launcher script"),
+    ("python/share/man", "manual pages"),
+)
+# Matches of the rules above that stay: jedi's bundled type stubs describe real
+# modules named ``test`` (django.test, braintree.test) for editor completion.
+RUNTIME_PRUNE_KEEP = (f"{SITE_PACKAGES}/jedi/third_party",)
 
 
 class BuildError(RuntimeError):
@@ -510,6 +551,91 @@ def rewrite_console_scripts(bin_dir: Path, python: Path) -> list[str]:
     return rewritten
 
 
+def drop_record_rows(site_packages: Path, pruned: list[Path]) -> int:
+    """Drop RECORD rows naming a pruned path; every other byte of RECORD stays."""
+    removed = {os.path.normpath(path) for path in pruned}
+    dropped = 0
+    for record in sorted(site_packages.glob("*.dist-info/RECORD")):
+        lines = record.read_bytes().decode("utf-8").splitlines(keepends=True)
+        kept = []
+        for line in lines:
+            row = next(csv.reader([line.rstrip("\r\n")]), [])
+            target = Path(os.path.normpath(site_packages / row[0])) if row else None
+            if target is not None and any(
+                str(path) in removed for path in (target, *target.parents)
+            ):
+                dropped += 1
+            else:
+                kept.append(line)
+        if len(kept) != len(lines):
+            record.write_bytes("".join(kept).encode("utf-8"))
+    return dropped
+
+
+def prune_runtime(
+    runtime_root: Path,
+    rules: tuple[tuple[str, str], ...] | None = None,
+    keep: tuple[str, ...] = RUNTIME_PRUNE_KEEP,
+) -> dict[str, object]:
+    """Delete RUNTIME_PRUNE's matches from a staged runtime; return the manifest record.
+
+    Rules run in order, each on the tree the earlier ones left, and a match
+    inside another match of the same rule goes with it, so nothing is counted
+    twice. A rule matching nothing, a symlink, a path outside the runtime or
+    distribution metadata fails the build before that rule deletes anything.
+    """
+    rules = RUNTIME_PRUNE if rules is None else rules
+    runtime_root = Path(os.path.realpath(runtime_root))
+    kept = [runtime_root / prefix for prefix in keep]
+    pruned: list[Path] = []
+    records = []
+    for pattern, reason in rules:
+        matches: list[Path] = []
+        for path in sorted(runtime_root.glob(pattern)):
+            if any(path == root or root in path.parents for root in kept):
+                continue
+            if any(match in path.parents for match in matches):
+                continue
+            relative = path.relative_to(runtime_root)
+            if any(part.endswith(".dist-info") for part in relative.parts):
+                raise BuildError(f"runtime prune rule {pattern!r} reaches distribution metadata: {relative}")
+            if path.is_symlink() or not _inside(Path(os.path.realpath(path)), runtime_root):
+                raise BuildError(f"runtime prune rule {pattern!r} matches a symlink: {relative}")
+            matches.append(path)
+        if not matches:
+            raise BuildError(f"runtime prune rule matched nothing (review RUNTIME_PRUNE): {pattern}")
+        files = []
+        for match in matches:
+            for path in [match] if not match.is_dir() else sorted(match.rglob("*")):
+                if path.is_symlink():
+                    raise BuildError(
+                        f"runtime prune rule {pattern!r} matches a symlink: {path.relative_to(runtime_root)}"
+                    )
+                if path.is_file():
+                    files.append(path)
+        records.append({
+            "pattern": pattern,
+            "reason": reason,
+            "paths": len(matches),
+            "files": len(files),
+            "bytes": sum(path.stat().st_size for path in files),
+            "macho_files": sum(macho_minos(path) is not None for path in files),
+        })
+        for match in matches:
+            if match.is_dir():
+                shutil.rmtree(match)
+            else:
+                match.unlink()
+        pruned.extend(matches)
+    return {
+        "rules": records,
+        "files": sum(record["files"] for record in records),
+        "bytes": sum(record["bytes"] for record in records),
+        "macho_files": sum(record["macho_files"] for record in records),
+        "record_rows_dropped": drop_record_rows(runtime_root / SITE_PACKAGES, pruned),
+    }
+
+
 def write_runtime_config(
     config: Path, *, lock_sha256: str, distributions_sha256: str, distribution_count: int
 ) -> None:
@@ -647,7 +773,8 @@ def stage_runtime(
 
     *lock* is the packaged copy in Contents/Resources/studio; the schema-2
     config is written beside it in studio/.runtime. The uv cache always lives
-    outside the bundle.
+    outside the bundle. RUNTIME_PRUNE is applied after the install and before
+    bytecode; what it removed is returned under "pruned".
     """
 
     given_staging = str(staging_runtime)
@@ -684,6 +811,8 @@ def stage_runtime(
         if extras:
             run_build_step([*uv_pip, "uninstall", *target, *extras], environment)
 
+    # Before bytecode, so no pruned module leaves a .pyc behind.
+    pruned = prune_runtime(staging_runtime)
     relocate_python_build(python_root, python_build)
     # Isolated: -m would otherwise put the builder's cwd first on sys.path.
     run_build_step(
@@ -762,6 +891,7 @@ def stage_runtime(
         "macho_file_count": macho_count,
         "bytecode": BYTECODE_MODE,
         "rewritten_console_scripts": len(rewritten),
+        "pruned": pruned,
     }
 
 
