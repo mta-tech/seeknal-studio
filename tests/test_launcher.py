@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -126,7 +127,7 @@ class ReadinessProbeTests(unittest.TestCase):
 class LauncherSecretTests(unittest.TestCase):
     """Drive main() across a workspace switch with every process mocked."""
 
-    def run_launcher(self, *flags, switches=1):
+    def run_launcher(self, *flags, switches=1, last_window_status=0):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         home = Path(temporary.name)
@@ -136,6 +137,7 @@ class LauncherSecretTests(unittest.TestCase):
         links = []
         events = []
         listeners = []
+        pages = []
         switch_results = [launch.ROOT / 'demo'] * switches
 
         def popen(command, **kwargs):
@@ -144,6 +146,8 @@ class LauncherSecretTests(unittest.TestCase):
             process = unittest.mock.Mock()
             is_server = command[-1].endswith('server.py')
             events.append(('start', 'server' if is_server else 'window', process))
+            if not is_server:
+                pages.append(Path(command[-1]).read_text())
             if is_server:
                 link = Path(env['SEEKNAL_STUDIO_CONTROL_FILE']).parent / 'access-url'
                 links.append((link.read_text(), link.stat().st_mode & 0o777))
@@ -156,7 +160,7 @@ class LauncherSecretTests(unittest.TestCase):
                 listeners.append((descriptor, kwargs['pass_fds'], name, listening))
             # The last window closes, which ends the launcher normally.
             is_last_window = command[0] == str(webframe.resolve()) and not switch_results
-            process.poll.return_value = 0 if is_last_window else None
+            process.poll.return_value = last_window_status if is_last_window else None
             return process
 
         def read_switch(_path, _nonce):
@@ -173,7 +177,15 @@ class LauncherSecretTests(unittest.TestCase):
             if not key.startswith(('ATLAS_', 'SEEKNAL_STUDIO_'))
         }
         environment.update(HOME=str(home), SEEKNAL_STUDIO_UI_SECRET='inherited-must-not-be-used')
+        written = []
+        write_page = launch.write_window_page
+
+        def record_page(path, content):
+            written.append((path, content))
+            write_page(path, content)
+
         with patch.dict(os.environ, environment, clear=True), \
+                patch.object(launch, 'write_window_page', side_effect=record_page), \
                 patch.object(sys, 'argv', ['launch.py', '--project', str(launch.ROOT / 'demo'), '--port', '0',
                                            '--webframe', str(webframe), *flags]), \
                 patch.object(launch, 'resolve_runtime', return_value=runtime), \
@@ -186,11 +198,12 @@ class LauncherSecretTests(unittest.TestCase):
                 patch.object(launch.webbrowser, 'open') as browser, \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = launch.main()
-        port = int(calls[0][1]['SEEKNAL_STUDIO_PORT'])
+        port = int(next(env for command, env, _ in calls if command[-1].endswith('server.py'))['SEEKNAL_STUDIO_PORT'])
         logs = ''.join(path.read_text() for path in home.rglob('studio-*.log'))
         return {
             'result': result, 'calls': calls, 'links': links, 'ready': ready, 'browser': browser, 'port': port,
             'events': events, 'listeners': listeners, 'output': stdout.getvalue() + stderr.getvalue() + logs,
+            'pages': pages, 'written': written,
         }
 
     def test_same_secret_survives_backend_restart_and_never_reaches_output(self):
@@ -207,7 +220,10 @@ class LauncherSecretTests(unittest.TestCase):
         self.assertNotEqual('inherited-must-not-be-used', secret)
         self.assertEqual([secret, secret], [call.args[2] for call in run['ready'].call_args_list])
         for command, env in windows:
-            self.assertEqual(['-w', '1584x992', f'http://127.0.0.1:{port}'], command[1:])
+            # The window opens on the private page, never on a URL holding the secret.
+            self.assertEqual(['-w', '1584x992'], command[1:3])
+            self.assertEqual(launch.WINDOW_PAGE, Path(command[3]).name)
+            self.assertTrue(Path(command[3]).parent.name.startswith('seeknal-studio-'))
             self.assertNotIn(secret, ' '.join(command))
             self.assertEqual(secret, env['WF_STUDIO_SESSION'])
             self.assertNotIn('SEEKNAL_STUDIO_UI_SECRET', env)
@@ -247,6 +263,224 @@ class LauncherSecretTests(unittest.TestCase):
         run['browser'].assert_called_once_with(f'http://127.0.0.1:{run["port"]}/?studio_session={secret}')
         self.assertEqual(1, run['output'].count('--browser isolates Studio less on shared machines'))
         self.assertNotIn(secret, run['output'])
+
+    def test_window_shows_preparing_before_the_service_starts_then_redirects(self):
+        run = self.run_launcher()
+        kinds = [role for kind, role, _ in run['events'] if kind == 'start']
+        # Each incarnation opens its window on the preparing page before the slow service start.
+        self.assertEqual(['window', 'server', 'window', 'server'], kinds)
+        secret = run['calls'][1][1]['SEEKNAL_STUDIO_UI_SECRET']
+        for page in run['pages']:
+            self.assertIn('Starting Seeknal Studio…', page)
+            self.assertIn(launch.PREPARING_TITLE, page)
+            self.assertIn('http-equiv="refresh" content="1"', page)
+            self.assertNotIn(secret, page)
+        url = f'http://127.0.0.1:{run["port"]}'
+        ready = [content for _, content in run['written'] if 'Opening Seeknal Studio' in content]
+        self.assertEqual(2, len(ready))
+        for content in ready:
+            self.assertIn(f'content="0;url={url}/"', content)
+            self.assertNotIn(secret, content)
+        self.assertIn(f'Preparing Seeknal Studio: {url}\n', run['output'])
+
+    def test_a_window_that_fails_after_the_service_is_ready_fails_the_launch(self):
+        for status, message in ((7, 'exited with status 7'), (-11, 'crashed with SIGSEGV')):
+            with self.subTest(status=status):
+                run = self.run_launcher(last_window_status=status)
+                self.assertEqual(1, run['result'])
+                self.assertIn(f'The Studio window (Webframe) {message}; Studio quit.', run['output'])
+                self.assertIn('Service log: ', run['output'])
+        # Closing it (exit 0, or SIGTERM before Webframe handles it) is a normal quit.
+        for status in (0, -15):
+            with self.subTest(status=status):
+                run = self.run_launcher(last_window_status=status)
+                self.assertEqual(0, run['result'])
+                self.assertNotIn('(Webframe)', run['output'])
+
+    def test_local_startup_limit_is_three_minutes_and_cancellable(self):
+        run = self.run_launcher()
+        self.assertGreaterEqual(launch.STARTUP_TIMEOUT_SECONDS, 180)
+        for call in run['ready'].call_args_list:
+            self.assertEqual(launch.STARTUP_TIMEOUT_SECONDS, call.kwargs['timeout'])
+            self.assertTrue(callable(call.kwargs['cancelled']))
+
+
+class WindowPageTests(unittest.TestCase):
+    def test_failed_page_escapes_the_message_and_names_the_log(self):
+        page = launch.window_page('failed', message='<script>x</script> did not become ready', log='/tmp/a&b.log')
+        self.assertIn('Seeknal Studio could not start', page)
+        self.assertIn('&lt;script&gt;x&lt;/script&gt; did not become ready', page)
+        self.assertIn('/tmp/a&amp;b.log', page)
+        self.assertNotIn('http-equiv="refresh"', page)
+        self.assertNotIn('<script>', page)
+
+    def test_page_is_replaced_atomically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / launch.WINDOW_PAGE
+            launch.write_window_page(path, 'one')
+            launch.write_window_page(path, 'two')
+            self.assertEqual('two', path.read_text())
+            self.assertEqual([launch.WINDOW_PAGE], os.listdir(directory))
+
+
+class PreparingLifecycleTests(unittest.TestCase):
+    """main() with real child processes: a slow service and a window that closes."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        # Stands in for the runtime's python: records its pid and "imports" for a minute.
+        self.service = self.home / 'slow-service'
+        self.service.write_text('#!/bin/sh\necho $$ > "$HOME/service.pid"\nexec /bin/sleep 60\n')
+        self.service.chmod(0o755)
+        self.webframe = self.home / 'webframe'
+
+    def make_window(self, body):
+        self.webframe.write_text('#!/bin/sh\necho $$ > "$HOME/window.pid"\n' + body)
+        self.webframe.chmod(0o755)
+
+    def pid(self, name):
+        path = self.home / name
+        return int(path.read_text()) if path.is_file() else None
+
+    def run_main(self):
+        runtime = unittest.mock.Mock(python=self.service)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith(('ATLAS_', 'SEEKNAL_STUDIO_'))}
+        environment.update(HOME=str(self.home))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(sys, 'argv', ['launch.py', '--project', str(launch.ROOT / 'demo'), '--port', '0',
+                                           '--webframe', str(self.webframe)]), \
+                patch.object(launch, 'resolve_runtime', return_value=runtime), \
+                patch.object(launch.signal, 'signal'), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = launch.main()
+        return result, time.monotonic() - started, stdout.getvalue() + stderr.getvalue()
+
+    def assert_gone(self, pid):
+        self.assertIsNotNone(pid)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_closing_the_window_while_preparing_stops_the_service(self):
+        # The user closes the window after 1.5 s; the service is still starting.
+        self.make_window('cat "$3" > "$HOME/page.html"\nexec /bin/sleep 1.5\n')
+        result, seconds, output = self.run_main()
+        self.assertEqual(0, result)
+        self.assertLess(seconds, 15)
+        self.assertNotIn('Access link file:', output)
+        self.assertIn('Starting Seeknal Studio', (self.home / 'page.html').read_text())
+        self.assert_gone(self.pid('window.pid'))
+        self.assert_gone(self.pid('service.pid'))
+
+    def test_a_window_that_crashes_while_preparing_fails_the_launch_and_stops_the_service(self):
+        for body, message in (
+            ('sleep 2.5\nkill -SEGV $$\n', 'crashed with SIGSEGV'),
+            ('exit 3\n', 'exited with status 3'),
+        ):
+            with self.subTest(message=message):
+                for name in ('window.pid', 'service.pid'):
+                    (self.home / name).unlink(missing_ok=True)
+                self.make_window(body)
+                result, seconds, output = self.run_main()
+                self.assertEqual(1, result)
+                self.assertLess(seconds, 15)
+                self.assertIn(f'The Studio window (Webframe) {message}; Studio quit.', output)
+                self.assertNotIn('Access link file:', output)
+                self.assert_gone(self.pid('window.pid'))
+                if self.pid('service.pid') is not None:
+                    self.assert_gone(self.pid('service.pid'))
+
+    def test_a_window_closed_at_once_is_noted_but_is_a_normal_quit(self):
+        self.make_window('exec /bin/sleep 0.3\n')
+        result, _, output = self.run_main()
+        self.assertEqual(0, result)
+        self.assertRegex(output, r'The Studio window closed [01]\.\d s after it opened; Studio quit\.')
+
+    def test_start_up_limit_shows_an_error_in_the_window_not_a_hang(self):
+        # The window stays open past the limit, reads its page, then the user closes it.
+        self.make_window(
+            'sleep 4\ncat "$3" > "$HOME/page.html"\n'
+            'if kill -0 "$(cat "$HOME/service.pid")" 2>/dev/null; then echo alive; else echo gone; fi > "$HOME/service-state"\n'
+        )
+        with patch.object(launch, 'STARTUP_TIMEOUT_SECONDS', 1):
+            result, seconds, output = self.run_main()
+        self.assertEqual(1, result)
+        self.assertLess(seconds, 20)
+        page = (self.home / 'page.html').read_text()
+        self.assertIn('Seeknal Studio could not start', page)
+        self.assertIn('did not become ready within 1 seconds', page)
+        self.assertIn('studio-', page)  # names the service log
+        # Only the window remained while it showed the error.
+        self.assertEqual('gone', (self.home / 'service-state').read_text().strip())
+        self.assertIn('did not become ready within 1 seconds', output)
+        self.assert_gone(self.pid('service.pid'))
+
+
+class RemoteStartTests(unittest.TestCase):
+    def test_closing_the_window_while_ssh_connects_stops_the_session_and_starts_no_gateway(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        webframe = home / 'webframe'
+        webframe.write_text('')
+        commands, windows = [], []
+        session = unittest.mock.Mock()
+
+        def popen(command, **_kwargs):
+            commands.append(command)
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            if command[0] == str(webframe.resolve()):
+                windows.append(process)
+            return process
+
+        def connect():
+            # The user closes the window while SSH is still connecting.
+            windows[-1].poll.return_value = 0
+
+        session.start.side_effect = connect
+        session.gateway_environment.return_value = {}
+        switches = [launch.RemoteTarget('example.invalid', '/srv/project')]
+        environment = {key: value for key, value in os.environ.items() if not key.startswith(('ATLAS_', 'SEEKNAL_STUDIO_'))}
+        environment.update(HOME=str(home))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(sys, 'argv', ['launch.py', '--project', str(launch.ROOT / 'demo'), '--port', '0',
+                                           '--webframe', str(webframe)]), \
+                patch.object(launch, 'resolve_runtime', return_value=unittest.mock.Mock(python=Path(sys.executable))), \
+                patch.object(launch.subprocess, 'Popen', side_effect=popen), \
+                patch.object(launch, 'RemoteSession', return_value=session), \
+                patch.object(launch, 'wait_ready'), \
+                patch.object(launch, 'read_switch', side_effect=lambda *_: switches.pop() if switches else None), \
+                patch.object(launch, 'stop'), \
+                patch.object(launch.signal, 'signal'), \
+                patch.object(launch.time, 'sleep'), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = launch.main()
+        self.assertEqual(0, result)
+        session.start.assert_called_once_with()
+        session.stop.assert_called_once_with()
+        self.assertFalse([command for command in commands if command[-1].endswith('remote_gateway.py')])
+        # The local service and the two windows (local, then remote) only.
+        self.assertEqual(['window', 'server', 'window'],
+                         ['server' if command[-1].endswith('server.py') else 'window' for command in commands])
+
+
+class CancellableReadinessTests(unittest.TestCase):
+    def test_a_blocked_probe_does_not_delay_noticing_a_closed_window(self):
+        # A listener that never accepts: each probe would block for its full timeout.
+        with socket.create_server(('127.0.0.1', 0)) as silent:
+            url = f'http://127.0.0.1:{silent.getsockname()[1]}'
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            closed_at = time.monotonic() + 0.5
+            started = time.monotonic()
+            with self.assertRaises(launch.StartupCancelled):
+                launch.wait_ready(process, url, SECRET, timeout=30, cancelled=lambda: time.monotonic() > closed_at)
+            self.assertLess(time.monotonic() - started, 2)
 
 
 class DefaultProjectTests(unittest.TestCase):

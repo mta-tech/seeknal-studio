@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import html
 import http.client
 import json
 import os
@@ -15,11 +16,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
-from typing import NamedTuple, Optional, Tuple, Union
+from typing import Callable, NamedTuple, Optional, Tuple, Union
 
 from app_paths import ensure_user_demo, inside_app_bundle
 from local_access import LISTEN_FD_ENV, READY_PATH, SECRET_ENV, WINDOW_ENV, bootstrap_url, readiness_proof
@@ -38,6 +40,25 @@ WINDOW_ENVIRONMENT_KEYS = {
     "USER", "LOGNAME", "SHELL", "TERM", "__CF_USER_TEXT_ENCODING",
 }
 RECONNECT_WINDOW_SECONDS = 300
+# The first start of a new build can be slow: the bundle's first execution is
+# scanned by Gatekeeper, and its first imports read cold, freshly scanned
+# files. The window shows a preparing page meanwhile, so a long wait is visible
+# and bounded rather than an unexplained failure.
+STARTUP_TIMEOUT_SECONDS = 180
+REMOTE_STARTUP_TIMEOUT_SECONDS = 60
+# Webframe opens this private file at once; launch.py rewrites it to follow the
+# service's progress, and the page reloads it until it redirects to the service.
+WINDOW_PAGE = "studio-window.html"
+PREPARING_TITLE = "Preparing Seeknal Studio for first use…"
+# A normal start finishes well before this; only a slow (first) start shows the
+# first-use explanation instead of a plain "Starting" line.
+FIRST_USE_AFTER_SECONDS = 5
+# How a closed window ends: Webframe exits 0 when its window closes, and dies
+# of SIGTERM before it installs its handler (about 0.3 s after start). Any
+# other status means it failed. An exit 0 this soon after opening is noted,
+# not failed: it cannot be told from a deliberate close.
+WINDOW_CLOSE_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+WINDOW_EARLY_EXIT_SECONDS = 2
 PILOT_AUTHORITY_ARTIFACTS = (
     "seeknal_project.yml", "data/orders.csv", "data/customers.csv",
     "seeknal/sources/orders.yml", "seeknal/sources/customers.yml",
@@ -63,23 +84,137 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _PROBE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def wait_ready(process: subprocess.Popen, url: str, secret: str, timeout: float = 30) -> None:
-    """Wait until the service proves it holds ``secret``; the probe never sends it."""
+class StartupCancelled(Exception):
+    """The window was closed before the service became ready."""
+
+
+def _probe_once(url: str, secret: str) -> Optional[bool]:
+    """One readiness attempt: True when proven, None when not answering yet."""
+    challenge = secrets.token_hex(16)
+    try:
+        with _PROBE.open(f"{url}{READY_PATH}?challenge={challenge}", timeout=5) as response:
+            proof = json.load(response).get("proof")
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+    return isinstance(proof, str) and hmac.compare_digest(proof, readiness_proof(secret, challenge))
+
+
+def wait_ready(
+    process: subprocess.Popen, url: str, secret: str, timeout: float = STARTUP_TIMEOUT_SECONDS,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> None:
+    """Wait until the service proves it holds ``secret``; the probe never sends it.
+
+    A probe blocks while the service is still importing (the launcher's socket
+    queues the connection), so it runs on a helper thread and this loop keeps
+    noticing a closed window or an exited service at once.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if cancelled is not None and cancelled():
+            raise StartupCancelled
         if process.poll() is not None:
             raise RuntimeError(f"Studio service exited ({process.returncode}); see the service log")
-        challenge = secrets.token_hex(16)
-        try:
-            with _PROBE.open(f"{url}{READY_PATH}?challenge={challenge}", timeout=5) as response:
-                proof = json.load(response).get("proof")
-        except (OSError, http.client.HTTPException, ValueError, AttributeError):
-            time.sleep(0.15)
-            continue
-        if isinstance(proof, str) and hmac.compare_digest(proof, readiness_proof(secret, challenge)):
+        result: list[Optional[bool]] = []
+        attempt = threading.Thread(target=lambda: result.append(_probe_once(url, secret)), daemon=True)
+        attempt.start()
+        while attempt.is_alive() and time.monotonic() < deadline:
+            attempt.join(0.1)
+            if cancelled is not None and cancelled():
+                raise StartupCancelled
+            if process.poll() is not None:
+                raise RuntimeError(f"Studio service exited ({process.returncode}); see the service log")
+        if result and result[0] is True:
             return
-        raise RuntimeError("The service on the Studio port could not prove it belongs to this launch")
+        if result and result[0] is False:
+            raise RuntimeError("The service on the Studio port could not prove it belongs to this launch")
+        time.sleep(0.15)
     raise RuntimeError(f"Studio service did not become ready within {timeout:g} seconds")
+
+
+_PAGE_STYLE = (
+    "html{color-scheme:light dark}body{margin:0;min-height:100vh;display:flex;align-items:center;"
+    "justify-content:center;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;"
+    "background:#f6f7f9;color:#1d2330}main{max-width:34rem;padding:2rem}h1{font-size:1.35rem;"
+    "font-weight:600;margin:0 0 .5rem}p{margin:.4rem 0;color:#4a5263}code{font-size:.85em;word-break:break-all}"
+    "@media (prefers-color-scheme:dark){body{background:#16181d;color:#e7e9ee}p{color:#a9b0bf}}"
+)
+
+
+def window_page(state: str, *, url: str = "", started: float = 0.0, message: str = "", log: str = "") -> str:
+    """The private page Webframe shows before the service can: preparing, ready or failed.
+
+    It carries no secret and loads nothing: it reloads itself from disk until
+    launch.py rewrites it into a redirect to the service (whose own refusal
+    page then bootstraps the window's cookie) or into an error.
+    """
+    head = f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Seeknal Studio</title><style>{_PAGE_STYLE}</style>'
+    if state == "ready":
+        target = html.escape(url, quote=True)
+        return (
+            f'{head}<meta http-equiv="refresh" content="0;url={target}/">'
+            f'<main><h1>Opening Seeknal Studio…</h1><p><a href="{target}/">Continue</a></p></main>\n'
+        )
+    if state == "failed":
+        return (
+            f"{head}<main data-state=\"failed\"><h1>Seeknal Studio could not start</h1>"
+            f"<p>{html.escape(message)}</p>"
+            + (f"<p>Details are in the service log:<br><code>{html.escape(log)}</code></p>" if log else "")
+            + "<p>Close this window to quit, then open Seeknal Studio again.</p></main>\n"
+        )
+    detail = html.escape(message) if message else ""
+    started_ms = int(started * 1000)
+    return (
+        f'{head}<meta http-equiv="refresh" content="1">'
+        f'<main data-state="preparing"><h1 id="title">Starting Seeknal Studio…</h1>'
+        f'<p id="detail">{detail}</p>'
+        f'<p id="first-use" hidden>The first start after installing or updating takes longer while macOS checks '
+        f'the app and Studio loads it for the first time. This window opens Studio as soon as it is ready.</p>'
+        f'<p id="elapsed"></p></main>'
+        f"<script>(function(){{var s=Math.max(0,Math.round((Date.now()-{started_ms})/1000));"
+        f"if(s>={FIRST_USE_AFTER_SECONDS}){{document.getElementById('title').textContent={json.dumps(PREPARING_TITLE, ensure_ascii=False)};"
+        f"document.getElementById('first-use').hidden=false;"
+        f"document.getElementById('elapsed').textContent=s+' s';}}}})();</script>\n"
+    )
+
+
+def write_window_page(path: Path, content: str) -> None:
+    """Replace the window page atomically, so a reload never sees half a page."""
+    descriptor, temporary = tempfile.mkstemp(prefix=".window-", suffix=".html", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def wait_closed(window: subprocess.Popen) -> None:
+    while window.poll() is None:
+        time.sleep(0.2)
+
+
+def window_exit(window: subprocess.Popen, opened_at: float, log_path: Path) -> int:
+    """The launcher's exit status once its window has ended: 0, or 1 if it failed."""
+    status = window.poll()
+    if status is not None and status < 0 and -status not in WINDOW_CLOSE_SIGNALS:
+        try:
+            name = signal.Signals(-status).name
+        except ValueError:
+            name = f"signal {-status}"
+        print(f"The Studio window (Webframe) crashed with {name}; Studio quit.\nService log: {log_path}",
+              file=sys.stderr, flush=True)
+        return 1
+    if status is not None and status > 0:
+        print(f"The Studio window (Webframe) exited with status {status}; Studio quit.\nService log: {log_path}",
+              file=sys.stderr, flush=True)
+        return 1
+    seconds = time.monotonic() - opened_at
+    if seconds < WINDOW_EARLY_EXIT_SECONDS:
+        print(f"The Studio window closed {seconds:.1f} s after it opened; Studio quit.\nService log: {log_path}",
+              file=sys.stderr, flush=True)
+    return 0
 
 
 def stop(process: Optional[subprocess.Popen]) -> None:
@@ -276,6 +411,7 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"studio-{port}.log"
     server = window = None
+    window_opened = 0.0
     session: Optional[RemoteSession] = None
     browser_opened = False
     notice: Optional[str] = None
@@ -298,7 +434,30 @@ def main() -> int:
             # secret, so the open page's cookie keeps working.
             ui_secret = secrets.token_urlsafe(32)
             access_link = write_access_link(private, bootstrap_url(ui_secret, port))
+            page = private / WINDOW_PAGE
+
+            def window_closed() -> bool:
+                return window is not None and window.poll() is not None
+
             while True:
+                remote = isinstance(target, RemoteTarget)
+                write_window_page(page, window_page(
+                    "preparing", started=time.time(),
+                    message=f"Opening remote workspace {target.location}…" if remote else "",
+                ))
+                if window is None and not args.browser:
+                    # Open the window before the service's slow start, on the
+                    # private page; never put the secret on the command line
+                    # (other users can read it there). Webframe exposes WF_*
+                    # as page globals for the service's bootstrap page.
+                    window_env = window_environment(baseline)
+                    window_env[WINDOW_ENV] = ui_secret
+                    window = subprocess.Popen(
+                        [str(binary.resolve()), "-w", "1584x992", str(page)],
+                        cwd=ROOT, env=window_env, stdout=log, stderr=log,
+                    )
+                    window_opened = time.monotonic()
+                    print(f"Preparing Seeknal Studio: {url}", flush=True)
                 if isinstance(target, RemoteTarget):
                     print(f"Opening remote workspace {target.location}…", flush=True)
                     session = RemoteSession(target, log=log, socket_dir=private)
@@ -310,6 +469,11 @@ def main() -> int:
                         print(notice, file=sys.stderr, flush=True)
                         target = project
                         continue
+                    if window_closed():
+                        # Closed while SSH was connecting: quit without starting the gateway.
+                        session.stop()
+                        session = None
+                        return window_exit(window, window_opened, log_path)
                     env = dict(baseline)
                     env.update(session.gateway_environment())
                     entrypoint = ROOT / "remote_gateway.py"
@@ -348,10 +512,26 @@ def main() -> int:
                     cwd=ROOT, env=env, stdout=log, stderr=log, pass_fds=(listener.fileno(),),
                 )
                 try:
-                    wait_ready(server, url, ui_secret, timeout=60 if session is not None else 30)
+                    wait_ready(
+                        server, url, ui_secret,
+                        timeout=REMOTE_STARTUP_TIMEOUT_SECONDS if session is not None else STARTUP_TIMEOUT_SECONDS,
+                        cancelled=window_closed,
+                    )
+                except StartupCancelled:
+                    # Closing the window while Studio prepares quits, as it does later.
+                    return window_exit(window, window_opened, log_path)
                 except (OSError, RuntimeError) as error:
                     if session is None:
-                        raise
+                        stop(server)
+                        server = None
+                        print(f"{error}\nService log: {log_path}", file=sys.stderr, flush=True)
+                        if window is None:
+                            return 1
+                        # Say why in the window rather than letting it vanish;
+                        # nothing but the window runs while it shows the error.
+                        write_window_page(page, window_page("failed", message=str(error), log=str(log_path)))
+                        wait_closed(window)
+                        return 1
                     stop(server)
                     server = None
                     session.stop()
@@ -373,11 +553,7 @@ def main() -> int:
                         webbrowser.open(bootstrap_url(ui_secret, port))
                         browser_opened = True
                 else:
-                    # Never put the secret on the command line: other users can
-                    # read it there. Webframe exposes WF_* as page globals.
-                    window_env = window_environment(baseline)
-                    window_env[WINDOW_ENV] = ui_secret
-                    window = subprocess.Popen([str(binary.resolve()), "-w", "1584x992", url], cwd=ROOT, env=window_env, stdout=log, stderr=log)
+                    write_window_page(page, window_page("ready", url=url))
                 selected = None
                 while selected is None:
                     if session is not None and (server.poll() is not None or not session.alive()):
@@ -398,7 +574,7 @@ def main() -> int:
                     if server.poll() is not None:
                         raise RuntimeError(f"Studio service exited ({server.returncode}); see the service log")
                     if window is not None and window.poll() is not None:
-                        return 0
+                        return window_exit(window, window_opened, log_path)
                     selected = read_switch(control, nonce)
                     if selected is None:
                         time.sleep(0.1)

@@ -410,7 +410,7 @@ def run_packaged_sdk214(receipt: dict[str, Any]) -> None:
         options = api(base, "/api/drafts/options", timeout=40)[1]
         webframes = [
             line.strip() for line in subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True).splitlines()
-            if "Resources/studio/bin/webframe" in line and base in line
+            if "Resources/studio/bin/webframe" in line and " -w " in line and "studio-window.html" in line
         ]
         assert_that(len(webframes) == 1, "package did not own one native webframe", webframes)
         record(receipt, "final packaged app matched 12 sources and launched managed 2.14", {
