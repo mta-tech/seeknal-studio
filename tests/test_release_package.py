@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -14,8 +15,66 @@ import unittest
 from unittest.mock import patch
 
 import build_app
+import macos_signing
 import runtime_resolver
 from runtime_resolver import RuntimeIdentity, distributions_digest
+
+
+REPO_ROOT = build_app.ROOT
+REAL_COMPILE_LAUNCHER = build_app.compile_launcher
+REAL_COMMAND_OUTPUT = build_app.command_output
+REAL_SOURCE_GIT_STATE = build_app.source_git_state
+DEVELOPER_ID = "Developer ID Application: Example Corp (ABCDE12345)"
+INFO_PLIST_KEYS = {
+    "CFBundleName",
+    "CFBundleDisplayName",
+    "CFBundleIdentifier",
+    "CFBundleExecutable",
+    "CFBundlePackageType",
+    "CFBundleShortVersionString",
+    "CFBundleVersion",
+    "CFBundleInfoDictionaryVersion",
+    "CFBundleDevelopmentRegion",
+    "CFBundleIconFile",
+    "LSApplicationCategoryType",
+    "LSMinimumSystemVersion",
+    "NSHighResolutionCapable",
+    "NSDocumentsFolderUsageDescription",
+    "NSDesktopFolderUsageDescription",
+    "NSDownloadsFolderUsageDescription",
+    "NSNetworkVolumesUsageDescription",
+    "NSRemovableVolumesUsageDescription",
+    "NSLocalNetworkUsageDescription",
+}
+_LAUNCHER_CACHE = tempfile.TemporaryDirectory(prefix="seeknal-launcher-test-")
+
+
+def tearDownModule() -> None:
+    _LAUNCHER_CACHE.cleanup()
+
+
+@functools.lru_cache(maxsize=None)
+def compiled_launcher() -> tuple[Path, dict] | None:
+    """The real launcher compiled once from the checkout, or None without clang."""
+    recipe = REPO_ROOT / build_app.LAUNCHER_BUILDER
+    if not (recipe.is_file() and (recipe.parent / "launcher.c").is_file()):
+        return None
+    if subprocess.run(
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--find", "clang"],
+        capture_output=True, env={"PATH": "/usr/bin:/bin"},
+    ).returncode != 0:
+        return None
+    output = Path(_LAUNCHER_CACHE.name) / "launcher"
+    with patch.object(build_app, "ROOT", REPO_ROOT):
+        facts = REAL_COMPILE_LAUNCHER(output, workdir=Path(_LAUNCHER_CACHE.name) / "include")
+    return output, facts
+
+
+def require_launcher(test: unittest.TestCase) -> Path:
+    compiled = compiled_launcher()
+    if compiled is None:
+        test.skipTest("packaging/macos/launcher or the Command Line Tools clang is unavailable")
+    return compiled[0]
 
 
 ARM64_MACHO = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
@@ -74,20 +133,14 @@ def fake_stage_runtime(staging_runtime, python_build, uv, lock, *, cache_dir=Non
         distributions_sha256=distributions_digest(pins),
         distribution_count=len(pins),
     )
-    tree_digest, file_count = build_app.tree_sha256(staging_runtime)
     runtime = SimpleNamespace(dist_version="2.14.0", provenance=f"bundled:{lock_sha256[:16]}")
     return runtime, {
         "kind": "bundled",
         "python_build": python_build.name,
-        "python_sha256": build_app.sha256(python),
-        "libpython_sha256": build_app.sha256(library),
         "lock_sha256": lock_sha256,
         "distributions_sha256": distributions_digest(pins),
         "distribution_count": len(pins),
         "seeknal_version": "2.14.0",
-        "uv_sha256": build_app.sha256(tools / "uv"),
-        "tree_sha256": tree_digest,
-        "file_count": file_count,
         "max_macho_minos": "15.0",
         "bytecode": build_app.BYTECODE_MODE,
     }
@@ -97,6 +150,59 @@ def fake_command_output(argv, environment=None):
     if argv[-1] == "--version":
         return "uv 0.9.18 (test)"
     return build_app.PYTHON_VERSION
+
+
+def fake_compile_launcher(output, *, workdir):
+    """Install the once-compiled real launcher, or a minimal Mach-O without clang."""
+    compiled = compiled_launcher()
+    if compiled is None:
+        output.write_bytes(macho_with_minos((15, 0, 0)))
+        return {"compiler": "fake", "compiled_sha256": build_app.sha256(output)}
+    shutil.copyfile(compiled[0], output)
+    return dict(compiled[1])
+
+
+class FakeSigning:
+    """codesign stand-in: nested signing appends a marker, the seal writes CodeResources."""
+
+    MARKER = b"\0signed"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def sign_bundle(self, app, identity, entitlements_dir, **options):
+        macos_signing.check_release_identity(options["bundle_id"], identity)
+        manifest = app / "Contents" / "Resources" / "studio" / "source-manifest.json"
+        self.calls.append(("sign", {"identity": identity, "manifest_exists": manifest.exists(), **options}))
+        signed = [
+            app / "Contents" / "Resources" / "runtime" / "python" / "bin" / "python3.11",
+            app / "Contents" / "Resources" / "runtime" / "tools" / "uv",
+            app / "Contents" / "Resources" / "studio" / "bin" / "webframe",
+        ]
+        for path in signed:
+            path.write_bytes(path.read_bytes() + self.MARKER)
+        return [macos_signing.SignTarget(path, "helper") for path in signed]
+
+    def seal_bundle(self, app, identity, entitlements_dir, **options):
+        manifest = app / "Contents" / "Resources" / "studio" / "source-manifest.json"
+        self.calls.append(("seal", {"identity": identity, "manifest_exists": manifest.exists(), **options}))
+        seal = app / "Contents" / "_CodeSignature" / "CodeResources"
+        seal.parent.mkdir()
+        seal.write_bytes(b"<plist/>")
+
+    WRITTEN = "python/dlopen-check-output"
+
+    def check_libraries_load(self, app, python, **options):
+        manifest = app / "Contents" / "Resources" / "studio" / "source-manifest.json"
+        self.calls.append(("dlopen", {"python": python, "manifest_exists": manifest.exists(), **options}))
+        # Stands in for anything the staged interpreter could write while it
+        # runs; the recorded runtime digests must include it.
+        (app / "Contents" / "Resources" / "runtime" / self.WRITTEN).write_text("written by the check\n")
+        return {"dlopen_checked": 2, "load_order_retried": ["Contents/Resources/runtime/python/lib/libdemo.dylib"]}
+
+    def verify_signatures(self, app, entitlements_dir, **options):
+        self.calls.append(("verify", options))
+        return {"verified": True}
 
 
 class ReleasePackageTests(unittest.TestCase):
@@ -136,15 +242,35 @@ class ReleasePackageTests(unittest.TestCase):
         self.uv = Path(self.temporary.name) / "uv"
         self.uv.write_bytes(ARM64_MACHO + b"uv-binary")
         self.uv.chmod(0o755)
+        launcher_dir = self.root / build_app.LAUNCHER_BUILDER.parent
+        launcher_dir.mkdir(parents=True)
+        for name in ("build_launcher.py", "launcher.c"):
+            source = REPO_ROOT / build_app.LAUNCHER_BUILDER.parent / name
+            if source.is_file():
+                shutil.copyfile(source, launcher_dir / name)
+            else:  # the recipe is only exercised by the real-compile test
+                (launcher_dir / name).write_text("")
+        shutil.copytree(REPO_ROOT / build_app.ENTITLEMENTS_DIR, self.root / build_app.ENTITLEMENTS_DIR)
+        (self.root / build_app.APP_ICON).write_bytes(b"icns\0\0\0\x10fake-icon")
+        self.signing = FakeSigning()
         for patcher in (
             patch.object(build_app, "ROOT", self.root),
             patch.object(build_app, "stage_runtime", side_effect=fake_stage_runtime),
             patch.object(build_app, "command_output", side_effect=fake_command_output),
+            patch.object(build_app, "compile_launcher", side_effect=fake_compile_launcher),
+            patch.object(macos_signing, "sign_bundle", side_effect=self.signing.sign_bundle),
+            patch.object(macos_signing, "seal_bundle", side_effect=self.signing.seal_bundle),
+            patch.object(macos_signing, "verify_signatures", side_effect=self.signing.verify_signatures),
+            patch.object(macos_signing, "check_libraries_load", side_effect=self.signing.check_libraries_load),
+            patch.object(build_app, "source_git_state", return_value={"head": "a" * 40, "dirty": True}),
+            patch.object(build_app, "resolve_runtime", side_effect=lambda config_path, environ: SimpleNamespace(
+                runtime_root=Path(os.path.realpath(config_path.parents[2] / "runtime"))
+            )),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def build(self, destination: Path) -> Path:
+    def build(self, destination: Path, **options) -> Path:
         return build_app.build(
             destination,
             {"SEEKNAL_WEBFRAME": str(self.webframe)},
@@ -152,6 +278,7 @@ class ReleasePackageTests(unittest.TestCase):
             architecture="arm64",
             python_build=self.python_build,
             uv=self.uv,
+            **options,
         )
 
     def preflight(self, **overrides) -> dict:
@@ -169,18 +296,32 @@ class ReleasePackageTests(unittest.TestCase):
         )
 
     def test_bundle_is_complete_versioned_and_carries_relocatable_runtime(self) -> None:
+        require_launcher(self)
         destination = Path(self.temporary.name) / "out" / "Studio Candidate.app"
-        self.assertEqual(destination, self.build(destination))
+        # The real recipe, from the copy under the fake checkout.
+        with patch.object(build_app, "compile_launcher", side_effect=REAL_COMPILE_LAUNCHER):
+            self.assertEqual(destination, self.build(destination))
         resources = destination / "Contents" / "Resources" / "studio"
         manifest = json.loads((resources / "source-manifest.json").read_text())
         plist = plistlib.loads((destination / "Contents" / "Info.plist").read_bytes())
 
+        self.assertEqual(INFO_PLIST_KEYS, set(plist))
+        self.assertNotIn("NSHumanReadableCopyright", plist)
         self.assertEqual("1.0.0", plist["CFBundleShortVersionString"])
         self.assertEqual("1.0.0", plist["CFBundleVersion"])
-        self.assertEqual("26.2", plist["LSMinimumSystemVersion"])
-        self.assertEqual("dev.seeknal.studio.local", plist["CFBundleIdentifier"])
+        self.assertEqual("15.0", plist["LSMinimumSystemVersion"])
+        self.assertEqual("dev.seeknal.studio.unsigned", plist["CFBundleIdentifier"])
+        self.assertEqual("Seeknal Studio", plist["CFBundleExecutable"])
+        self.assertEqual("AppIcon", plist["CFBundleIconFile"])
+        self.assertEqual("public.app-category.developer-tools", plist["LSApplicationCategoryType"])
+        for key in INFO_PLIST_KEYS:
+            if key.endswith("UsageDescription"):
+                self.assertTrue(plist[key].startswith("Seeknal Studio "), key)
         self.assertEqual(2, manifest["schema_version"])
-        self.assertEqual("unsigned-bundled-runtime", manifest["distribution"])
+        self.assertEqual("dev.seeknal.studio.unsigned", manifest["bundle_id"])
+        self.assertEqual("unsigned-adhoc-bundled-runtime", manifest["distribution"])
+        self.assertEqual("macOS 15.0+", manifest["platform"])
+        self.assertRegex(manifest["verified_on"], r"^macOS \d+\.\d+")
         self.assertEqual("arm64", manifest["architecture"])
         self.assertEqual("2.14.0", manifest["seeknal_version"])
         self.assertTrue(manifest["runtime_provenance"].startswith("bundled:"))
@@ -192,8 +333,14 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual((self.root / name).read_bytes(), (resources / name).read_bytes())
         self.assertEqual(
             hashlib.sha256(self.webframe.read_bytes()).hexdigest(),
-            manifest["webframe_sha256"],
+            manifest["webframe_input_sha256"],
         )
+        packaged_webframe = resources / "bin" / "webframe"
+        self.assertEqual(self.webframe.read_bytes() + FakeSigning.MARKER, packaged_webframe.read_bytes())
+        self.assertEqual(build_app.sha256(packaged_webframe), manifest["webframe_packaged_sha256"])
+        icon = destination / "Contents" / "Resources" / "AppIcon.icns"
+        self.assertEqual((self.root / build_app.APP_ICON).read_bytes(), icon.read_bytes())
+        self.assertEqual(build_app.sha256(icon), manifest["icon_sha256"])
         config = resources / ".runtime" / "runtime-config.json"
         self.assertEqual(build_app.sha256(config), manifest["runtime_config_sha256"])
         runtime = manifest["runtime"]
@@ -202,11 +349,57 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(build_app.PYTHON_VERSION, runtime["python_version"])
         self.assertEqual({"os", "arch"}, set(runtime["build_host"]))
         self.assertEqual(build_app.sha256(resources / build_app.LOCK_NAME), runtime["lock_sha256"])
+        # Digests describe the signed bytes, not what stage_runtime produced.
+        runtime_root = destination / "Contents" / "Resources" / "runtime"
+        python = runtime_root / "python" / "bin" / "python3.11"
+        self.assertTrue(python.read_bytes().endswith(FakeSigning.MARKER))
+        self.assertEqual(build_app.sha256(python), runtime["python_sha256"])
+        self.assertEqual(build_app.sha256(runtime_root / "tools" / "uv"), runtime["uv_sha256"])
+        self.assertEqual(
+            list(build_app.tree_sha256(runtime_root)), [runtime["tree_sha256"], runtime["file_count"]]
+        )
+
+        signing = manifest["signing"]
+        self.assertEqual("ad-hoc", signing["identity"])
+        self.assertTrue(signing["hardened_runtime"])
+        self.assertFalse(signing["timestamp"])
+        self.assertEqual(3, signing["signed_files"])
+        self.assertEqual(
+            {"launcher.plist", "python.plist", "uv.plist", "webframe.plist"}, set(signing["entitlements"])
+        )
+        self.assertEqual(
+            {"dlopen_checked": 2, "load_order_retried": ["Contents/Resources/runtime/python/lib/libdemo.dylib"]},
+            signing["dlopen"],
+        )
+        self.assertEqual({"head": "a" * 40, "dirty": True}, manifest["git"])
+        # Nested code is signed and its libraries loaded before the manifest is
+        # written (so the load-order retries are in it), the seal after.
+        self.assertEqual(["sign", "dlopen", "seal", "verify"], [name for name, _ in self.signing.calls])
+        sign, dlopen, seal, verify = (options for _, options in self.signing.calls)
+        self.assertEqual((False, False), (sign["manifest_exists"], sign["seal"]))
+        self.assertFalse(dlopen["manifest_exists"])
+        self.assertTrue(seal["manifest_exists"])
+        self.assertEqual(("-", "dev.seeknal.studio.unsigned"), (seal["identity"], seal["bundle_id"]))
+        loaded_python = Path(dlopen["python"])
+        self.assertEqual(
+            "Contents/Resources/runtime/python/bin/python3.11",
+            loaded_python.relative_to(loaded_python.parents[5]).as_posix(),
+        )
+        self.assertIsNone(verify["python"])
+        # The runtime digests come after the library check and before the seal:
+        # they cover what the check wrote, and the sealed tree matches them.
+        self.assertTrue((runtime_root / FakeSigning.WRITTEN).is_file())
+        self.assertEqual(
+            list(build_app.tree_sha256(runtime_root)), [runtime["tree_sha256"], runtime["file_count"]]
+        )
+        self.assertTrue((destination / "Contents" / "_CodeSignature" / "CodeResources").is_file())
 
         launcher = destination / "Contents" / "MacOS" / "Seeknal Studio"
-        self.assertEqual(build_app.LAUNCHER, launcher.read_text())
-        self.assertIn("PYTHONDONTWRITEBYTECODE=1", launcher.read_text())
+        self.assertEqual(macos_signing.MH_EXECUTE, macos_signing.macho_filetype(launcher))
+        self.assertEqual([(15, 0, 0)], build_app.macho_minos(launcher))
+        self.assertEqual(build_app.sha256(launcher), manifest["launcher"]["compiled_sha256"])
         self.assertTrue(os.access(launcher, os.X_OK))
+        self.assertEqual("15.0", manifest["bundle_max_macho_minos"])
         tools = destination / "Contents" / "Resources" / "runtime" / "tools"
         self.assertEqual({"uv", "seeknal"}, {path.name for path in tools.iterdir()})
 
@@ -215,15 +408,8 @@ class ReleasePackageTests(unittest.TestCase):
         self.build(destination)
         contents = destination / "Contents"
         resources = contents / "Resources" / "studio"
-        launcher = (contents / "MacOS" / "Seeknal Studio").read_text()
-        self.assertIn(
-            'exec "$CONTENTS/Resources/runtime/python/bin/python3.11" -E -s -B '
-            '"$CONTENTS/Resources/studio/launch.py" "$@"',
-            launcher,
-        )
-        self.assertIn("unset PYTHONHOME PYTHONPATH", launcher)
-        self.assertIn('SELF="$(/bin/realpath -- "$0")" || exit 1', launcher)
-        self.assertIn('CONTENTS="${SELF%/*}"\nCONTENTS="${CONTENTS%/*}"\n', launcher)
+        # The compiled launcher may carry bytes that are not text.
+        launcher = (contents / "MacOS" / "Seeknal Studio").read_bytes().decode("latin-1")
         owned = {
             "launcher": launcher,
             "config": (resources / ".runtime" / "runtime-config.json").read_text(),
@@ -336,6 +522,9 @@ class ReleasePackageTests(unittest.TestCase):
             (self.python_build / "bin" / "python3.11", "requires a real file"),
             (self.uv, "uv executable is missing"),
             (self.webframe, "Webframe executable is missing"),
+            (self.root / build_app.APP_ICON, "app icon is missing: packaging/macos/AppIcon.icns"),
+            (self.root / build_app.LAUNCHER_BUILDER.parent / "launcher.c", "launcher source is missing"),
+            (self.root / build_app.ENTITLEMENTS_DIR / "python.plist", "entitlements file is missing"),
         )
         for index, (missing, message) in enumerate(cases):
             original = missing.read_bytes()
@@ -348,6 +537,122 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertFalse(destination.exists())
             missing.write_bytes(original)
             missing.chmod(mode)
+
+    def test_placeholder_bundle_id_refuses_a_real_signing_identity_before_staging(self) -> None:
+        for bundle_id in (build_app.PLACEHOLDER_BUNDLE_ID, "dev.seeknal.studio.local", "com.example.placeholder"):
+            destination = Path(self.temporary.name) / "release" / "Studio.app"
+            with self.subTest(bundle_id=bundle_id):
+                with self.assertRaisesRegex(build_app.BuildError, "refusing to sign with placeholder bundle id"):
+                    self.build(destination, bundle_id=bundle_id, sign_identity=DEVELOPER_ID)
+                self.assertFalse(destination.parent.exists())
+        self.assertEqual([], list(Path(self.temporary.name).rglob(".*.build-*")))
+        self.assertEqual([], self.signing.calls)
+        # The guard lives in macos_signing too, so a direct call cannot skip it.
+        with self.assertRaisesRegex(macos_signing.SigningError, "placeholder bundle id"):
+            macos_signing.check_release_identity(build_app.PLACEHOLDER_BUNDLE_ID, DEVELOPER_ID)
+        # A release id may be signed for real; ad-hoc and unsigned need no release id.
+        build_app.check_release_identity("com.example.studio", DEVELOPER_ID)
+        for identity in ("-", None):
+            build_app.check_release_identity(build_app.PLACEHOLDER_BUNDLE_ID, identity)
+
+    def test_invalid_bundle_ids_are_rejected_for_every_identity(self) -> None:
+        for bundle_id in ("foo", "a..b", ".dev.seeknal", "dev.seeknal.", "dev seeknal.studio", "dev/seeknal.x"):
+            for identity in ("-", None, DEVELOPER_ID):
+                with self.subTest(bundle_id=bundle_id, identity=identity):
+                    with self.assertRaisesRegex(build_app.BuildError, "not a reverse-DNS identifier"):
+                        build_app.check_release_identity(bundle_id, identity)
+        with self.assertRaisesRegex(build_app.BuildError, "not a reverse-DNS identifier"):
+            self.build(Path(self.temporary.name) / "bad-id.app", bundle_id="foo")
+
+    def test_unsigned_debug_build_records_no_signing_and_skips_codesign(self) -> None:
+        destination = Path(self.temporary.name) / "unsigned.app"
+        self.build(destination, sign_identity=None)
+        manifest = json.loads(
+            (destination / "Contents" / "Resources" / "studio" / "source-manifest.json").read_text()
+        )
+        self.assertEqual("unsigned-bundled-runtime", manifest["distribution"])
+        self.assertEqual(
+            {"identity": "none", "hardened_runtime": False, "timestamp": False, "signed_files": 0,
+             "entitlements": {}, "dlopen": {}},
+            manifest["signing"],
+        )
+        self.assertEqual([], self.signing.calls)
+        self.assertFalse((destination / "Contents" / "_CodeSignature").exists())
+
+    def test_no_hardened_runtime_is_passed_through_and_recorded(self) -> None:
+        destination = Path(self.temporary.name) / "soft.app"
+        self.build(destination, hardened_runtime=False)
+        manifest = json.loads(
+            (destination / "Contents" / "Resources" / "studio" / "source-manifest.json").read_text()
+        )
+        self.assertFalse(manifest["signing"]["hardened_runtime"])
+        self.assertEqual(
+            [False] * 3, [options["hardened_runtime"] for name, options in self.signing.calls if name != "dlopen"]
+        )
+
+    def test_webframe_or_launcher_above_the_minimum_system_fails_the_build(self) -> None:
+        self.webframe.write_bytes(macho_with_minos((26, 0, 0)))
+        destination = Path(self.temporary.name) / "new-webframe.app"
+        with self.assertRaisesRegex(build_app.BuildError, "macOS 26.0, above LSMinimumSystemVersion 15.0"):
+            self.build(destination)
+        self.assertFalse(destination.exists())
+        self.webframe.write_bytes(ARM64_MACHO + b"webframe-binary")
+
+        def new_launcher(output, *, workdir):
+            output.write_bytes(macho_with_minos((15, 4, 0)))
+            return {"compiled_sha256": build_app.sha256(output)}
+
+        with patch.object(build_app, "compile_launcher", side_effect=new_launcher):
+            with self.assertRaisesRegex(build_app.BuildError, "macOS 15.4, above LSMinimumSystemVersion"):
+                self.build(Path(self.temporary.name) / "new-launcher.app")
+        self.assertEqual([], list(Path(self.temporary.name).glob(".*.app.build-*")))
+
+    def test_a_library_that_fails_to_load_fails_the_build_before_the_manifest(self) -> None:
+        destination = Path(self.temporary.name) / "unloadable" / "Studio.app"
+        failure = macos_signing.SigningError("1 signed libraries failed to load: libfoo.dylib: rejected")
+        with patch.object(macos_signing, "check_libraries_load", side_effect=failure):
+            with self.assertRaisesRegex(build_app.BuildError, "failed to load: libfoo.dylib"):
+                self.build(destination)
+        self.assertEqual(["sign"], [name for name, _ in self.signing.calls])
+        self.assertFalse(destination.exists())
+
+    def test_git_state_is_read_from_the_checkout_or_absent(self) -> None:
+        with patch.object(build_app, "command_output", side_effect=REAL_COMMAND_OUTPUT):
+            state = REAL_SOURCE_GIT_STATE(REPO_ROOT)
+            # The fake checkout of these tests is no git repository.
+            outside = REAL_SOURCE_GIT_STATE(self.root)
+        self.assertIsNotNone(state)
+        self.assertRegex(state["head"], r"^[0-9a-f]{40}$")
+        self.assertIsInstance(state["dirty"], bool)
+        self.assertIsNone(outside)
+
+    def test_every_identity_kind_has_a_distribution_name(self) -> None:
+        for identity in (None, "-", DEVELOPER_ID, "Apple Development: Jane (X)", "Apple Distribution: Co (Y)", "Co"):
+            with self.subTest(identity=identity):
+                self.assertIn(macos_signing.identity_kind(identity), build_app.DISTRIBUTIONS)
+
+    def test_signing_failure_is_atomic_and_removes_staging_directory(self) -> None:
+        destination = Path(self.temporary.name) / "atomic-signing" / "Studio.app"
+        failure = macos_signing.SigningError("codesign failed for libfoo.dylib: rejected")
+        with patch.object(macos_signing, "verify_signatures", side_effect=failure):
+            with self.assertRaisesRegex(build_app.BuildError, "codesign failed for libfoo.dylib"):
+                self.build(destination)
+        self.assertFalse(destination.exists())
+        self.assertEqual([], list(destination.parent.glob(".Studio.app.build-*")))
+
+    def test_cli_defaults_to_ad_hoc_placeholder_and_rejects_developer_id_without_release_id(self) -> None:
+        args = build_app.parse_args([])
+        self.assertEqual(
+            (build_app.PLACEHOLDER_BUNDLE_ID, "-", None, False),
+            (args.bundle_id, args.sign_identity, args.entitlements_dir, args.no_hardened_runtime),
+        )
+        self.assertIsNone(build_app.parse_args(["--sign-identity", "none"]).sign_identity)
+        released = build_app.parse_args(["--sign-identity", DEVELOPER_ID, "--bundle-id", "com.example.studio"])
+        self.assertEqual(DEVELOPER_ID, released.sign_identity)
+        with patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as raised:
+                build_app.parse_args(["--sign-identity", DEVELOPER_ID])
+        self.assertEqual(2, raised.exception.code)
 
     def test_copy_failure_is_atomic_and_removes_staging_directory(self) -> None:
         destination = Path(self.temporary.name) / "atomic" / "Studio.app"
@@ -583,8 +888,6 @@ class RuntimeStagingHelperTests(unittest.TestCase):
                 self.assertIn(unset if label == "shim" else unset.replace("unset", "unset'"), text)
         self.assertIn(" -s -B -P -c ", build_app.SEEKNAL_SHIM)
         self.assertEqual(1, build_app.SEEKNAL_SHIM.count("|| exit 1"))
-        self.assertEqual(1, build_app.LAUNCHER.count("|| exit 1"))
-        self.assertIn(" -E -s -B ", build_app.LAUNCHER)
 
         runtime = self.root / "runtime"
         python = runtime / "python" / "bin" / "python3.11"
@@ -627,7 +930,7 @@ class RuntimeStagingHelperTests(unittest.TestCase):
         (bin_dir / "python3.11").write_text("#!/bin/sh\n/usr/bin/env\n")
         launcher = contents / "MacOS" / "Seeknal Studio"
         launcher.parent.mkdir()
-        launcher.write_text(build_app.LAUNCHER)
+        shutil.copyfile(require_launcher(self), launcher)
         shim = contents / "Resources" / "runtime" / "tools" / "seeknal"
         shim.parent.mkdir()
         shim.write_text(build_app.SEEKNAL_SHIM)
@@ -642,6 +945,15 @@ class RuntimeStagingHelperTests(unittest.TestCase):
             "PYTHONWARNINGS": "error::elsewhere.Warning",
             "PYTHONPYCACHEPREFIX": "/elsewhere/pycache",
             "VIRTUAL_ENV": "/elsewhere/venv",
+            # Native-code selectors: by name in every script, DYLD_* by prefix
+            # in the launcher (macOS purges them for /bin/sh in the scripts).
+            "LD_LIBRARY_PATH": "/elsewhere/lib",
+            "OPENSSL_CONF": "/elsewhere/openssl.cnf",
+            "OPENSSL_MODULES": "/elsewhere/ossl-modules",
+            "OPENSSL_ENGINES": "/elsewhere/engines",
+            "SSLKEYLOGFILE": "/elsewhere/keys.log",
+            "DYLD_LIBRARY_PATH": "/elsewhere/lib",
+            "DYLD_FALLBACK_LIBRARY_PATH": "/elsewhere/lib",
         }
         selection = {
             "SEEKNAL_RUNTIME_PYTHON": "/usr/bin/python3",
@@ -665,7 +977,7 @@ class RuntimeStagingHelperTests(unittest.TestCase):
                 self.assertEqual("1", child["PYTHONUNBUFFERED"])
                 if script == launcher:
                     self.assertEqual([], sorted(set(selection) & set(child)))
-        for text in (build_app.LAUNCHER, build_app.SEEKNAL_SHIM, build_app.SCRIPT_TRAMPOLINE):
+        for text in (build_app.SEEKNAL_SHIM, build_app.SCRIPT_TRAMPOLINE):
             self.assertNotIn("dirname", text)
 
     def test_launcher_shim_and_trampoline_ignore_exported_functions_and_shell_options(self) -> None:
@@ -679,12 +991,14 @@ class RuntimeStagingHelperTests(unittest.TestCase):
             "foreign-launcher": foreign / "Resources" / "runtime" / "python" / "bin" / "python3.11",
             "foreign-runtime": foreign / "python" / "bin" / "python3.11",
         }
+        # The interpreters are -p scripts so only a shell in front of them (a
+        # launcher or shim) could honour SHELLOPTS; the compiled launcher has none.
         for label, interpreter in interpreters.items():
             interpreter.parent.mkdir(parents=True, exist_ok=True)
-            interpreter.write_text(f'#!/bin/sh\nprintf "%s\\n" {label} "$@"\n')
+            interpreter.write_text(f'#!/bin/sh -p\nprintf "%s\\n" {label} "$@"\n')
         launcher = contents / "MacOS" / "Seeknal Studio"
         launcher.parent.mkdir()
-        launcher.write_text(build_app.LAUNCHER)
+        shutil.copyfile(require_launcher(self), launcher)
         shim = contents / "Resources" / "runtime" / "tools" / "seeknal"
         shim.parent.mkdir()
         shim.write_text(build_app.SEEKNAL_SHIM)
@@ -748,12 +1062,47 @@ class RuntimeStagingHelperTests(unittest.TestCase):
         self.assertEqual("26.3", build_app.version_text((26, 3, 0)))
 
     def test_minimum_system_check_fails_above_ls_minimum_system_version(self) -> None:
-        for version in ((11, 0, 0), (15, 0, 0), (26, 2, 0)):
+        for version in ((11, 0, 0), (15, 0, 0)):
             build_app.check_minimum_system(version)
-        for version in ((26, 2, 1), (26, 3, 0), (27, 0, 0)):
+        for version in ((15, 0, 1), (15, 4, 0), (26, 2, 0)):
             with self.subTest(version=version):
-                with self.assertRaisesRegex(build_app.BuildError, "above LSMinimumSystemVersion 26.2"):
+                with self.assertRaisesRegex(build_app.BuildError, "above LSMinimumSystemVersion 15.0"):
                     build_app.check_minimum_system(version)
+
+    def test_compiled_launcher_execs_bundled_python_with_exact_argv(self) -> None:
+        compiled = require_launcher(self)
+        contents = self.root / "Seeknal Studio.app" / "Contents"
+        python = contents / "Resources" / "runtime" / "python" / "bin" / "python3.11"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        python.chmod(0o755)
+        launcher = contents / "MacOS" / "Seeknal Studio"
+        launcher.parent.mkdir()
+        shutil.copyfile(compiled, launcher)
+        launcher.chmod(0o755)
+        linked = self.root / "elsewhere" / "Seeknal Studio"
+        linked.parent.mkdir()
+        linked.symlink_to(launcher)
+        real_contents = Path(os.path.realpath(contents))
+        for entry in (launcher, linked):
+            with self.subTest(entry=str(entry.parent.name)):
+                completed = subprocess.run(
+                    [str(entry), "a", "b c", "d'e"],
+                    cwd=self.root,
+                    env={"PATH": str(self.root / "no-tools")},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    ["-E", "-s", "-B", f"{real_contents}/Resources/studio/launch.py", "a", "b c", "d'e"],
+                    completed.stdout.splitlines(),
+                )
+        python.unlink()
+        completed = subprocess.run([str(launcher)], capture_output=True, text=True, env={})
+        self.assertNotEqual(0, completed.returncode)
+        self.assertEqual("", completed.stdout)
+        self.assertIn("cannot start the bundled Python", completed.stderr)
 
     def test_written_runtime_config_is_relative_schema_two(self) -> None:
         config = self.root / "studio" / ".runtime" / "runtime-config.json"

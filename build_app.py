@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from email.parser import HeaderParser
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ import sys
 import tempfile
 from typing import BinaryIO, Mapping, cast
 
+import macos_signing
+from macos_signing import AD_HOC_IDENTITY, PLACEHOLDER_BUNDLE_ID, SigningError
 from runtime_resolver import (
     BUNDLED_SCHEMA_VERSION,
     LOCK,
@@ -37,16 +40,31 @@ from runtime_resolver import (
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DESTINATION = ROOT / "dist" / "Seeknal Studio.app"
 VERSION = "1.0.0"
-MINIMUM_SYSTEM_VERSION = "26.2"
+# Declared, not tested: the manifest's verified_on names the build machine's macOS.
+MINIMUM_SYSTEM_VERSION = "15.0"
 PYTHON_VERSION = "3.11.11"
 PYTHON_BUILD_NAME = f"cpython-{PYTHON_VERSION}-macos-aarch64-none"
 LOCK_NAME = LOCK.name
 BUILD_PATH = "/usr/bin:/bin"
+GIT = "/usr/bin/git"
 # python-build-standalone's own placeholder prefix; uv rewrites it to its
 # install directory, which must not ship inside the bundle.
 STANDALONE_PREFIX = "/install"
 LIBPYTHON_ID = "@executable_path/../lib/libpython3.11.dylib"
 BYTECODE_MODE = "unchecked-hash"
+# Packaging inputs, relative to ROOT: the C launcher's build recipe (beside
+# launcher.c), the committed placeholder icon and the per-role entitlements.
+LAUNCHER_BUILDER = Path("packaging/macos/launcher/build_launcher.py")
+APP_ICON = Path("packaging/macos/AppIcon.icns")
+ENTITLEMENTS_DIR = Path("packaging/macos/entitlements")
+DISTRIBUTIONS = {
+    "none": "unsigned-bundled-runtime",
+    "ad-hoc": "unsigned-adhoc-bundled-runtime",
+    "developer-id": "developer-id-bundled-runtime",
+    "apple-development": "development-signed-bundled-runtime",
+    "apple-distribution": "distribution-signed-bundled-runtime",
+    "other": "identity-signed-bundled-runtime",
+}
 SOURCE_FILES = (
     "server.py",
     "engine_bridge.py",
@@ -91,32 +109,36 @@ UNSET_PYTHON_ENV = (
     "PYTHONPLATLIBDIR PYTHONINSPECT PYTHONSAFEPATH PYTHONWARNINGS PYTHONBREAKPOINT "
     "PYTHONPYCACHEPREFIX PYTHONCASEOK __PYVENV_LAUNCHER__ VIRTUAL_ENV"
 )
+# Variables that select native code or what it loads. dyld honours DYLD_* in
+# any child that is neither hardened nor SIP-protected (a wheel's helper
+# executable, a user's tool), LD_LIBRARY_PATH reaches tools that read it, and
+# OpenSSL's variables load another config, provider modules or engines, or
+# write every TLS session key to a file.
+UNSET_NATIVE_ENV = "LD_LIBRARY_PATH OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES SSLKEYLOGFILE"
+UNSET_NATIVE_PREFIXES = ("DYLD_",)
 # The app's runtime is fixed by its bundle; launch.py hands the bundled python
 # to its own service, so no inherited runtime selection is ever needed.
 UNSET_RUNTIME_SELECTION = (
     "SEEKNAL_RUNTIME_PYTHON SEEKNAL_SIGNAL SEEKNAL_STUDIO_RUNTIME_CONFIG SEEKNAL_WEBFRAME"
 )
-# $0 is resolved through /bin/realpath, whose failure stops the script, and the
-# bundle directories are cut from it by parameter expansion alone, so neither
-# an empty directory nor a shadowed cd or pwd can move an exec target. Before
-# each exec the scripts run only special builtins and /bin/realpath. -p stops
-# macOS /bin/sh (bash 3.2) importing exported functions and SHELLOPTS, whose
-# xtrace would run PS4 command substitutions from the caller's environment.
-LAUNCHER = f"""#!/bin/sh -p
-SELF="$(/bin/realpath -- "$0")" || exit 1
-CONTENTS="${{SELF%/*}}"
-CONTENTS="${{CONTENTS%/*}}"
-unset {UNSET_PYTHON_ENV} {UNSET_RUNTIME_SELECTION}
-export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
-exec "$CONTENTS/Resources/runtime/python/bin/python3.11" -E -s -B "$CONTENTS/Resources/studio/launch.py" "$@"
-"""
-# The launcher's -E drops PYTHONDONTWRITEBYTECODE, hence -B. The shim and
-# console scripts keep the environment (PYTHONUNBUFFERED keeps job logs
-# streaming) and unset only the variables that select other code. -P keeps
-# the caller's working directory (usually a project with its own modules) off
-# sys.path, exactly like an installed console script.
+# Contents/MacOS holds the compiled launcher (packaging/macos/launcher), whose
+# launcher_env.h is generated from the lists above: UNSET_PYTHON_ENV,
+# UNSET_NATIVE_ENV and UNSET_RUNTIME_SELECTION by name, UNSET_NATIVE_PREFIXES
+# by prefix. The shim and console scripts unset the first two by name; a shell
+# cannot unset by prefix and need not: macOS purges DYLD_* whenever it
+# executes the SIP-protected /bin/sh, so no shim child ever sees them.
+# The shim and console scripts stay shell: $0 is resolved through
+# /bin/realpath, whose failure stops the script, and the runtime directories
+# are cut from it by parameter expansion alone, so neither an empty directory
+# nor a shadowed cd or pwd can move an exec target. Before each exec the scripts run only special builtins
+# and /bin/realpath. -p stops macOS /bin/sh (bash 3.2) importing exported
+# functions and SHELLOPTS, whose xtrace would run PS4 command substitutions
+# from the caller's environment. They keep the environment (PYTHONUNBUFFERED
+# keeps job logs streaming) and unset only the variables that select other
+# code. -P keeps the caller's working directory (usually a project with its
+# own modules) off sys.path, exactly like an installed console script.
 SEEKNAL_SHIM = f"""#!/bin/sh -p
-unset {UNSET_PYTHON_ENV}
+unset {UNSET_PYTHON_ENV} {UNSET_NATIVE_ENV}
 SELF="$(/bin/realpath -- "$0")" || exit 1
 RUNTIME="${{SELF%/*}}"
 RUNTIME="${{RUNTIME%/*}}"
@@ -125,7 +147,7 @@ exec "$RUNTIME/python/bin/python3.11" -s -B -P -c 'import sys; from seeknal.cli.
 # A sh/Python polyglot: console scripts find the interpreter beside themselves.
 SCRIPT_TRAMPOLINE = (
     "#!/bin/sh -p\n"
-    f"'''unset' {UNSET_PYTHON_ENV}; "
+    f"'''unset' {UNSET_PYTHON_ENV} {UNSET_NATIVE_ENV}; "
     "SELF=\"$(/bin/realpath -- \"$0\")\" || exit 1; "
     "exec \"${SELF%/*}/python3.11\" -s -B \"$0\" \"$@\"\n"
     "' '''\n"
@@ -236,6 +258,41 @@ def check_python_build(python_build: Path) -> Path:
     return python
 
 
+def check_release_identity(bundle_id: str, sign_identity: str | None) -> None:
+    """Allow only ad-hoc signing (or none) while the bundle id is the placeholder."""
+    try:
+        macos_signing.check_release_identity(bundle_id, sign_identity)
+    except SigningError as error:
+        raise BuildError(str(error)) from error
+
+
+def check_packaging_inputs(entitlements_dir: Path, sign_identity: str | None) -> dict[str, Path]:
+    """Require the launcher recipe, the clang it needs, the icon and the entitlements."""
+    launcher_builder = ROOT / LAUNCHER_BUILDER
+    for required in (launcher_builder, launcher_builder.parent / "launcher.c"):
+        if required.is_symlink() or not required.is_file():
+            raise BuildError(f"launcher source is missing: {required.relative_to(ROOT)}")
+    try:
+        command_output(["/usr/bin/xcrun", "--sdk", "macosx", "--find", "clang"], {"PATH": BUILD_PATH})
+    except BuildError as error:
+        raise BuildError(f"the Command Line Tools clang is required for the launcher: {error}") from error
+    icon = ROOT / APP_ICON
+    if icon.is_symlink() or not icon.is_file():
+        raise BuildError(
+            f"app icon is missing: {APP_ICON} "
+            "(generate it with packaging/macos/icon/make_placeholder_icon.py)"
+        )
+    with icon.open("rb") as source:
+        if source.read(4) != b"icns":
+            raise BuildError(f"app icon is not an .icns file: {APP_ICON}")
+    if sign_identity is not None:
+        try:
+            macos_signing.load_entitlements(entitlements_dir)
+        except SigningError as error:
+            raise BuildError(str(error)) from error
+    return {"launcher_builder": launcher_builder, "icon": icon, "entitlements_dir": entitlements_dir}
+
+
 def preflight(
     destination: Path,
     environment: Mapping[str, str],
@@ -244,6 +301,9 @@ def preflight(
     architecture: str | None = None,
     python_build: Path | None = None,
     uv: Path | None = None,
+    bundle_id: str = PLACEHOLDER_BUNDLE_ID,
+    sign_identity: str | None = AD_HOC_IDENTITY,
+    entitlements_dir: Path | None = None,
 ) -> dict[str, object]:
     system = sys.platform if system is None else system
     architecture = platform.machine() if architecture is None else architecture
@@ -251,6 +311,7 @@ def preflight(
         raise BuildError("Seeknal Studio v1 packaging supports macOS only")
     if architecture != "arm64":
         raise BuildError("Seeknal Studio v1 packaging supports arm64 only")
+    check_release_identity(bundle_id, sign_identity)
     if destination.exists() or destination.is_symlink():
         raise BuildError(f"{destination} already exists; choose another --output path")
     unsafe = sorted({repr(character) for character in UNSAFE_PATH_CHARACTERS if character in str(destination)})
@@ -325,8 +386,13 @@ def preflight(
         raise BuildError(f"Webframe is not executable: {webframe}")
     if not is_arm64_macho(webframe):
         raise BuildError(f"Webframe is not a thin arm64 Mach-O executable: {webframe}")
+    packaging = check_packaging_inputs(
+        output_path(entitlements_dir) if entitlements_dir else ROOT / ENTITLEMENTS_DIR,
+        sign_identity,
+    )
 
     return {
+        **packaging,
         "python_build": python_build,
         "python_version": python_version,
         "uv": uv,
@@ -662,6 +728,7 @@ def stage_runtime(
     if runtime.runtime_root != staging_runtime:
         raise BuildError(f"staged runtime resolved to another root: {runtime.runtime_root}")
 
+    # build() repeats this over the whole bundle; failing here saves the rest.
     minos, macho_count = max_macho_minos(staging_runtime)
     check_minimum_system(minos)
     # The resolver proved the <bundle>/Contents/Resources/runtime layout, and
@@ -682,24 +749,86 @@ def stage_runtime(
     if leaked:
         raise BuildError(f"bundled runtime files embed a build or home path: {leaked[:10]}")
 
-    tree_digest, file_count = tree_sha256(staging_runtime)
+    # Byte digests (runtime_digests) wait until build() has signed the tree.
     return runtime, {
         "kind": "bundled",
         "python_build": python_build.name,
-        "python_sha256": sha256(python),
-        "libpython_sha256": sha256(python_root / "lib" / "libpython3.11.dylib"),
         "lock_sha256": lock_sha256,
         "distributions_sha256": identity.distributions_sha256,
         "distribution_count": identity.distribution_count,
         "seeknal_version": runtime.dist_version,
-        "uv_sha256": sha256(tools / "uv"),
-        "tree_sha256": tree_digest,
-        "file_count": file_count,
         "max_macho_minos": version_text(minos),
         "macho_file_count": macho_count,
         "bytecode": BYTECODE_MODE,
         "rewritten_console_scripts": len(rewritten),
     }
+
+
+def runtime_digests(staging_runtime: Path) -> dict[str, object]:
+    """Digests of the staged runtime as shipped, so taken after signing."""
+    python_root = staging_runtime / "python"
+    tree_digest, file_count = tree_sha256(staging_runtime)
+    return {
+        "python_sha256": sha256(python_root / "bin" / "python3.11"),
+        "libpython_sha256": sha256(python_root / "lib" / "libpython3.11.dylib"),
+        "uv_sha256": sha256(staging_runtime / "tools" / "uv"),
+        "tree_sha256": tree_digest,
+        "file_count": file_count,
+    }
+
+
+def compile_launcher(output: Path, *, workdir: Path) -> dict[str, object]:
+    """Compile Contents/MacOS's launcher with packaging/macos/launcher's recipe.
+
+    The recipe is loaded by path: the top-level ``packaging`` name belongs to
+    the PyPI distribution. Its header lists exactly UNSET_PYTHON_ENV,
+    UNSET_NATIVE_ENV and UNSET_RUNTIME_SELECTION by name and
+    UNSET_NATIVE_PREFIXES by prefix, and it is written under *workdir*, never
+    the bundle.
+    """
+    path = ROOT / LAUNCHER_BUILDER
+    spec = importlib.util.spec_from_file_location("seeknal_studio_build_launcher", path)
+    if spec is None or spec.loader is None:
+        raise BuildError(f"launcher recipe cannot be loaded: {LAUNCHER_BUILDER}")
+    recipe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(recipe)
+    if recipe.MINIMUM_SYSTEM_VERSION != MINIMUM_SYSTEM_VERSION:
+        raise BuildError(
+            f"launcher recipe targets macOS {recipe.MINIMUM_SYSTEM_VERSION}, "
+            f"not LSMinimumSystemVersion {MINIMUM_SYSTEM_VERSION}"
+        )
+    try:
+        facts = recipe.compile_launcher(
+            output, UNSET_PYTHON_ENV, UNSET_NATIVE_ENV, UNSET_RUNTIME_SELECTION,
+            workdir=workdir, prefixes=UNSET_NATIVE_PREFIXES,
+        )
+    except recipe.LauncherBuildError as error:
+        raise BuildError(f"launcher build failed: {error}") from error
+    # Sealing the bundle re-signs the main executable, binding Info.plist and
+    # CodeResources into it, so only the compiler's output can be recorded:
+    # compiled_sha256 is the pre-signing binary, unlike the runtime digests.
+    facts["compiled_sha256"] = facts.pop("sha256")
+    return facts
+
+
+def source_git_state(root: Path | None = None) -> dict[str, object] | None:
+    """The checkout's HEAD and whether its tree is dirty, or None outside git.
+
+    build_dmg.py names and labels the disk image from this record, so the
+    image describes the build rather than whatever the checkout holds later.
+    """
+    root = ROOT if root is None else root
+    environment = {"PATH": BUILD_PATH}
+    if os.environ.get("HOME"):
+        environment["HOME"] = os.environ["HOME"]
+    try:
+        head = command_output([GIT, "-C", str(root), "rev-parse", "--verify", "HEAD"], environment)
+        status = command_output([GIT, "-C", str(root), "status", "--porcelain"], environment)
+    except BuildError:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return None
+    return {"head": head, "dirty": bool(status.strip())}
 
 
 def check_minimum_system(minos: tuple[int, int, int]) -> None:
@@ -756,7 +885,16 @@ def build(
     python_build: Path | None = None,
     uv: Path | None = None,
     uv_cache: Path | None = None,
+    bundle_id: str = PLACEHOLDER_BUNDLE_ID,
+    sign_identity: str | None = AD_HOC_IDENTITY,
+    entitlements_dir: Path | None = None,
+    hardened_runtime: bool = True,
 ) -> Path:
+    """Assemble, scan, sign nested code, record digests, seal, verify, then publish.
+
+    *sign_identity* None skips signing entirely (debugging only); the default
+    signs ad-hoc with the hardened runtime and the release entitlements.
+    """
     destination = output_path(destination)
     environment = os.environ if environment is None else environment
     inputs = preflight(
@@ -766,9 +904,14 @@ def build(
         architecture=architecture,
         python_build=python_build,
         uv=uv,
+        bundle_id=bundle_id,
+        sign_identity=sign_identity,
+        entitlements_dir=entitlements_dir,
     )
     webframe = inputs["webframe"]
     assert isinstance(webframe, Path)
+    entitlements = cast(Path, inputs["entitlements_dir"])
+    signing_options = {"bundle_id": bundle_id, "hardened_runtime": hardened_runtime}
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Stage under the symlink-free parent so recorded paths have one spelling.
@@ -798,9 +941,12 @@ def build(
         packaged_webframe = resources / "bin" / "webframe"
         packaged_webframe.parent.mkdir()
         shutil.copy2(webframe, packaged_webframe)
+        packaged_icon = staging / "Contents" / "Resources" / "AppIcon.icns"
+        shutil.copyfile(cast(Path, inputs["icon"]), packaged_icon)
 
+        staging_runtime = staging / "Contents" / "Resources" / "runtime"
         runtime, runtime_manifest = stage_runtime(
-            staging / "Contents" / "Resources" / "runtime",
+            staging_runtime,
             cast(Path, inputs["python_build"]),
             cast(Path, inputs["uv"]),
             resources / LOCK_NAME,
@@ -813,39 +959,108 @@ def build(
         )
         packaged_runtime = resources / ".runtime" / "runtime-config.json"
 
-        executable.write_text(LAUNCHER)
+        with tempfile.TemporaryDirectory(prefix="seeknal-studio-launcher-") as workdir:
+            launcher = compile_launcher(executable, workdir=Path(workdir))
         executable.chmod(0o755)
         with (staging / "Contents" / "Info.plist").open("wb") as output:
             plistlib.dump(
                 {
                     "CFBundleName": "Seeknal Studio",
                     "CFBundleDisplayName": "Seeknal Studio",
-                    "CFBundleIdentifier": "dev.seeknal.studio.local",
+                    "CFBundleIdentifier": bundle_id,
                     "CFBundleExecutable": "Seeknal Studio",
                     "CFBundlePackageType": "APPL",
                     "CFBundleShortVersionString": VERSION,
                     "CFBundleVersion": VERSION,
+                    "CFBundleInfoDictionaryVersion": "6.0",
+                    "CFBundleDevelopmentRegion": "en",
+                    "CFBundleIconFile": "AppIcon",
+                    "LSApplicationCategoryType": "public.app-category.developer-tools",
                     "LSMinimumSystemVersion": MINIMUM_SYSTEM_VERSION,
                     "NSHighResolutionCapable": True,
+                    # Projects the user picks can live in any of these places;
+                    # macOS asks on behalf of the app that started the server.
+                    "NSDocumentsFolderUsageDescription":
+                        "Seeknal Studio opens and saves the projects you choose in Documents.",
+                    "NSDesktopFolderUsageDescription":
+                        "Seeknal Studio opens and saves the projects you choose on the Desktop.",
+                    "NSDownloadsFolderUsageDescription":
+                        "Seeknal Studio opens and saves the projects you choose in Downloads.",
+                    "NSNetworkVolumesUsageDescription":
+                        "Seeknal Studio opens and saves the projects you choose on network volumes.",
+                    "NSRemovableVolumesUsageDescription":
+                        "Seeknal Studio opens and saves the projects you choose on removable volumes.",
+                    # SSH workspaces connect to hosts on the local network.
+                    "NSLocalNetworkUsageDescription":
+                        "Seeknal Studio connects over SSH to the remote workspaces you add.",
                 },
                 output,
             )
 
+        # Every Mach-O, including the launcher and Webframe, honours the
+        # declared minimum, not only the runtime tree.
+        bundle_minos, bundle_macho_count = max_macho_minos(staging)
+        check_minimum_system(bundle_minos)
         host_path_exemptions = scan_bundle_for_host_paths(
             staging, resources / LOCK_NAME, packaged_webframe
         )
+
+        try:
+            signed = (
+                []
+                if sign_identity is None
+                else macos_signing.sign_bundle(
+                    staging, sign_identity, entitlements, **signing_options, seal=False
+                )
+            )
+        except SigningError as error:
+            raise BuildError(str(error)) from error
+        # Every signed library must load in the signed interpreter under the
+        # hardened runtime. Sealing changes none of them, so this runs here and
+        # its load-order retries go into the manifest the seal then covers.
+        loaded: dict[str, object] = {}
+        if sign_identity is not None:
+            try:
+                loaded = macos_signing.check_libraries_load(
+                    staging, staging_runtime / "python" / "bin" / "python3.11"
+                )
+            except SigningError as error:
+                raise BuildError(str(error)) from error
+        # Signing rewrote every nested Mach-O; digests describe the shipped bytes.
+        # Taken after the library check, which runs the staged interpreter, so
+        # they also cover anything that run could have left in the runtime.
+        runtime_manifest.update(runtime_digests(staging_runtime))
+        kind = macos_signing.identity_kind(sign_identity)
         manifest = {
             "schema_version": 2,
             "studio_version": VERSION,
-            "distribution": "unsigned-bundled-runtime",
-            "platform": f"macOS {MINIMUM_SYSTEM_VERSION}",
+            "bundle_id": bundle_id,
+            "git": source_git_state(),
+            "distribution": DISTRIBUTIONS[kind],
+            "platform": f"macOS {MINIMUM_SYSTEM_VERSION}+",
+            "verified_on": f"macOS {platform.mac_ver()[0]}",
             "architecture": inputs["architecture"],
             "seeknal_version": runtime.dist_version,
             "runtime_provenance": runtime.provenance,
             "sources": source_hashes,
             "demo_sources": demo_hashes,
             "runtime_config_sha256": sha256(packaged_runtime),
-            "webframe_sha256": sha256(webframe),
+            "webframe_input_sha256": sha256(webframe),
+            "webframe_packaged_sha256": sha256(packaged_webframe),
+            "icon_sha256": sha256(packaged_icon),
+            "launcher": launcher,
+            "bundle_max_macho_minos": version_text(bundle_minos),
+            "bundle_macho_file_count": bundle_macho_count,
+            "signing": {
+                "identity": kind,
+                "hardened_runtime": sign_identity is not None and hardened_runtime,
+                "timestamp": kind == "developer-id",
+                "signed_files": len(signed),
+                "entitlements": (
+                    {} if sign_identity is None else macos_signing.entitlement_digests(entitlements)
+                ),
+                "dlopen": loaded,
+            },
             "runtime": runtime_manifest,
             "host_path_exemptions": host_path_exemptions,
         }
@@ -854,9 +1069,24 @@ def build(
 
         forbidden = [str(staging), str(ROOT), *home_directories(), "miniconda"]
         for owned in (executable, packaged_runtime, manifest_path):
-            text = owned.read_text()
-            if any(needle in text for needle in forbidden):
+            data = owned.read_bytes()
+            if any(needle.encode() in data for needle in forbidden):
                 raise BuildError(f"{owned.name} embeds a build, checkout or home path")
+
+        if sign_identity is not None:
+            try:
+                macos_signing.seal_bundle(staging, sign_identity, entitlements, **signing_options)
+                # The libraries were already loaded before the manifest was written.
+                macos_signing.verify_signatures(staging, entitlements, **signing_options, python=None)
+            except SigningError as error:
+                raise BuildError(str(error)) from error
+            # The signed interpreter must still start and prove its identity.
+            try:
+                resolved = resolve_runtime(config_path=packaged_runtime, environ={})
+            except RuntimeResolutionError as error:
+                raise BuildError(f"signed runtime failed verification: {error}") from error
+            if resolved.runtime_root != Path(os.path.realpath(staging_runtime)):
+                raise BuildError(f"signed runtime resolved to another root: {resolved.runtime_root}")
         linked = [path for path in staging.rglob("*") if path.is_symlink()]
         if linked:
             raise BuildError(f"bundle must not contain symlinks: {linked[0].relative_to(staging)}")
@@ -886,7 +1116,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="uv cache directory outside the bundle (default: a temporary directory)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--bundle-id",
+        default=PLACEHOLDER_BUNDLE_ID,
+        help=f"CFBundleIdentifier (default: the placeholder {PLACEHOLDER_BUNDLE_ID}, ad-hoc only)",
+    )
+    parser.add_argument(
+        "--sign-identity",
+        default=AD_HOC_IDENTITY,
+        help="codesign identity: '-' signs ad-hoc (default), a Developer ID identity "
+        "needs a release --bundle-id, 'none' skips signing (debugging only)",
+    )
+    parser.add_argument(
+        "--entitlements-dir",
+        type=Path,
+        help=f"per-role entitlements plists (default: {ENTITLEMENTS_DIR})",
+    )
+    parser.add_argument(
+        "--no-hardened-runtime",
+        action="store_true",
+        help="sign without the hardened runtime (debugging only; recorded in the manifest)",
+    )
+    args = parser.parse_args(argv)
+    if args.sign_identity == "none":
+        args.sign_identity = None
+    try:
+        check_release_identity(args.bundle_id, args.sign_identity)
+    except BuildError as error:
+        parser.error(str(error))
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -897,13 +1155,18 @@ def main(argv: list[str] | None = None) -> int:
             python_build=args.python_build,
             uv=args.uv,
             uv_cache=output_path(args.uv_cache) if args.uv_cache else None,
+            bundle_id=args.bundle_id,
+            sign_identity=args.sign_identity,
+            entitlements_dir=args.entitlements_dir,
+            hardened_runtime=not args.no_hardened_runtime,
         )
     except BuildError as error:
         raise SystemExit(str(error)) from error
+    kind = macos_signing.identity_kind(args.sign_identity)
     print(
         f"Built {destination}\n"
-        "Seeknal Studio v1 is unsigned and carries its own relocatable "
-        f"Seeknal {SUPPORTED_SEEKNAL_VERSION} runtime."
+        f"Seeknal Studio v1 is {DISTRIBUTIONS[kind]} (signing: {kind}, not notarized) and "
+        f"carries its own relocatable Seeknal {SUPPORTED_SEEKNAL_VERSION} runtime."
     )
     return 0
 
