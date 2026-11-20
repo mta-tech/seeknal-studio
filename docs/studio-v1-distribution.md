@@ -261,11 +261,19 @@ granted, and no such compiler has been tested in the bundled interpreter. The bu
 `com.apple.security.get-task-allow`, that give the interpreter less than both
 entitlements, or that give either to another role.
 
-The bundle id is the placeholder `dev.seeknal.studio.unsigned` until the release
-identifier is settled. While the bundle id is that placeholder, or any of its
-`.`- or `-`-separated components is `unsigned`, `local` or `placeholder`, the
-builder accepts only ad-hoc signing or `--sign-identity none`. The kind of a
-real identity is read from its certificate name (`Developer ID Application:`,
+The release bundle id is `tech.mta.seeknal.studio`, the builder's default.
+Builds are signed ad-hoc with it until a Developer ID exists. The guard is still
+in place: while the bundle id is the former placeholder
+`dev.seeknal.studio.unsigned`, or any of its `.`- or `-`-separated components is
+`unsigned`, `local` or `placeholder`, the builder accepts only ad-hoc signing or
+`--sign-identity none`. Changing the bundle id after release resets the privacy
+(TCC) grants and LaunchServices state keyed to it, and the codesign designated
+requirement changes. Studio's own data under
+`~/Library/Application Support/Seeknal Studio` is keyed by name and is
+unaffected. Earlier ad-hoc builds used `dev.seeknal.studio.unsigned`; installing
+the new build over or alongside one is a one-time change of TCC and
+LaunchServices identity, and Studio's data is unaffected. The kind of a real
+identity is read from its certificate name (`Developer ID Application:`,
 `Apple Development:`, `Apple Distribution:` or other), and only a Developer ID
 signature gets a secure timestamp. `--sign-identity none` and
 `--no-hardened-runtime` exist for debugging only and are recorded in the

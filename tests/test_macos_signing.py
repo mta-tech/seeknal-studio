@@ -17,7 +17,8 @@ from macos_signing import SignTarget, SigningError
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTITLEMENTS = ROOT / "packaging" / "macos" / "entitlements"
-BUNDLE_ID = macos_signing.PLACEHOLDER_BUNDLE_ID
+BUNDLE_ID = macos_signing.RELEASE_BUNDLE_ID
+PLACEHOLDER_BUNDLE_ID = macos_signing.PLACEHOLDER_BUNDLE_ID
 DEVELOPER_ID = "Developer ID Application: Example Corp (ABCDE12345)"
 APPLE_DEVELOPMENT = "Apple Development: Jane Doe (FGHIJ67890)"
 TOOL_PATH = {"PATH": "/usr/bin:/bin"}
@@ -44,11 +45,11 @@ def write(path: Path, data: bytes, mode: int = 0o644) -> Path:
     return path
 
 
-def make_info_plist(app: Path, executable: str = "Seeknal Studio") -> None:
+def make_info_plist(app: Path, executable: str = "Seeknal Studio", bundle_id: str = BUNDLE_ID) -> None:
     (app / "Contents").mkdir(parents=True, exist_ok=True)
     with (app / "Contents" / "Info.plist").open("wb") as output:
         plistlib.dump(
-            {"CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": executable, "CFBundlePackageType": "APPL"},
+            {"CFBundleIdentifier": bundle_id, "CFBundleExecutable": executable, "CFBundlePackageType": "APPL"},
             output,
         )
 
@@ -82,6 +83,9 @@ class FakeCodesign:
 
 
 class IdentityTests(unittest.TestCase):
+    def test_release_bundle_id_is_pinned(self) -> None:
+        self.assertEqual("tech.mta.seeknal.studio", macos_signing.RELEASE_BUNDLE_ID)
+
     def test_identity_kind_is_read_from_the_certificate_name(self) -> None:
         cases = {
             None: "none",
@@ -108,7 +112,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_placeholder_markers_match_whole_components_for_every_real_identity(self) -> None:
         for bundle_id in ("dev.seeknal.studio.local", "dev.seeknal.studio-local", "com.example.Placeholder.app",
-                          "com.unsigned.studio", BUNDLE_ID):
+                          "com.unsigned.studio", PLACEHOLDER_BUNDLE_ID):
             for identity in (DEVELOPER_ID, APPLE_DEVELOPMENT, "Example Corp"):
                 with self.subTest(bundle_id=bundle_id, identity=identity):
                     with self.assertRaisesRegex(SigningError, "refusing to sign with placeholder bundle id"):
@@ -237,7 +241,7 @@ class FakeBundleTests(unittest.TestCase):
         self.assertTrue((self.app / "Contents" / "_CodeSignature" / "CodeResources").is_file())
 
     def test_developer_id_is_timestamped_and_refused_with_the_placeholder_id(self) -> None:
-        for bundle_id in (BUNDLE_ID, "dev.seeknal.studio.local", "com.example.Placeholder.app"):
+        for bundle_id in (PLACEHOLDER_BUNDLE_ID, "dev.seeknal.studio.local", "com.example.Placeholder.app"):
             with self.subTest(bundle_id=bundle_id):
                 for call in (macos_signing.sign_bundle, macos_signing.seal_bundle):
                     with self.assertRaisesRegex(SigningError, "refusing to sign with placeholder bundle id"):
@@ -490,6 +494,17 @@ class AdHocSigningTests(unittest.TestCase):
         self.resource.write_text("print('tampered')\n")
         with self.assertRaisesRegex(SigningError, "codesign --verify failed"):
             macos_signing.verify_signatures(self.app, ENTITLEMENTS, bundle_id=BUNDLE_ID)
+
+    def test_ad_hoc_signs_and_verifies_with_any_valid_bundle_id(self) -> None:
+        for bundle_id in (PLACEHOLDER_BUNDLE_ID, "com.example.studio"):
+            with self.subTest(bundle_id=bundle_id):
+                make_info_plist(self.app, bundle_id=bundle_id)
+                macos_signing.sign_bundle(self.app, "-", ENTITLEMENTS, bundle_id=bundle_id)
+                result = macos_signing.verify_signatures(self.app, ENTITLEMENTS, bundle_id=bundle_id)
+                helpers = result["helpers"]
+                self.assertEqual(bundle_id, helpers["Contents/MacOS/Seeknal Studio"]["identifier"])
+                self.assertIn("adhoc", helpers["Contents/MacOS/Seeknal Studio"]["flags"])
+                self.assertEqual(f"{bundle_id}.uv", helpers["Contents/Resources/runtime/tools/uv"]["identifier"])
 
     def test_dlopen_sweep_ignores_failures_caused_only_by_load_order(self) -> None:
         # libgcc_s opened RTLD_LOCAL first hides ___emutls_get_address from libgfortran.

@@ -22,9 +22,15 @@ import subprocess
 from typing import Sequence
 
 
-# Placeholder until the owner settles the release identifier and its domain
-# (Phase 2b). It may only be signed ad-hoc; check_release_identity refuses any
-# real signing identity while it, or anything that looks like it, is in place.
+# The release CFBundleIdentifier, the builder's default. Builds are signed
+# ad-hoc with it until a Developer ID exists. Changing it after release resets
+# the privacy (TCC) grants and LaunchServices state keyed to it, and the codesign
+# designated requirement changes. Studio's own data under Application
+# Support/Seeknal Studio is keyed by name and is unaffected.
+RELEASE_BUNDLE_ID = "tech.mta.seeknal.studio"
+# The former placeholder. It may only be signed ad-hoc; check_release_identity
+# refuses any real signing identity while it, or anything that looks like it,
+# is the bundle id.
 PLACEHOLDER_BUNDLE_ID = "dev.seeknal.studio.unsigned"
 AD_HOC_IDENTITY = "-"
 # Matched against whole components of the bundle id (split at "." and "-"),

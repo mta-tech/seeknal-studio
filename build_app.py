@@ -23,7 +23,7 @@ import tempfile
 from typing import BinaryIO, Mapping, cast
 
 import macos_signing
-from macos_signing import AD_HOC_IDENTITY, PLACEHOLDER_BUNDLE_ID, SigningError
+from macos_signing import AD_HOC_IDENTITY, RELEASE_BUNDLE_ID, SigningError
 from runtime_resolver import (
     BUNDLED_SCHEMA_VERSION,
     LOCK,
@@ -301,7 +301,7 @@ def check_python_build(python_build: Path) -> Path:
 
 
 def check_release_identity(bundle_id: str, sign_identity: str | None) -> None:
-    """Allow only ad-hoc signing (or none) while the bundle id is the placeholder."""
+    """Allow only ad-hoc signing (or none) while the bundle id looks like a placeholder."""
     try:
         macos_signing.check_release_identity(bundle_id, sign_identity)
     except SigningError as error:
@@ -343,7 +343,7 @@ def preflight(
     architecture: str | None = None,
     python_build: Path | None = None,
     uv: Path | None = None,
-    bundle_id: str = PLACEHOLDER_BUNDLE_ID,
+    bundle_id: str = RELEASE_BUNDLE_ID,
     sign_identity: str | None = AD_HOC_IDENTITY,
     entitlements_dir: Path | None = None,
 ) -> dict[str, object]:
@@ -1016,7 +1016,7 @@ def build(
     python_build: Path | None = None,
     uv: Path | None = None,
     uv_cache: Path | None = None,
-    bundle_id: str = PLACEHOLDER_BUNDLE_ID,
+    bundle_id: str = RELEASE_BUNDLE_ID,
     sign_identity: str | None = AD_HOC_IDENTITY,
     entitlements_dir: Path | None = None,
     hardened_runtime: bool = True,
@@ -1249,14 +1249,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bundle-id",
-        default=PLACEHOLDER_BUNDLE_ID,
-        help=f"CFBundleIdentifier (default: the placeholder {PLACEHOLDER_BUNDLE_ID}, ad-hoc only)",
+        default=RELEASE_BUNDLE_ID,
+        help=f"CFBundleIdentifier (default: the release id {RELEASE_BUNDLE_ID})",
     )
     parser.add_argument(
         "--sign-identity",
         default=AD_HOC_IDENTITY,
-        help="codesign identity: '-' signs ad-hoc (default), a Developer ID identity "
-        "needs a release --bundle-id, 'none' skips signing (debugging only)",
+        help="codesign identity: '-' signs ad-hoc (default), a real identity is refused "
+        "with a placeholder-like --bundle-id, 'none' skips signing (debugging only)",
     )
     parser.add_argument(
         "--entitlements-dir",

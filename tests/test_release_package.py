@@ -310,7 +310,7 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual("1.0.0", plist["CFBundleShortVersionString"])
         self.assertEqual("1.0.0", plist["CFBundleVersion"])
         self.assertEqual("15.0", plist["LSMinimumSystemVersion"])
-        self.assertEqual("dev.seeknal.studio.unsigned", plist["CFBundleIdentifier"])
+        self.assertEqual("tech.mta.seeknal.studio", plist["CFBundleIdentifier"])
         self.assertEqual("Seeknal Studio", plist["CFBundleExecutable"])
         self.assertEqual("AppIcon", plist["CFBundleIconFile"])
         self.assertEqual("public.app-category.developer-tools", plist["LSApplicationCategoryType"])
@@ -318,7 +318,7 @@ class ReleasePackageTests(unittest.TestCase):
             if key.endswith("UsageDescription"):
                 self.assertTrue(plist[key].startswith("Seeknal Studio "), key)
         self.assertEqual(2, manifest["schema_version"])
-        self.assertEqual("dev.seeknal.studio.unsigned", manifest["bundle_id"])
+        self.assertEqual("tech.mta.seeknal.studio", manifest["bundle_id"])
         self.assertEqual("unsigned-adhoc-bundled-runtime", manifest["distribution"])
         self.assertEqual("macOS 15.0+", manifest["platform"])
         self.assertRegex(manifest["verified_on"], r"^macOS \d+\.\d+")
@@ -379,7 +379,7 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual((False, False), (sign["manifest_exists"], sign["seal"]))
         self.assertFalse(dlopen["manifest_exists"])
         self.assertTrue(seal["manifest_exists"])
-        self.assertEqual(("-", "dev.seeknal.studio.unsigned"), (seal["identity"], seal["bundle_id"]))
+        self.assertEqual(("-", "tech.mta.seeknal.studio"), (seal["identity"], seal["bundle_id"]))
         loaded_python = Path(dlopen["python"])
         self.assertEqual(
             "Contents/Resources/runtime/python/bin/python3.11",
@@ -539,7 +539,7 @@ class ReleasePackageTests(unittest.TestCase):
             missing.chmod(mode)
 
     def test_placeholder_bundle_id_refuses_a_real_signing_identity_before_staging(self) -> None:
-        for bundle_id in (build_app.PLACEHOLDER_BUNDLE_ID, "dev.seeknal.studio.local", "com.example.placeholder"):
+        for bundle_id in (macos_signing.PLACEHOLDER_BUNDLE_ID, "dev.seeknal.studio.local", "com.example.placeholder"):
             destination = Path(self.temporary.name) / "release" / "Studio.app"
             with self.subTest(bundle_id=bundle_id):
                 with self.assertRaisesRegex(build_app.BuildError, "refusing to sign with placeholder bundle id"):
@@ -549,11 +549,18 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual([], self.signing.calls)
         # The guard lives in macos_signing too, so a direct call cannot skip it.
         with self.assertRaisesRegex(macos_signing.SigningError, "placeholder bundle id"):
-            macos_signing.check_release_identity(build_app.PLACEHOLDER_BUNDLE_ID, DEVELOPER_ID)
+            macos_signing.check_release_identity(macos_signing.PLACEHOLDER_BUNDLE_ID, DEVELOPER_ID)
         # A release id may be signed for real; ad-hoc and unsigned need no release id.
         build_app.check_release_identity("com.example.studio", DEVELOPER_ID)
         for identity in ("-", None):
-            build_app.check_release_identity(build_app.PLACEHOLDER_BUNDLE_ID, identity)
+            build_app.check_release_identity(macos_signing.PLACEHOLDER_BUNDLE_ID, identity)
+
+    def test_release_bundle_id_accepts_developer_id_and_ad_hoc(self) -> None:
+        self.assertEqual("tech.mta.seeknal.studio", macos_signing.RELEASE_BUNDLE_ID)
+        for identity in ("Apple Development: Jane Doe (FGHIJ67890)", DEVELOPER_ID, "-", None):
+            with self.subTest(identity=identity):
+                macos_signing.check_release_identity("tech.mta.seeknal.studio", identity)
+                build_app.check_release_identity(macos_signing.RELEASE_BUNDLE_ID, identity)
 
     def test_invalid_bundle_ids_are_rejected_for_every_identity(self) -> None:
         for bundle_id in ("foo", "a..b", ".dev.seeknal", "dev.seeknal.", "dev seeknal.studio", "dev/seeknal.x"):
@@ -640,18 +647,20 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertFalse(destination.exists())
         self.assertEqual([], list(destination.parent.glob(".Studio.app.build-*")))
 
-    def test_cli_defaults_to_ad_hoc_placeholder_and_rejects_developer_id_without_release_id(self) -> None:
+    def test_cli_defaults_to_ad_hoc_release_id_and_rejects_developer_id_with_placeholder_id(self) -> None:
         args = build_app.parse_args([])
         self.assertEqual(
-            (build_app.PLACEHOLDER_BUNDLE_ID, "-", None, False),
+            (macos_signing.RELEASE_BUNDLE_ID, "-", None, False),
             (args.bundle_id, args.sign_identity, args.entitlements_dir, args.no_hardened_runtime),
         )
         self.assertIsNone(build_app.parse_args(["--sign-identity", "none"]).sign_identity)
         released = build_app.parse_args(["--sign-identity", DEVELOPER_ID, "--bundle-id", "com.example.studio"])
         self.assertEqual(DEVELOPER_ID, released.sign_identity)
+        default_id = build_app.parse_args(["--sign-identity", DEVELOPER_ID])
+        self.assertEqual((macos_signing.RELEASE_BUNDLE_ID, DEVELOPER_ID), (default_id.bundle_id, default_id.sign_identity))
         with patch("sys.stderr"):
             with self.assertRaises(SystemExit) as raised:
-                build_app.parse_args(["--sign-identity", DEVELOPER_ID])
+                build_app.parse_args(["--sign-identity", DEVELOPER_ID, "--bundle-id", macos_signing.PLACEHOLDER_BUNDLE_ID])
         self.assertEqual(2, raised.exception.code)
 
     def test_copy_failure_is_atomic_and_removes_staging_directory(self) -> None:

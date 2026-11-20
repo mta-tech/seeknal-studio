@@ -79,8 +79,8 @@ def inside(path: Path, root: Path) -> bool:
 
 
 def artifact_name(version: str, head: str, dirty: bool = False) -> str:
-    # Phase 2a images are never signed or notarized, so "-unsigned" is not optional:
-    # an app carrying the placeholder bundle id can only ship under such a name.
+    # The image is never signed or notarized, so "-unsigned" is not optional; the
+    # app's own signature kind is recorded in the manifest.
     # "-dirty" marks an app built from a tree with uncommitted changes.
     return f"Seeknal-Studio-{version}-arm64-unsigned-{head[:12]}{'-dirty' if dirty else ''}.dmg"
 

@@ -46,7 +46,7 @@ def make_app(root: Path, name: str = "Seeknal Studio.app", **git) -> Path:
         plistlib.dump(
             {
                 "CFBundleName": "Seeknal Studio",
-                "CFBundleIdentifier": "dev.seeknal.studio.unsigned",
+                "CFBundleIdentifier": "tech.mta.seeknal.studio",
                 "CFBundleShortVersionString": "1.0.0",
             },
             output,
