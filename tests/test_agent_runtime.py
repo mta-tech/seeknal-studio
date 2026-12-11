@@ -628,6 +628,7 @@ project=Path(__import__('sys').argv[1])
 base={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
 providers=[{'provider':'openai','model':'deepseek-v4.1-flash:netra','base_url':'https://ai.sumopod.com/v1'},
            {'provider':'google','model':'gemini-2.5-flash','base_url':''},
+           {'provider':'anthropic','model':'claude-sonnet-4-6','base_url':''},
            {'provider':'ollama','model':'llama3.1','base_url':'http://localhost:11434/v1'}]
 surfaces=[verify_effective_tools(project,{**base,**provider},'' if provider['provider']=='ollama' else 'test-only-key') for provider in providers]
 assert all(surface==surfaces[0] for surface in surfaces), surfaces

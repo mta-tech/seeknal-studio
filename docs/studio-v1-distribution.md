@@ -28,7 +28,7 @@ Before building, the build host must provide:
   default the builder uses uv's managed `cpython-3.11.11-macos-aarch64-none`
   (`uv python install 3.11.11`); `--python-build` selects another tree. A
   virtualenv or conda interpreter is refused;
-- `requirements-runtime.lock.txt`, the hash-pinned 152-distribution lock for
+- `requirements-runtime.lock.txt`, the hash-pinned 154-distribution lock for
   `seeknal==2.14.0`;
 - a thin `arm64` Mach-O Webframe executable at
   `../webframe-evaluation/bin/webframe`, or at the absolute path selected by
@@ -44,7 +44,7 @@ that `runtime_setup.py` creates.
 
 The bundle carries its runtime under `Contents/Resources/runtime`:
 
-- `python/`: the standalone CPython tree with the 152 locked distributions
+- `python/`: the standalone CPython tree with the 154 locked distributions
   installed directly into its `site-packages` (no virtualenv), precompiled as
   unchecked-hash bytecode; and
 - `tools/`: a copy of `uv` and a `seeknal` shim.
