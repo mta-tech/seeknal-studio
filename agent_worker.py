@@ -547,6 +547,19 @@ def _probe_model(config: dict, key: str):
     return GoogleModel(name, provider=GoogleProvider(api_key=key))
 
 
+async def _close_client(client: Any) -> None:
+    # google-genai keeps its async client under .aio; OpenAI/Anthropic close directly.
+    close = getattr(getattr(client, "aio", None), "aclose", None) or getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if asyncio.iscoroutine(result):
+            await result
+    except Exception:  # closing must never mask the probe's own outcome
+        pass
+
+
 def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
     """Prove the configured model answers with a tool call.
 
@@ -577,6 +590,9 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
         if provider == "openai":
             _check_model_list(config, key)
         model = _probe_model(config, key)
+        owned_client = getattr(model, "client", None)
+    else:
+        owned_client = None
     calls: list[bool] = []
 
     def studio_probe(ready: bool) -> str:
@@ -612,8 +628,15 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
                 raise
             return
 
+    async def run_probe() -> None:
+        try:
+            await asyncio.wait_for(run_attempts(), PROBE_DEADLINE_SECONDS)
+        finally:
+            # Close the probe's own HTTP client in this loop (no unclosed sockets).
+            await _close_client(owned_client)
+
     try:
-        asyncio.run(asyncio.wait_for(run_attempts(), PROBE_DEADLINE_SECONDS))
+        asyncio.run(run_probe())
     except TimeoutError:
         raise RuntimeError(
             f"model {config['model']} did not answer the readiness probe within {PROBE_DEADLINE_SECONDS} s"
@@ -909,6 +932,13 @@ answer is then the chosen labels joined by ", ".
 """
     # A request without context gets the read-only Ask surface.
     mode = context["mode"] if context else "ask"
+    if mode in ("ask", "edit"):
+        safety += """
+Always end the turn with a text answer to the user's question that states
+what you found or changed. Focusing a node or calling any other tool is not
+an answer: after focus_pipeline_node, still explain the result in words, and
+never end with only an acknowledgement such as "Done."
+"""
     if mode == "ask":
         safety += "\nAsk mode is read-only. For a request to create or edit code, direct the user to Build pipeline or Edit tab."
     elif mode == "edit":

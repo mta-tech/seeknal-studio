@@ -671,6 +671,12 @@ async function pollAgentReadiness(generation, attempt) {
     const status = normalizeAgentStatus(await api("/api/agent/status"));
     if (generation !== state.agent.readinessGeneration) return;
     state.agent = { ...state.agent, ...status };
+    if (status.state === "configuring") state.agent.restoreSeen = true;
+    // A restore that has finished shows its own state; a status that was ready
+    // all along (the backend rejected the input) keeps the "not saved" note.
+    const finished = agentIsReady() || state.agent.state === "failed";
+    if (finished && state.agent.restoreSeen) state.agent.setupError = null;
+    if (finished) state.agent.restoreSeen = false;
     renderAgentStatus();
     if (agentIsReady()) {
       setStatus("Project-bound draft agent ready", "success");
@@ -2819,13 +2825,20 @@ async function configureAgent() {
       startAgentReadinessWatch();
     } else throw new Error(state.agent.error || "Agent readiness, project identity, or draft-only policy verification failed");
   } catch (error) {
-    // The backend keeps (or restores) the previous settings, so the running
-    // agent is not marked failed here: re-read its real status instead.
-    state.agent.setupError = error.message;
-    setStatus(`Agent settings not saved: ${error.message}`, "error");
-    state.agent.setupSubmitting = false;
-    renderAgentStatus();
-    startAgentReadinessWatch();
+    if (error.payload?.error_code === "agent_saved_not_ready") {
+      // Verified and saved, then not ready: the new settings are in force.
+      state.agent = { ...state.agent, formDirty: false, setupError: null, ready: false, state: "failed", error: error.message };
+      setStatus(error.message, "error");
+    } else {
+      // The backend kept or is restoring the previous settings, and may have
+      // stopped their worker while trying the new ones: stop trusting the last
+      // ready status (no asks meanwhile) and re-read the real one.
+      state.agent = { ...state.agent, setupError: error.message, ready: false, state: "configuring", restoreSeen: false };
+      setStatus(`Agent settings not saved: ${error.message}`, "error");
+      state.agent.setupSubmitting = false;
+      renderAgentStatus();
+      startAgentReadinessWatch();
+    }
   } finally {
     state.agent.setupSubmitting = false;
     renderAgentStatus();

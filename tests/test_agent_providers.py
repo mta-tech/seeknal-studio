@@ -441,6 +441,37 @@ class ProviderProbeTests(unittest.TestCase):
                 agent_worker.verify_provider(config, SECRET)
         self.assertEqual(["/v1/chat/completions"], posts)
 
+    def test_probe_closes_the_client_it_created(self):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        closed = []
+
+        class Client:
+            async def close(self):
+                closed.append(True)
+
+        for outcome in ("calls", "fails"):
+            with self.subTest(outcome=outcome):
+                closed.clear()
+
+                def answer(_messages, _info, outcome=outcome):
+                    if outcome == "fails":
+                        raise ConnectionError("reset")
+                    return ModelResponse(parts=[ToolCallPart("studio_probe", {"ready": True})])
+
+                model = FunctionModel(answer)
+                model.client = Client()
+                with mock.patch.dict(os.environ), \
+                        mock.patch.object(agent_worker, "_check_model_list"), \
+                        mock.patch.object(agent_worker, "_probe_model", return_value=model):
+                    if outcome == "calls":
+                        agent_worker.verify_provider(self.config, SECRET)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            agent_worker.verify_provider(self.config, SECRET)
+                self.assertEqual([True], closed)
+
     def test_probe_clients_do_not_retry(self):
         cases = {
             "openai": {"provider": "openai", "model": "gpt-4o", "base_url": "https://ai.example/v1"},

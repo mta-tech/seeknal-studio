@@ -193,6 +193,18 @@ class ModelTurnTests(unittest.TestCase):
         self.assertIn('"node_id": "transform.customer_ltv"', instructions)
         self.assertIn("# unsaved marker", user_prompt)
 
+    def test_ask_and_edit_instructions_require_a_text_answer(self):
+        def answer(_request, _messages, _info):
+            yield "transform.customer_ltv outputs customer_id."
+
+        rule = "Always end the turn with a text answer to the user's question"
+        for context in ({"mode": "ask", "node_id": "transform.customer_ltv"}, self.edit_context()):
+            with self.subTest(mode=context["mode"]):
+                _output, seen = self.run_turn(answer, context, question="Which node outputs customer_id?")
+                instructions = seen[0][0][-1].instructions or ""
+                self.assertIn(rule, instructions)
+                self.assertIn("Focusing a node", instructions)
+
     def test_edit_mode_rejects_a_proposal_identical_to_the_buffer(self):
         context = self.edit_context()
         output, seen = self.run_turn(self.propose(context["editor"]["content"]), context)

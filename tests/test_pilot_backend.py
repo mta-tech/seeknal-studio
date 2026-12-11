@@ -321,11 +321,12 @@ class PilotBackendUnitTests(unittest.TestCase):
             shutil.copytree(ROOT / "demo", project)
             server = load_server(project)
 
-            class FailedRuntime:
-                def __init__(self):
-                    self.closed = False
+            class SavedButNotReady:
+                closed = False
 
                 def configure(self, _payload):
+                    # runtime.configure saved the verified settings, then
+                    # readiness lapsed.
                     return {
                         "configured": True, "healthy": False, "ready": False,
                         "project_verified": False, "error": "probe failed",
@@ -334,18 +335,65 @@ class PilotBackendUnitTests(unittest.TestCase):
                 def close(self):
                     self.closed = True
 
+            runtime = SavedButNotReady()
+            service = server.AgentService()
+            with mock.patch.object(service, "_create_runtime", return_value=runtime), \
+                    mock.patch.object(service, "start_default") as restart:
+                with self.assertRaisesRegex(server.AgentSettingsSavedNotReady, "were saved, but the agent is not ready: probe failed"):
+                    service.configure({"key_path": "~/alternate-key"})
+            restart.assert_not_called()
+            status = service.status()
+            self.assertEqual("failed", status["state"])
+            self.assertFalse(status["ready"])
+            self.assertNotIn("Restoring", json.dumps(status))
+
+    def test_failed_verification_restores_the_previous_settings_in_the_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "demo"
+            shutil.copytree(ROOT / "demo", project)
+            server = load_server(project)
+            restarting, finish = threading.Event(), threading.Event()
+            restoring = {"configured": True, "healthy": True, "ready": False, "project_verified": False,
+                         "provider": "openai", "model": "deepseek-v4.1-flash:netra"}
+
+            class FailedRuntime:
+                closed = False
+
+                def configure(self, _payload):
+                    raise RuntimeError("probe failed (the previous agent settings were kept)")
+
+                def peek_status(self):
+                    if finish.is_set():
+                        return {**restoring, "ready": True, "project_verified": True}
+                    return dict(restoring)
+
+                def status(self):
+                    restarting.set()
+                    finish.wait(10)
+                    return {**restoring, "ready": True, "project_verified": True}
+
+                def close(self):
+                    self.closed = True
+
             runtime = FailedRuntime()
             service = server.AgentService()
-            restored = threading.Event()
-            with mock.patch.object(service, "_create_runtime", return_value=runtime), \
-                    mock.patch.object(service, "start_default", side_effect=restored.set):
+            with mock.patch.object(service, "_create_runtime", return_value=runtime):
                 with self.assertRaisesRegex(RuntimeError, "probe failed"):
                     service.configure({"key_path": "~/alternate-key"})
-                status = service.status()
-                self.assertTrue(restored.wait(5), "the previous settings were not restarted")
-            self.assertEqual("configuring", status["state"])
-            self.assertEqual("Restoring the previous agent settings", status["message"])
-            self.assertFalse(status["ready"])
+                self.assertTrue(restarting.wait(5), "the previous settings were not restarted")
+                try:
+                    status = service.status()
+                    self.assertEqual("configuring", status["state"])
+                    self.assertEqual("Restoring the previous agent settings", status["message"])
+                    # Counted as agent work: setup and project switches wait for it.
+                    self.assertTrue(service.busy())
+                finally:
+                    finish.set()
+                deadline = time.monotonic() + 5
+                while service.busy() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertFalse(service.busy())
+            self.assertEqual("ready", service.status()["state"])
             self.assertFalse(runtime.closed)
             self.assertIs(runtime, service.runtime)
 

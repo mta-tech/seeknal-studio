@@ -141,14 +141,83 @@ console.log(JSON.stringify(saves));
         self.assertEqual("~/sumopod-ai-api-key", result[0]["payload"]["key_path"])
         self.assertEqual("/Users/me/sumopod-ai-api-key", result[1]["payload"]["key_path"])
 
-    def test_a_failed_save_does_not_mark_the_running_agent_failed(self):
+    def test_a_failed_save_rereads_the_agent_status(self):
         configure = function_source("configureAgent")
         failure = configure[configure.index("} catch (error) {"):]
-        self.assertNotIn('state: "failed"', failure)
-        self.assertNotIn("ready: false", failure)
-        self.assertIn("state.agent.setupError = error.message;", failure)
+        self.assertIn("setupError: error.message", failure)
         self.assertIn("startAgentReadinessWatch();", failure)
         self.assertIn("Settings not saved: ${state.agent.setupError}", function_source("renderAgentStatus"))
+
+    def run_failed_save(self, statuses, error_code=None):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        functions = "".join(function_source(name) for name in (
+            "normalizeAgentStatus", "agentIsReady", "agentIsConfiguring", "startAgentReadinessWatch",
+            "pollAgentReadiness", "configureAgent", "agentPresetFor", "agentConfigPayload",
+        ))
+        script = HARNESS + source(r"const AGENT_PROVIDER_PRESETS = \{.*?\n\};\n") + functions + r"""
+const statuses = """ + json.dumps(statuses) + r""";
+const errorCode = """ + json.dumps(error_code) + r""";
+const calls = [], readyLog = [];
+$("#agent-preset").value = "sumopod"; $("#agent-model").value = "deepseek-v4.1-flash:netra";
+$("#agent-base-url").value = "https://ai.sumopod.com/v1"; $("#agent-key-path").value = "~/new-key";
+const ready = { mode: "owned", configured: true, ready: true, healthy: true, project_verified: true, project_path: "/p",
+  capabilities: { draft_only: true }, state: "ready", provider: "openai", model: "deepseek-v4.1-flash:netra", base_url: "https://ai.sumopod.com/v1" };
+state.project = { project_path: "/p" };
+state.agent = { ...ready, readinessGeneration: 0 };
+globalThis.setTimeout = fn => { Promise.resolve().then(fn); return 0; };
+globalThis.clearTimeout = () => {};
+const setStatus = () => {};
+const renderAgentStatus = () => readyLog.push(agentIsReady());
+const api = async (path, options) => {
+  calls.push(path);
+  if (path === "/api/agent/config") {
+    throw Object.assign(new Error("Anthropic rejected the readiness probe (HTTP 401)"), { status: 400, payload: { error_code: errorCode } });
+  }
+  return statuses.shift();
+};
+(async () => {
+  await configureAgent();
+  const afterSave = { ready: agentIsReady(), setupError: state.agent.setupError };
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => Promise.resolve().then(resolve));
+  console.log(JSON.stringify({ afterSave, calls, final: { ready: agentIsReady(), state: state.agent.state, setupError: state.agent.setupError } }));
+})();
+"""
+        result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(result.stdout)
+
+    def test_failed_save_while_ready_rereads_status_until_the_restore_finishes(self):
+        restoring = {"configured": True, "ready": False, "healthy": False, "project_verified": False, "state": "configuring",
+                     "message": "Restoring the previous agent settings", "provider": "openai", "model": "deepseek-v4.1-flash:netra",
+                     "base_url": "https://ai.sumopod.com/v1"}
+        restored = {"configured": True, "ready": True, "healthy": True, "project_verified": True, "project_path": "/p",
+                    "capabilities": {"draft_only": True}, "state": "ready", "provider": "openai",
+                    "model": "deepseek-v4.1-flash:netra", "base_url": "https://ai.sumopod.com/v1"}
+        result = self.run_failed_save([restoring, restored])
+        self.assertFalse(result["afterSave"]["ready"])  # no asks while the worker is restarted
+        self.assertIn("HTTP 401", result["afterSave"]["setupError"])
+        self.assertEqual(["/api/agent/config", "/api/agent/status", "/api/agent/status"], result["calls"])
+        self.assertEqual({"ready": True, "state": "ready", "setupError": None}, result["final"])
+
+        failed = {**restoring, "state": "failed", "error": "configured API key file is missing or unsafe"}
+        result = self.run_failed_save([restoring, failed])
+        self.assertEqual({"ready": False, "state": "failed", "setupError": None}, result["final"])
+
+    def test_rejected_input_keeps_the_note_while_the_agent_stays_ready(self):
+        ready = {"configured": True, "ready": True, "healthy": True, "project_verified": True, "project_path": "/p",
+                 "capabilities": {"draft_only": True}, "state": "ready", "provider": "openai",
+                 "model": "deepseek-v4.1-flash:netra", "base_url": "https://ai.sumopod.com/v1"}
+        result = self.run_failed_save([ready])
+        self.assertEqual(["/api/agent/config", "/api/agent/status"], result["calls"])
+        self.assertTrue(result["final"]["ready"])
+        self.assertIn("HTTP 401", result["final"]["setupError"])
+
+    def test_saved_but_not_ready_is_not_reported_as_not_saved(self):
+        result = self.run_failed_save([], error_code="agent_saved_not_ready")
+        self.assertEqual(["/api/agent/config"], result["calls"])
+        self.assertIsNone(result["final"]["setupError"])
+        self.assertEqual("failed", result["final"]["state"])
 
     def test_agent_panel_shows_the_active_provider_and_model(self):
         status = function_source("renderAgentStatus")

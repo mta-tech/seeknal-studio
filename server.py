@@ -1605,6 +1605,13 @@ AGENT_VERIFYING_MESSAGE = (
 )
 
 
+AGENT_RESTORING_MESSAGE = "Restoring the previous agent settings"
+
+
+class AgentSettingsSavedNotReady(RuntimeError):
+    """The new settings passed verification and were saved; readiness then lapsed."""
+
+
 def safe_agent_error(error: Exception) -> str:
     """Keep agent diagnostics useful without reflecting credentials."""
     message = str(error).replace("\n", " ").strip()[-1000:]
@@ -1639,6 +1646,7 @@ class AgentService:
         self.start_lock = threading.Lock()
         self.status_lock = threading.Lock()
         self.active_calls = 0
+        self.restoring = False
         self.cached_status = {
             "mode": self.mode, "configured": False, "healthy": False,
             "ready": False, "project_verified": False,
@@ -1681,7 +1689,7 @@ class AgentService:
             execution_lock=JOBS.execution_lock,
         )
 
-    def start_default(self) -> dict:
+    def start_default(self, message: str = AGENT_VERIFYING_MESSAGE) -> dict:
         if self.mode == "external":
             return self.status()
         with self.start_lock:
@@ -1700,7 +1708,7 @@ class AgentService:
                     "project_verified": False,
                     **identity,
                     "state": "configuring",
-                    "message": AGENT_VERIFYING_MESSAGE,
+                    "message": message,
                 })
                 status = self.runtime.status()
                 if not status.get("ready") or not status.get("project_verified"):
@@ -1752,6 +1760,7 @@ class AgentService:
                 raise RuntimeError("Owned agent returned an invalid status")
             with self.status_lock:
                 previous_state = self.cached_status.get("state")
+                previous_message = self.cached_status.get("message")
             if live.get("ready"):
                 live.update(state="ready")
                 live.pop("message", None)
@@ -1775,7 +1784,8 @@ class AgentService:
             elif previous_state == "configuring" and not live.get("error"):
                 live.update(
                     state="configuring",
-                    message=AGENT_VERIFYING_MESSAGE,
+                    # Keep "Restoring the previous agent settings" while restoring.
+                    message=previous_message or AGENT_VERIFYING_MESSAGE,
                 )
             else:
                 live.update(state="failed" if live.get("error") else "not_ready")
@@ -1798,12 +1808,6 @@ class AgentService:
             runtime = self.runtime
             try:
                 result = runtime.configure(runtime_payload)
-                if not result.get("ready") or not result.get("project_verified"):
-                    raise RuntimeError(
-                        result.get("error") or "Owned agent configuration did not verify readiness"
-                    )
-                self.start_error = None
-                return self._cache_status({**result, "state": "ready"})
             except ValueError:
                 # Rejected input (a mistyped key path, an empty model): the
                 # worker was never touched, so the running agent stays as it is.
@@ -1816,12 +1820,34 @@ class AgentService:
                     "configured": True, "healthy": False, "ready": False,
                     "project_verified": False, **self._provider_identity(runtime),
                     "state": "configuring",
-                    "message": "Restoring the previous agent settings",
+                    "message": AGENT_RESTORING_MESSAGE,
                 })
-                threading.Thread(
-                    target=self.start_default, name="seeknal-agent-restore", daemon=True,
-                ).start()
+                with self.status_lock:
+                    self.restoring = True
+                threading.Thread(target=self._restore, name="seeknal-agent-restore", daemon=True).start()
                 raise
+            if not result.get("ready") or not result.get("project_verified"):
+                # runtime.configure saved the settings only after verifying
+                # them; say so rather than claim they were not saved.
+                self.start_error = safe_agent_error(RuntimeError(
+                    result.get("error") or "Owned agent configuration did not verify readiness"
+                ))
+                self._cache_status({
+                    **result, "ready": False, "state": "failed",
+                    "error": self.start_error,
+                })
+                raise AgentSettingsSavedNotReady(
+                    f"The new agent settings were saved, but the agent is not ready: {self.start_error}"
+                )
+            self.start_error = None
+            return self._cache_status({**result, "state": "ready"})
+
+    def _restore(self) -> None:
+        try:
+            self.start_default(AGENT_RESTORING_MESSAGE)
+        finally:
+            with self.status_lock:
+                self.restoring = False
 
     def hold(self) -> None:
         """Count a call as agent work before it leaves the acceptance lock."""
@@ -1865,7 +1891,8 @@ class AgentService:
 
     def busy(self) -> bool:
         with self.status_lock:
-            if self.active_calls:
+            # A background restore after a failed setup counts as agent work.
+            if self.active_calls or self.restoring:
                 return True
         runtime = self.runtime
         if runtime is None:
@@ -2450,6 +2477,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             self.send_json({"error": safe_agent_error(error), "error_code": "editor_conflict"}, 409)
         except ProjectBusyError as error:
             self.send_json({"error": str(error), "error_code": "project_busy", "holder": error.holder}, 409)
+        except AgentSettingsSavedNotReady as error:
+            self.send_json({"error": safe_agent_error(error), "error_code": "agent_saved_not_ready"}, 400)
         except (json.JSONDecodeError, ValueError, RuntimeError) as error:
             self.send_json({"error": safe_agent_error(error)}, 400)
 
