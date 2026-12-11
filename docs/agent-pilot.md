@@ -8,7 +8,7 @@ This document describes the local Seeknal Studio agent pilot. It uses the real S
 Seeknal Studio launcher
   -> loopback Studio service
      -> authenticated owned agent worker
-        -> exact Sumopod model and function-call readiness checks
+        -> configured provider/model and tool-call readiness checks
         -> real Seeknal create_agent(...) with a draft-only toolset
      -> Studio review and job APIs
         -> validate -> explicit apply -> explicit run -> inspect output
@@ -18,26 +18,36 @@ The Studio service owns the worker process and closes it on cancellation or shut
 
 ## Provider configuration
 
-The pilot accepts one exact configuration:
+Studio's default is the Sumopod configuration the pilot was verified with:
 
 | Setting | Value |
 | --- | --- |
-| Provider adapter | OpenAI-compatible |
+| Provider adapter | OpenAI-compatible (`openai`) |
 | Base URL | `https://ai.sumopod.com/v1` |
 | Model | `deepseek-v4.1-flash:netra` |
 | API key file | `~/sumopod-ai-api-key` |
 
-The key file must be a regular, non-symlink file with mode `0600`. The worker reads its value directly. The browser receives provider/model/readiness metadata, never the key.
+**Configuration → Owned local agent** can select another provider supported by Seeknal 2.14: `openai` (native, or any OpenAI-compatible endpoint through its base URL), `anthropic` (optional base URL for a proxy), `google` (Gemini) and `ollama` (base URL, no key). `POST /api/agent/config` takes `provider`, `model`, `base_url` and `key_path`, and the backend validates them:
 
-Studio persists non-secret agent settings under the user's application-support directory with owner-only permissions. The macOS bundle contains the default key-file path string, but never copies the key or the user configuration file.
+- `provider` is one of the four above; `model` is non-empty printable text up to 200 characters;
+- `base_url` is optional, except for Ollama, whose default is `http://localhost:11434/v1`; Gemini takes none. It must be `http(s)`, `https` unless the host is loopback, and free of credentials, query and fragment;
+- the key file is required except for Ollama. It must be a regular, non-symlink, non-empty file with mode `0600`.
+
+Changing the provider starts from that provider's settings, so a base URL or key file from the previous provider is never reused. A saved configuration that fails these checks stops the agent with an error instead of falling back to the default.
+
+The worker reads the key directly. Before each readiness check and turn it removes every provider variable it inherited (`OPENAI_*`, `ANTHROPIC_*`, `OLLAMA_*`, `SEEKNAL_ASK_*`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`) and sets only the selected provider's key and base URL, then calls Seeknal's `create_agent` with the configured provider, model and key. Seeknal reads base URLs from the environment (`SEEKNAL_ASK_OPENAI_BASE_URL`, `SEEKNAL_ASK_ANTHROPIC_BASE_URL`, `SEEKNAL_ASK_OLLAMA_URL`). The browser receives provider, model, base URL, key-file path and readiness metadata, never the key.
+
+The managed runtime does not include the `anthropic` client package. Until it is added to the hash-locked runtime, the Anthropic provider fails readiness with an explicit message and makes no request.
+
+Studio persists non-secret agent settings under the user's application-support directory with owner-only permissions. The macOS bundle contains the default key-file path string, but never copies the key or the user configuration file. For an SSH workspace the backend runs on the host, so the configuration and key file are the host's.
 
 ## Readiness and identity
 
 Studio keeps the prompt composer disabled until every check succeeds:
 
-1. the exact model appears in Sumopod's authenticated model list;
-2. the model returns the mandatory function call used by the readiness probe;
-3. the worker returns the launch nonce, canonical project path, and project-content fingerprint;
+1. for an OpenAI-compatible endpoint that lists models at `/models`, the configured model is listed (an endpoint without that list is not penalized, but a rejected key is);
+2. a minimal pydantic-ai agent built from the same model string Seeknal builds, whose only output is a `studio_probe` tool, calls that tool. Probe failures report the provider, model and HTTP status or error type, never the key or a response body;
+3. the worker returns the launch nonce, canonical project path, project-content fingerprint, and the configured provider and model;
 4. the worker proof matches the supervisor's HMAC calculation; and
 5. the effective model request exposes only the expected draft-safe tools.
 
@@ -170,4 +180,4 @@ Provider readiness proves exact model availability and function calling. It does
 
 Set `SEEKNAL_STUDIO_AGENT_MODE=external` to use the legacy gateway proxy deliberately. External gateway health cannot prove which project it controls, so Studio treats that identity as unverified.
 
-Agent and run history currently lasts only for the active Studio service session. The pilot does not provide production-data integration, a signed or self-contained installer, durable cross-restart sessions/history, token-by-token UI streaming, an LSP, or production deployment. The owned runtime requires network access, an owner-only readable key file, exact-model availability, and a successful function-call probe before it becomes ready. It targets one exact Sumopod model so acceptance evidence cannot silently drift to another provider or model.
+Agent and run history currently lasts only for the active Studio service session. The pilot does not provide production-data integration, a signed or self-contained installer, durable cross-restart sessions/history, token-by-token UI streaming, an LSP, or production deployment. The owned runtime requires network access (or a local Ollama server), an owner-only readable key file for hosted providers, and a successful tool-call probe before it becomes ready. The recorded acceptance evidence covers the Sumopod default only; other providers are verified by the readiness probe, not by the pilot acceptance run.

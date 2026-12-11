@@ -4,6 +4,16 @@ Seeknal Studio is a local desktop workbench for building and running Seeknal pip
 
 The included projects use synthetic local CSV data. Studio does not connect to production data by default.
 
+**New here? Read [Getting started](docs/getting-started.md).** Quickstart on macOS or Linux with `git` and `uv`:
+
+```sh
+uv python install 3.11
+git clone git@github.com:mta-tech/seeknal-studio.git && cd seeknal-studio
+python3 runtime_setup.py --python "$(uv python find 3.11)"   # about 4–6 minutes the first time
+python3 launch.py --browser                                  # opens the demo in your browser
+# then choose an AI provider in Configuration → Owned local agent
+```
+
 The v1.0.0 candidate adds SQL completion and a verified, unsigned macOS arm64
 bundle build. See the [release plan](docs/plans/2026-11-12-feat-studio-v1-release-plan.md),
 [distribution contract](docs/studio-v1-distribution.md), and
@@ -44,7 +54,7 @@ Running Studio from this checkout currently expects:
 - the Studio-managed Seeknal 2.14.0 runtime at `.runtime/venv`;
 - the source-built Webframe binary at `../webframe-evaluation/bin/webframe`;
 - `uv` plus a Python 3.11 or newer interpreter to create the managed runtime; and
-- for the AI pilot, a Sumopod key in `~/sumopod-ai-api-key` with owner-only permissions.
+- for the AI agent, an owner-only key file for the configured provider (by default a Sumopod key in `~/sumopod-ai-api-key`), or a local Ollama server.
 
 Create or resynchronize the runtime from the hash-locked dependency set, then verify its identity:
 
@@ -121,14 +131,22 @@ Limitations:
 
 Studio starts its own agent worker. You do not need to start a separate Seeknal gateway or export a gateway URL.
 
-The current pilot is pinned to:
+Choose the provider in **Configuration → Owned local agent**, then select **Save & verify**:
 
-- provider protocol: OpenAI-compatible;
-- endpoint: `https://ai.sumopod.com/v1`;
-- model: `deepseek-v4.1-flash:netra`; and
-- credential source: `~/sumopod-ai-api-key`, read only by the backend.
+| Preset | Provider | Default model | Base URL | Key file |
+| --- | --- | --- | --- | --- |
+| Sumopod (MTA), the default | OpenAI-compatible | `deepseek-v4.1-flash:netra` | `https://ai.sumopod.com/v1` | `~/sumopod-ai-api-key` |
+| OpenAI | OpenAI | `gpt-4o` | empty (api.openai.com) | required |
+| Anthropic | Anthropic | `claude-sonnet-4-6` | optional, for a proxy | required |
+| Google Gemini | Google (`GOOGLE_API_KEY`) | `gemini-2.5-flash` | none | required |
+| Ollama (local) | Ollama | `llama3.1` | `http://localhost:11434/v1` | none |
+| Custom OpenAI-compatible | OpenAI-compatible | you choose | required | required |
 
-Before enabling the prompt box, Studio verifies the exact model, checks function calling, authenticates the worker handshake, matches the worker to the canonical selected project and its current fingerprint, and confirms a draft-only tool surface. The credential value never enters browser state, evidence files, or the app bundle.
+The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), and non-empty; it holds the key alone. Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). An existing Sumopod configuration keeps working unchanged.
+
+The managed runtime includes the OpenAI and Google clients (OpenAI also serves Ollama and custom endpoints). It does not include the `anthropic` package, so the **Anthropic** preset fails verification with a message saying so until that package is added to the runtime lock.
+
+Before enabling the prompt box, Studio checks the configured model with a one-tool probe (the model must call `studio_probe`; for OpenAI-compatible endpoints it also checks `/models` when the endpoint has one), authenticates the worker handshake against the configured provider and model, matches the worker to the canonical selected project and its current fingerprint, and confirms a draft-only tool surface for each mode. The agent panel shows the active provider and model.
 
 Choose a mode in the agent composer.
 
