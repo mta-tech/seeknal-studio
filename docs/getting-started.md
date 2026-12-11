@@ -63,6 +63,8 @@ Options:
 
 The first launch opens the included `demo/` project (`commerce_analytics`), which uses synthetic CSV data.
 
+The first graph load after setup can take 20–45 seconds while the operating system's file caches warm up (measured on a fresh clone on an external disk); later loads take a few seconds. The agent's first readiness check in a session takes about 10–30 seconds.
+
 1. The **Graph** view shows the pipeline's sources and transforms. Select a node to see its dependencies, then open its definition in **YAML**.
 2. Use **Run pipeline** to execute it. Progress and output appear in **Logs**.
 3. Select a node after the run to preview its materialized rows, or open the **SQL REPL** and select **Start REPL** to query the outputs (`.tables`, `.schema <table>`).
@@ -94,7 +96,7 @@ Open **Configuration** in the activity rail and find **Owned local agent**.
 
    The file must be a regular file (not a symlink), mode `600`, at most 4 KB, and contain only the key on one line. Studio reads it only in its backend; the key never reaches the browser, status responses, or logs. Prefer an editor over `printf` if your shell history is shared.
 
-4. Select **Save & verify**. Studio checks that the model answers with a tool call and that the agent is bound to the open project. The agent panel then shows **Ready · verified** with the provider and model.
+4. Select **Save & verify**. Studio checks that the model answers with a tool call and that the agent is bound to the open project. This usually takes 10–30 seconds; a slow or local model can take up to 2 minutes. The agent panel then shows **Ready · verified** with the provider and model. If the new settings fail verification, they are not saved and Studio restores the previous ones.
 
 Settings (without the key) are saved in `~/Library/Application Support/Seeknal Studio/agent.json`; Studio uses that same path on Linux.
 
@@ -123,6 +125,7 @@ To run a project on another machine, open **Configuration → Workspaces → Add
 
 | Symptom | What to do |
 | --- | --- |
+| The first graph load is slow | Expected right after setup: 20–45 s while caches warm, then a few seconds. |
 | The graph shows "Seeknal bridge timed out during graph" | The runtime lacks bytecode. Run `python3 runtime_setup.py --python "$(uv python find 3.11)"`, check `--check` reports `"bytecode_compiled": true`, then select **Retry** in the graph. |
 | The browser shows `403 Open Seeknal Studio from the app` | The tab has no Studio session. Open the link from the printed **Access link file** (it changes on every launch), in the same browser. Allow cookies for `127.0.0.1`. |
 | `cannot listen on 127.0.0.1:<port>` | Another process uses that port. Omit `--port`, or choose another one. |
