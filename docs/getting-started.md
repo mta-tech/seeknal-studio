@@ -21,12 +21,12 @@ Browser mode does not need the Webframe binary that the desktop window uses.
 ## Install
 
 ```sh
-git clone git@github.com:mta-tech/seeknal-studio.git
+git clone https://github.com/mta-tech/seeknal-studio.git
 cd seeknal-studio
 python3 runtime_setup.py --python "$(uv python find 3.11)"
 ```
 
-`runtime_setup.py` creates `.runtime/venv`, installs the 152 hash-locked distributions including Seeknal 2.14.0, and compiles them to bytecode. The first run takes about 4 to 6 minutes, most of it downloading packages; later runs reuse the cache.
+`runtime_setup.py` creates `.runtime/venv`, installs the 154 hash-locked distributions including Seeknal 2.14.0, and compiles them to bytecode. The first run takes about 4 to 6 minutes, most of it downloading packages; later runs reuse the cache.
 
 Check the result at any time:
 
@@ -79,7 +79,7 @@ Open **Configuration** in the activity rail and find **Owned local agent**.
    | --- | --- |
    | Sumopod (MTA), the default | A Sumopod key. Model `deepseek-v4.1-flash:netra`, base URL `https://ai.sumopod.com/v1`. |
    | OpenAI | An OpenAI API key. Leave the base URL empty for api.openai.com. |
-   | Anthropic | An Anthropic API key; base URL optional (for a proxy). Not usable yet: the managed runtime lacks the `anthropic` package and verification says so. |
+   | Anthropic | An Anthropic API key; base URL optional (for a proxy). |
    | Google Gemini | A Gemini API key. No base URL. |
    | Ollama (local) | A running Ollama server (default `http://localhost:11434/v1`) and a model that supports tool calling. No key. |
    | Custom OpenAI-compatible | The endpoint's `/v1` base URL and its key. |
@@ -92,7 +92,7 @@ Open **Configuration** in the activity rail and find **Owned local agent**.
    chmod 600 ~/openai-api-key
    ```
 
-   The file must be a regular file (not a symlink), mode `600`, and not empty. Studio reads it only in its backend; the key never reaches the browser, status responses, or logs. Prefer an editor over `printf` if your shell history is shared.
+   The file must be a regular file (not a symlink), mode `600`, at most 4 KB, and contain only the key on one line. Studio reads it only in its backend; the key never reaches the browser, status responses, or logs. Prefer an editor over `printf` if your shell history is shared.
 
 4. Select **Save & verify**. Studio checks that the model answers with a tool call and that the agent is bound to the open project. The agent panel then shows **Ready · verified** with the provider and model.
 
@@ -135,4 +135,3 @@ To run a project on another machine, open **Configuration → Workspaces → Add
 - Browser mode is for a machine where you are the only user. Browsers send the Studio cookie to every `127.0.0.1` port, so another local user's web server could capture it. The one-time bootstrap link can also appear in your browser history; it stops working when Studio exits. See [Local access token](../README.md#local-access-token).
 - Windows is not supported.
 - Agent and run history last only while the Studio service runs.
-- The Anthropic preset needs the `anthropic` package, which the managed runtime does not include yet.

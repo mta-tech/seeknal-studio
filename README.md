@@ -8,7 +8,7 @@ The included projects use synthetic local CSV data. Studio does not connect to p
 
 ```sh
 uv python install 3.11
-git clone git@github.com:mta-tech/seeknal-studio.git && cd seeknal-studio
+git clone https://github.com/mta-tech/seeknal-studio.git && cd seeknal-studio
 python3 runtime_setup.py --python "$(uv python find 3.11)"   # about 4–6 minutes the first time
 python3 launch.py --browser                                  # opens the demo in your browser
 # then choose an AI provider in Configuration → Owned local agent
@@ -52,7 +52,7 @@ runs, and outside run-state changes invalidate the scoped preview receipt.
 Running Studio from this checkout currently expects:
 
 - the Studio-managed Seeknal 2.14.0 runtime at `.runtime/venv`;
-- the source-built Webframe binary at `../webframe-evaluation/bin/webframe`;
+- for the desktop window only, the source-built Webframe binary at `../webframe-evaluation/bin/webframe` (or `SEEKNAL_WEBFRAME`). Browser mode (`--browser`) does not need it;
 - `uv` plus a Python 3.11 or newer interpreter to create the managed runtime; and
 - for the AI agent, an owner-only key file for the configured provider (by default a Sumopod key in `~/sumopod-ai-api-key`), or a local Ollama server.
 
@@ -142,9 +142,9 @@ Choose the provider in **Configuration → Owned local agent**, then select **Sa
 | Ollama (local) | Ollama | `llama3.1` | `http://localhost:11434/v1` | none |
 | Custom OpenAI-compatible | OpenAI-compatible | you choose | required | required |
 
-The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), and non-empty; it holds the key alone. Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). An existing Sumopod configuration keeps working unchanged.
+The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), at most 4 KB, and hold the key alone on one line without spaces (so, for example, an SSH private key is refused). Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). An existing Sumopod configuration keeps working unchanged.
 
-The managed runtime includes the OpenAI and Google clients (OpenAI also serves Ollama and custom endpoints). It does not include the `anthropic` package, so the **Anthropic** preset fails verification with a message saying so until that package is added to the runtime lock.
+The managed runtime includes the OpenAI, Anthropic and Google clients (OpenAI also serves Ollama and custom endpoints). A runtime created before the `anthropic` package was added to the lock needs `python3 runtime_setup.py --python "$(uv python find 3.11)"` once; until then the **Anthropic** preset fails verification with a message saying so.
 
 Before enabling the prompt box, Studio checks the configured model with a one-tool probe (the model must call `studio_probe`; for OpenAI-compatible endpoints it also checks `/models` when the endpoint has one), authenticates the worker handshake against the configured provider and model, matches the worker to the canonical selected project and its current fingerprint, and confirms a draft-only tool surface for each mode. The agent panel shows the active provider and model.
 
@@ -323,7 +323,7 @@ The v1 builder checks uv, a standalone CPython 3.11.11 build and the arm64
 Webframe before creating the artifact, packages only the explicit synthetic demo
 sources, and records source hashes in `source-manifest.json`. Existing bundles
 are preserved. The app carries its own runtime: a python-build-standalone
-CPython 3.11 tree with the 152 locked distributions in
+CPython 3.11 tree with the 154 locked distributions in
 `Contents/Resources/runtime/python`, plus `uv` and a `seeknal` shim in
 `Contents/Resources/runtime/tools`. It does not use `.runtime/venv`, and it
 refuses to launch if its bundled runtime fails the identity check. By default
