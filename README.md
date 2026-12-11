@@ -359,3 +359,7 @@ remain future work.
 The editor uses an advisory HTTP interface rather than an LSP server or
 refactoring engine. The artifact supports trusted local pilot projects; v1
 candidate verification does not establish a production deployment.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
