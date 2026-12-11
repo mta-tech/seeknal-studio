@@ -22,6 +22,7 @@ if str(RUNTIME.sdk_root) not in sys.path:
     sys.path.insert(0, str(RUNTIME.sdk_root))
 
 import agent_worker  # noqa: E402
+from agent_runtime import DEFAULT_CONFIG  # noqa: E402
 from engine_bridge import GRAPH_TIMEOUT_SECONDS  # noqa: E402
 
 
@@ -85,7 +86,7 @@ class FailedTurnDraftTests(unittest.TestCase):
 
         lines = [
             json.dumps({"project_path": str(ROOT / "demo"), "nonce": "n", "token": "t",
-                        "config": {"api_key_file": "/unused"}}),
+                        "config": {**DEFAULT_CONFIG, "api_key_file": "/unused"}}),
             json.dumps({"operation": "ask", "request_id": "r1", "session_id": "s1",
                         "question": "build it", "context": {"mode": "build"}}),
         ]
@@ -137,10 +138,7 @@ class ModelTurnTests(unittest.TestCase):
             for chunk in script(len(seen), messages, info):
                 yield chunk
 
-        config = {
-            "provider": "openai", "model": agent_worker.DEFAULT_MODEL,
-            "base_url": agent_worker.DEFAULT_BASE_URL, "sdk_root": str(RUNTIME.sdk_root),
-        }
+        config = {**DEFAULT_CONFIG, "sdk_root": str(RUNTIME.sdk_root)}
         real_create_agent = seeknal_agent.create_agent
         model = FunctionModel(stream_function=stream)
 

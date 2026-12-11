@@ -24,7 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
+from agent_runtime import DEFAULT_CONFIG as DEFAULT_AGENT_CONFIG, AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
 from app_paths import inside_app_bundle
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
@@ -1596,12 +1596,6 @@ LINT = LintClient(PROJECT)
 JOBS = JobStore()
 
 
-DEFAULT_AGENT_CONFIG = {
-    "provider": "openai",
-    "model": "deepseek-v4.1-flash:netra",
-    "base_url": "https://ai.sumopod.com/v1",
-    "api_key_file": "~/sumopod-ai-api-key",
-}
 
 
 def safe_agent_error(error: Exception) -> str:
@@ -1649,6 +1643,13 @@ class AgentService:
             "state": "not_started",
         }
 
+    def _provider_identity(self, runtime=None) -> dict[str, str]:
+        """The configured provider and model, or the built-in default before a runtime exists."""
+        runtime = runtime or self.runtime
+        identity = getattr(runtime, "provider_identity", None)
+        configured = identity() if callable(identity) else DEFAULT_AGENT_CONFIG
+        return {"provider": configured["provider"], "model": configured["model"]}
+
     def _cache_status(self, status: dict) -> dict:
         sanitized = {"mode": self.mode, **status}
         with self.status_lock:
@@ -1673,22 +1674,23 @@ class AgentService:
         if self.mode == "external":
             return self.status()
         with self.start_lock:
+            identity = self._provider_identity()
             try:
+                if self.runtime is None:
+                    # AgentRuntime loads its private persisted configuration and
+                    # falls back to the built-in Sumopod default itself. Do not
+                    # rewrite persisted settings on every app launch.
+                    self.runtime = self._create_runtime()
+                identity = self._provider_identity()
                 self._cache_status({
                     "configured": True,
                     "healthy": False,
                     "ready": False,
                     "project_verified": False,
-                    "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"],
+                    **identity,
                     "state": "configuring",
                     "message": "Verifying provider and project identity",
                 })
-                if self.runtime is None:
-                    # AgentRuntime loads its private persisted configuration and
-                    # falls back to the same built-in pilot defaults itself.
-                    # Do not rewrite persisted settings on every app launch.
-                    self.runtime = self._create_runtime()
                 status = self.runtime.status()
                 if not status.get("ready") or not status.get("project_verified"):
                     raise RuntimeError(status.get("error") or "Owned agent readiness failed")
@@ -1701,8 +1703,7 @@ class AgentService:
                 self.runtime = None
                 self._cache_status({
                     "configured": False, "healthy": False, "ready": False,
-                    "project_verified": False, "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"], "state": "failed",
+                    "project_verified": False, **identity, "state": "failed",
                     "error": self.start_error,
                 })
         return self.status()
@@ -1794,13 +1795,13 @@ class AgentService:
                 return self._cache_status({**result, "state": "ready"})
             except Exception as error:
                 self.start_error = safe_agent_error(error)
+                identity = self._provider_identity(runtime)
                 runtime.close()
                 if self.runtime is runtime:
                     self.runtime = None
                 self._cache_status({
                     "configured": False, "healthy": False, "ready": False,
-                    "project_verified": False, "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"], "state": "failed",
+                    "project_verified": False, **identity, "state": "failed",
                     "error": self.start_error,
                 })
                 raise

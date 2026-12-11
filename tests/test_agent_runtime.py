@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 from agent_runtime import AgentRuntime, DEFAULT_CONFIG
-from agent_worker import ProviderHTTPError, SAFE_TOOL_NAMES, _safe_drafts_root, verify_provider, write_draft
+from agent_worker import SAFE_TOOL_NAMES, _safe_drafts_root, write_draft
 from runtime_resolver import resolve_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +44,7 @@ if config.get('fail_init'):
  print(json.dumps({'type':'fatal','error':'provider readiness failed'}),flush=True); raise SystemExit(1)
 tools = ['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user',
          'find_pipeline_nodes','focus_pipeline_node','propose_editor_edit']
-print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':'openai','model':'deepseek-v4.1-flash:netra','model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':tools}}),flush=True)
+print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':config['provider'],'model':config.get('hello_model',config['model']),'model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':tools}}),flush=True)
 for line in sys.stdin:
  request=json.loads(line)
  if request['operation']=='ask':
@@ -79,30 +79,6 @@ for line in sys.stdin:
   print(json.dumps({'type':'event','request_id':request['request_id'],'event':{'type':'tool_call','data':{'name':'draft_node'}}}),flush=True)
   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':True,'result':{'answer':'draft ready','events':[{'seq':1,'type':'tool_call','data':{'name':'draft_node'}}]}}),flush=True)
 '''
-
-
-class ProviderVerificationTests(unittest.TestCase):
-    def test_rejected_named_tool_choice_retries_and_requires_expected_call(self):
-        model_list = {"data": [{"id": DEFAULT_CONFIG["model"]}]}
-        for calls in ([{"function": {"name": "studio_probe"}}], []):
-            with self.subTest(calls=calls):
-                choices = []
-                def request(_url, _key, *, payload=None, timeout):
-                    if payload is None:
-                        return model_list
-                    choices.append(payload["tool_choice"])
-                    if len(choices) == 1:
-                        raise ProviderHTTPError(422, "completions")
-                    return {"choices": [{"message": {"tool_calls": calls}}]}
-
-                with mock.patch("agent_worker._request_json", side_effect=request):
-                    if calls:
-                        verify_provider(DEFAULT_CONFIG, "synthetic-key")
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "required tool call"):
-                            verify_provider(DEFAULT_CONFIG, "synthetic-key")
-                self.assertIsInstance(choices[0], dict)
-                self.assertEqual(choices[1:], ["auto"])
 
 
 class AgentRuntimeTests(unittest.TestCase):
@@ -369,12 +345,26 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(1, self.runtime._generation)
         self.assertEqual(results[0]["identity_nonce"], results[1]["identity_nonce"])
 
-    def test_config_requires_exact_provider_model_and_private_key(self):
-        with self.assertRaisesRegex(ValueError, "model must"):
-            self.runtime.configure({"model": "fallback-model"})
+    def test_config_validates_provider_settings_and_private_key(self):
+        with self.assertRaisesRegex(ValueError, "provider must be one of"):
+            self.runtime.configure({"provider": "mistral"})
+        with self.assertRaisesRegex(ValueError, "model is required"):
+            self.runtime.configure({"model": " "})
+        with self.assertRaisesRegex(ValueError, "unknown agent configuration field"):
+            self.runtime.configure({"api_key": "inline-secret"})
         os.chmod(self.key, 0o644)
         with self.assertRaisesRegex(ValueError, "owner-only"):
             self.runtime.configure({"api_key_file": str(self.key)})
+
+    def test_worker_identity_must_match_the_configured_model(self):
+        configured = self.runtime.configure({"model": "gpt-4o-mini", "api_key_file": str(self.key)})
+        self.assertTrue(configured["ready"], configured)
+        self.assertEqual(("openai", "gpt-4o-mini"), (configured["provider"], configured["model"]))
+        self.runtime.close()
+        self.runtime._config["hello_model"] = DEFAULT_CONFIG["model"]
+        mismatched = self.runtime.status()
+        self.assertFalse(mismatched["ready"])
+        self.assertIn("identity verification failed", mismatched["error"])
 
     def test_config_rejects_symlink_without_touching_destination(self):
         outside = self.root / "outside-config"
@@ -635,8 +625,13 @@ import json
 from pathlib import Path
 from agent_worker import verify_effective_tools
 project=Path(__import__('sys').argv[1])
-config={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
-print(json.dumps(verify_effective_tools(project,config,'test-only-key')))
+base={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
+providers=[{'provider':'openai','model':'deepseek-v4.1-flash:netra','base_url':'https://ai.sumopod.com/v1'},
+           {'provider':'google','model':'gemini-2.5-flash','base_url':''},
+           {'provider':'ollama','model':'llama3.1','base_url':'http://localhost:11434/v1'}]
+surfaces=[verify_effective_tools(project,{**base,**provider},'' if provider['provider']=='ollama' else 'test-only-key') for provider in providers]
+assert all(surface==surfaces[0] for surface in surfaces), surfaces
+print(json.dumps(surfaces[0]))
 """
         environment = {
             key: os.environ[key]
@@ -645,7 +640,7 @@ print(json.dumps(verify_effective_tools(project,config,'test-only-key')))
         }
         result = subprocess.run(
             [str(RUNTIME.python), "-c", script, str(self.project), str(RUNTIME.sdk_root), RUNTIME.dist_version],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=45,
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(0, result.returncode, result.stderr[-1000:])
         self.assertEqual(sorted(SAFE_TOOL_NAMES), json.loads(result.stdout.strip().splitlines()[-1]))

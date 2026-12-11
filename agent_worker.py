@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
 from importlib import metadata
+from urllib.parse import urlsplit
 import uuid
 
 from agent_runtime import AgentContext, EditorContext, MAX_EDITOR_PROPOSAL_BYTES, validate_agent_context
@@ -35,10 +37,19 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import ModelMessage
     from studio_lint import SchemaResolver
 
-DEFAULT_PROVIDER = "openai"
-DEFAULT_MODEL = "deepseek-v4.1-flash:netra"
-DEFAULT_BASE_URL = "https://ai.sumopod.com/v1"
 EXPECTED_SDK_VERSION = "2.14.0"
+PROVIDER_LABELS = {
+    "openai": "OpenAI-compatible provider", "anthropic": "Anthropic",
+    "google": "Google Gemini", "ollama": "Ollama",
+}
+# The package pydantic-ai imports for each provider's model class.
+PROVIDER_PACKAGES = {"openai": "openai", "anthropic": "anthropic", "google": "google.genai", "ollama": "openai"}
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+PROBE_TIMEOUT_SECONDS = 30
+# Cleared before the selected provider's settings are set, so nothing from
+# another provider (or the parent environment) can steer a request.
+_PROVIDER_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "OLLAMA_", "SEEKNAL_ASK_")
+_PROVIDER_ENV_NAMES = ("GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI")
 SAFE_TOOL_NAMES = (
     "read_pipeline",
     "search_pipelines",
@@ -375,8 +386,14 @@ def _alternative_name(file_name: str) -> str:
     return f"{stem}_{uuid.uuid4().hex[:6]}{dot}{suffix}"
 
 
-def _read_api_key(path_value: str) -> str:
-    path = Path(path_value).expanduser().resolve()
+def _read_api_key(config: dict) -> str:
+    """Read the provider key from its owner-only file; Ollama takes no key."""
+    if config.get("provider") == "ollama":
+        return ""
+    raw = Path(str(config.get("api_key_file") or "")).expanduser()
+    if raw.is_symlink():
+        raise ValueError("configured API key file is missing or unsafe")
+    path = raw.resolve()
     if not path.is_file() or path.is_symlink():
         raise ValueError("configured API key file is missing or unsafe")
     if path.stat().st_mode & 0o077:
@@ -393,14 +410,9 @@ class ProviderHTTPError(RuntimeError):
         super().__init__(f"Agent provider rejected {endpoint} (HTTP {code})")
 
 
-def _request_json(url: str, key: str, *, payload: dict | None = None, timeout: int = 30) -> dict:
-    data = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        method="POST" if payload is not None else "GET",
-    )
+def _request_json(url: str, key: str, *, timeout: int = 30) -> dict:
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    request = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             result = json.load(response)
@@ -408,67 +420,148 @@ def _request_json(url: str, key: str, *, payload: dict | None = None, timeout: i
         raise ProviderHTTPError(error.code, url.rsplit("/", 1)[-1]) from error
     except urllib.error.URLError as error:
         raise RuntimeError("provider is unreachable") from error
+    except ValueError as error:
+        raise RuntimeError("provider returned an invalid JSON response") from error
     if not isinstance(result, dict):
         raise RuntimeError("provider returned an invalid JSON response")
     return result
 
 
-def verify_provider(config: dict, key: str) -> None:
-    if config.get("provider") != DEFAULT_PROVIDER:
-        raise ValueError("pilot requires the OpenAI-compatible provider")
-    if config.get("model") != DEFAULT_MODEL:
-        raise ValueError(f"pilot requires exact model {DEFAULT_MODEL}")
-    if config.get("base_url", "").rstrip("/") != DEFAULT_BASE_URL:
-        raise ValueError("pilot requires the verified Sumopod endpoint")
-    models = _request_json(f"{DEFAULT_BASE_URL}/models", key, timeout=10)
-    ids = {
-        item.get("id")
-        for item in models.get("data", [])
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    }
-    if DEFAULT_MODEL not in ids:
-        raise RuntimeError(f"exact model {DEFAULT_MODEL} is unavailable")
-    probe_url = f"{DEFAULT_BASE_URL}/chat/completions"
-    probe_payload = {
-        "model": DEFAULT_MODEL,
-        "messages": [{"role": "user", "content": "Call studio_probe exactly once."}],
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "studio_probe",
-                "description": "Verify function calling for Seeknal Studio.",
-                "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
-            },
-        }],
-        "tool_choice": {"type": "function", "function": {"name": "studio_probe"}},
-        "max_tokens": 32,
-    }
+def _check_model_list(config: dict, key: str) -> None:
+    """Soft check for OpenAI-compatible endpoints: use /models only where it exists."""
+    base_url = (config.get("base_url") or OPENAI_DEFAULT_BASE_URL).rstrip("/")
     try:
-        probe = _request_json(probe_url, key, payload=probe_payload, timeout=15)
+        listing = _request_json(f"{base_url}/models", key, timeout=10)
     except ProviderHTTPError as error:
-        if error.code != 422:
-            raise
-        # Some provider routes reject a named tool choice. Still require the
-        # model to return the expected call before granting readiness.
-        probe_payload["tool_choice"] = "auto"
-        probe = _request_json(probe_url, key, payload=probe_payload, timeout=15)
-    choices = probe.get("choices") or []
-    calls = choices[0].get("message", {}).get("tool_calls", []) if choices else []
-    if not calls or calls[0].get("function", {}).get("name") != "studio_probe":
-        raise RuntimeError("exact model did not return the required tool call")
+        if error.code in (401, 403):
+            raise RuntimeError(f"the provider rejected the API key (HTTP {error.code})") from None
+        return  # no model list here; the tool-call probe decides
+    except RuntimeError as error:
+        if "unreachable" in str(error):
+            host = urlsplit(base_url).hostname
+            raise RuntimeError(f"the provider at {host} is unreachable") from None
+        return
+    ids = {
+        item.get("id") for item in listing.get("data", []) if isinstance(item, dict)
+    } if isinstance(listing.get("data"), list) else set()
+    ids.discard(None)
+    if ids and config["model"] not in ids:
+        raise RuntimeError(f"model {config['model']} is not offered by the configured endpoint")
+
+
+def _probe_error(config: dict, error: BaseException) -> str:
+    from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
+
+    label = PROVIDER_LABELS[config["provider"]]
+    if isinstance(error, ModelHTTPError):
+        return f"{label} rejected the readiness probe for {config['model']} (HTTP {error.status_code})"
+    if isinstance(error, (UnexpectedModelBehavior, UsageLimitExceeded)):
+        return f"model {config['model']} did not complete the required studio_probe tool call"
+    if isinstance(error, ImportError):
+        return f"the {label} client is not installed in the managed runtime"
+    # Never echo provider messages or response bodies: they may quote the request.
+    host = urlsplit(config.get("base_url") or "").hostname
+    where = f" at {host}" if host else ""
+    return f"{label} readiness probe failed{where} ({type(error).__name__})"
+
+
+def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
+    """Prove the configured model answers with a tool call.
+
+    The probe builds the same pydantic-ai model string Seeknal builds, offers a
+    single ``studio_probe`` output tool (so the model may not answer in text)
+    and requires that tool to be called. ``model`` replaces the provider model
+    in tests.
+    """
+    from pydantic_ai import Agent, ToolOutput
+    from pydantic_ai.usage import UsageLimits
+
+    provider = config.get("provider")
+    if provider not in PROVIDER_LABELS:
+        raise ValueError(f"unsupported agent provider {provider!r}")
+    if model is None:
+        package = PROVIDER_PACKAGES[provider]
+        try:
+            available = importlib.util.find_spec(package) is not None
+        except ModuleNotFoundError:
+            available = False
+        if not available:
+            raise RuntimeError(
+                f"the {PROVIDER_LABELS[provider]} provider needs the '{package.split('.')[0]}' "
+                "Python package, which the managed Seeknal runtime does not include"
+            )
+        _prepare_environment(config, key)
+        if provider == "openai":
+            _check_model_list(config, key)
+        from seeknal.ask.agents.providers import get_model_string
+
+        model = get_model_string(provider=provider, model=config["model"], api_key=key or None)
+    calls: list[bool] = []
+
+    def studio_probe(ready: bool) -> str:
+        """Confirm that Seeknal Studio can call tools on this model."""
+        calls.append(ready)
+        return "ready"
+
+    probe = Agent(
+        model,
+        output_type=ToolOutput(studio_probe, name="studio_probe"),
+        instructions="You are a readiness probe. Call the studio_probe tool exactly once with ready=true.",
+    )
+    try:
+        probe.run_sync(
+            "Call studio_probe now.",
+            usage_limits=UsageLimits(request_limit=3),
+            model_settings={"max_tokens": 256, "timeout": PROBE_TIMEOUT_SECONDS},
+        )
+    except Exception as error:
+        raise RuntimeError(_probe_error(config, error)) from None
+    if not calls:
+        raise RuntimeError(f"model {config['model']} did not call the required studio_probe tool")
 
 
 def _prepare_environment(config: dict, key: str) -> None:
-    os.environ["OPENAI_API_KEY"] = key
-    os.environ["OPENAI_BASE_URL"] = DEFAULT_BASE_URL
-    os.environ["SEEKNAL_ASK_OPENAI_BASE_URL"] = DEFAULT_BASE_URL
-    os.environ["SEEKNAL_ASK_LLM_PROVIDER"] = "openai"
-    os.environ["SEEKNAL_ASK_MODEL"] = DEFAULT_MODEL
+    """Expose only the selected provider's settings to Seeknal and pydantic-ai."""
+    for name in list(os.environ):
+        if name.startswith(_PROVIDER_ENV_PREFIXES) or name in _PROVIDER_ENV_NAMES:
+            del os.environ[name]
+    provider, base_url = config["provider"], config.get("base_url") or ""
+    os.environ["SEEKNAL_ASK_LLM_PROVIDER"] = provider
+    os.environ["SEEKNAL_ASK_MODEL"] = config["model"]
+    if provider == "openai":
+        os.environ["OPENAI_API_KEY"] = key
+        if base_url:
+            os.environ["OPENAI_BASE_URL"] = base_url
+            os.environ["SEEKNAL_ASK_OPENAI_BASE_URL"] = base_url
+    elif provider == "anthropic":
+        os.environ["ANTHROPIC_API_KEY"] = key
+        if base_url:
+            os.environ["ANTHROPIC_BASE_URL"] = base_url
+            os.environ["SEEKNAL_ASK_ANTHROPIC_BASE_URL"] = base_url
+    elif provider == "google":
+        os.environ["GOOGLE_API_KEY"] = key
+    elif provider == "ollama":
+        os.environ["OLLAMA_BASE_URL"] = base_url
+        os.environ["SEEKNAL_ASK_OLLAMA_URL"] = base_url
     for blocked in (
         "ATLAS_API_URL", "ATLAS_PORTAL_URL", "FIRECRAWL_API_KEY",
         "IBA_ENGINE_API_KEY", "IBA_STORAGE_API_KEY",
     ):
         os.environ.pop(blocked, None)
+
+
+def _create_agent(project: Path, config: dict, key: str):
+    """Seeknal's agent for the configured provider; base URLs travel in the environment."""
+    from seeknal.ask.agents.agent import create_agent
+
+    return create_agent(
+        project,
+        provider=config["provider"],
+        model=config["model"],
+        api_key=key or None,
+        include_web=False,
+        environment="gateway",
+    )
 
 
 def _sdk_identity(config: dict) -> dict[str, str]:
@@ -656,17 +749,9 @@ def _safe_toolset(mode: str):
 def verify_effective_tools(project: Path, config: dict, key: str) -> list[str]:
     """Prove the actual model request exposes exactly the Studio allowlist."""
     from pydantic_ai.models.test import TestModel
-    from seeknal.ask.agents.agent import create_agent
 
     _prepare_environment(config, key)
-    agent, deps, _history, _cost = create_agent(
-        project,
-        provider="openai",
-        model=DEFAULT_MODEL,
-        api_key=key,
-        include_web=False,
-        environment="gateway",
-    )
+    agent, deps, _history, _cost = _create_agent(project, config, key)
     exposed: set[str] = set()
     for mode in AGENT_MODES:
         model = TestModel(call_tools=[], custom_output_text="tool surface verified")
@@ -697,19 +782,11 @@ async def _run_turn(
     turn = TurnActions(project, context)
     global _turn_actions
     _turn_actions = turn
-    from seeknal.ask.agents.agent import create_agent
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai import AgentRunResultEvent
     from pydantic_ai.messages import FunctionToolCallEvent, FunctionToolResultEvent
 
-    agent, deps, _unused_history, _cost = create_agent(
-        project,
-        provider="openai",
-        model=DEFAULT_MODEL,
-        api_key=key,
-        include_web=False,
-        environment="gateway",
-    )
+    agent, deps, _unused_history, _cost = _create_agent(project, config, key)
     safety = """
 You are the project-bound agent in Seeknal Studio. Use the supplied node ID
 to resolve references such as "this node". Search the entire project when
@@ -818,7 +895,7 @@ def main() -> int:
         token = init["token"]
         config = init["config"]
         sdk_identity = _sdk_identity(config)
-        key = _read_api_key(config["api_key_file"])
+        key = _read_api_key(config)
         verify_provider(config, key)
         effective_tools = verify_effective_tools(project, config, key)
         fingerprint = project_fingerprint(project)
@@ -830,8 +907,8 @@ def main() -> int:
             "project_path": str(project),
             "project_fingerprint": fingerprint,
             "proof": proof,
-            "provider": DEFAULT_PROVIDER,
-            "model": DEFAULT_MODEL,
+            "provider": config["provider"],
+            "model": config["model"],
             "model_verified": True,
             "tool_calling_verified": True,
             "capabilities": {"draft_only": True, "tools": effective_tools},
