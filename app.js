@@ -449,6 +449,8 @@ const state = {
   graphError: null,
   graphLoading: true,
   graphRefreshQueued: false,
+  graphRefreshFollowUp: null,
+  graphRefreshResolve: null,
   selectedFile: null,
   selectedNode: null,
   originalContent: "",
@@ -693,7 +695,7 @@ async function initialize() {
     state.project = project;
     state.files = Array.isArray(project.files) ? project.files : [];
     state.graphLoading = false;
-    if (state.graphRefreshQueued) { state.graphRefreshQueued = false; setTimeout(() => { void refreshGraph(); }, 0); }
+    if (state.graphRefreshQueued) setTimeout(runQueuedGraphRefresh, 0);
     state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
     state.graph = normalizeGraph(state.graphError ? {} : graph);
     state.jobs = Array.isArray(jobs.jobs) ? jobs.jobs : Array.isArray(jobs) ? jobs : [];
@@ -1790,8 +1792,12 @@ async function saveCurrentFile() {
 
 async function refreshGraph() {
   // A save or finished job during a refresh must still be reflected: queue
-  // one follow-up refresh instead of dropping the request.
-  if (state.graphLoading) { state.graphRefreshQueued = true; return; }
+  // one follow-up refresh, and let every queued caller await that follow-up.
+  if (state.graphLoading) {
+    state.graphRefreshQueued = true;
+    state.graphRefreshFollowUp ||= new Promise(resolve => { state.graphRefreshResolve = resolve; });
+    return state.graphRefreshFollowUp;
+  }
   state.graphLoading = true;
   state.graphRefreshQueued = false;
   if (state.graphError) { state.graphError = null; renderGraph(); }
@@ -1808,11 +1814,18 @@ async function refreshGraph() {
   } finally {
     state.graphLoading = false;
     renderGraph();
-    if (state.graphRefreshQueued) {
-      state.graphRefreshQueued = false;
-      void refreshGraph();
-    }
+    runQueuedGraphRefresh();
   }
+}
+
+function runQueuedGraphRefresh() {
+  if (!state.graphRefreshQueued) return;
+  state.graphRefreshQueued = false;
+  const resolve = state.graphRefreshResolve;
+  state.graphRefreshFollowUp = null;
+  state.graphRefreshResolve = null;
+  // refreshGraph reports its own errors and never rejects.
+  void refreshGraph().then(resolve, resolve);
 }
 
 function renderGraphUnavailable(root) {
@@ -2148,7 +2161,8 @@ function renderAgentStatus() {
   $("#settings-agent-authority").textContent = draftOnly ? "Inspect and draft only; apply/run denied" : "Unsafe or unavailable";
   let configStatus = state.agent.error || "Credentials stay in the backend and never enter page state.";
   if (ready) configStatus = `Verified ${state.agent.model}; project identity and draft-only policy are active.`;
-  else if (checking) configStatus = "Agent startup is running in the background…";
+  else if (checking) configStatus = state.agent.message || "Agent startup is running in the background…";
+  if (state.agent.setupError) configStatus = `Settings not saved: ${state.agent.setupError} · ${configStatus}`;
   $("#agent-config-status").textContent = configStatus;
   $("#agent-session-label").textContent = ready ? `${agentProviderLabel(state.agent)} · ${state.agent.model} · draft only` : "Draft-only pipeline copilot";
   $("#agent-configure").textContent = "Save & verify";
@@ -2798,15 +2812,20 @@ async function configureAgent() {
     if (body.provider !== "ollama" && !body.key_path) throw new Error("Enter the path of the API key file");
     if ($("#agent-preset").value === "custom" && !body.base_url) throw new Error("Enter the endpoint's base URL");
     const status = await api("/api/agent/config", { method: "POST", body });
-    state.agent = { ...state.agent, ...normalizeAgentStatus(status), formDirty: false };
+    state.agent = { ...state.agent, ...normalizeAgentStatus(status), formDirty: false, setupError: null };
     if (agentIsReady()) setStatus("Project-bound draft agent ready", "success");
     else if (agentIsConfiguring()) {
       setStatus("Agent startup continues in the background");
       startAgentReadinessWatch();
     } else throw new Error(state.agent.error || "Agent readiness, project identity, or draft-only policy verification failed");
   } catch (error) {
-    state.agent = { ...state.agent, state: "failed", ready: false, healthy: false, error: error.message };
-    setStatus(`Agent setup failed: ${error.message}`, "error");
+    // The backend keeps (or restores) the previous settings, so the running
+    // agent is not marked failed here: re-read its real status instead.
+    state.agent.setupError = error.message;
+    setStatus(`Agent settings not saved: ${error.message}`, "error");
+    state.agent.setupSubmitting = false;
+    renderAgentStatus();
+    startAgentReadinessWatch();
   } finally {
     state.agent.setupSubmitting = false;
     renderAgentStatus();

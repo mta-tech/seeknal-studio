@@ -141,6 +141,15 @@ console.log(JSON.stringify(saves));
         self.assertEqual("~/sumopod-ai-api-key", result[0]["payload"]["key_path"])
         self.assertEqual("/Users/me/sumopod-ai-api-key", result[1]["payload"]["key_path"])
 
+    def test_a_failed_save_does_not_mark_the_running_agent_failed(self):
+        configure = function_source("configureAgent")
+        failure = configure[configure.index("} catch (error) {"):]
+        self.assertNotIn('state: "failed"', failure)
+        self.assertNotIn("ready: false", failure)
+        self.assertIn("state.agent.setupError = error.message;", failure)
+        self.assertIn("startAgentReadinessWatch();", failure)
+        self.assertIn("Settings not saved: ${state.agent.setupError}", function_source("renderAgentStatus"))
+
     def test_agent_panel_shows_the_active_provider_and_model(self):
         status = function_source("renderAgentStatus")
         self.assertIn('$("#agent-session-label").textContent = ready ? `${agentProviderLabel(state.agent)} · ${state.agent.model} · draft only`', status)

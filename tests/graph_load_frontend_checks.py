@@ -78,28 +78,31 @@ const pending = [];
 const api = () => new Promise(resolve => pending.push(resolve));
 const elements = {};
 const $ = selector => (elements[selector] ||= { textContent: "" });
-const state = { graphLoading: false, graphError: null, graphRefreshQueued: false, graph: null, selectedFile: null };
+const state = { graphLoading: false, graphError: null, graphRefreshQueued: false, graphRefreshFollowUp: null, graphRefreshResolve: null, graph: null, selectedFile: null };
 const normalizeGraph = graph => graph;
 let renders = 0;
 const renderGraph = () => { renders += 1; };
 const scheduleDiagnostics = () => {};
 const setStatus = () => {};
 const showError = () => {};
-""" + function_source("refreshGraph") + r"""
+""" + function_source("refreshGraph") + function_source("runQueuedGraphRefresh") + r"""
 (async () => {
   const first = refreshGraph();
-  refreshGraph(); refreshGraph();                 // a save and a finished job during the refresh
+  const seen = [];
+  // A save and a finished job during the refresh: both await the follow-up.
+  const queued = [refreshGraph(), refreshGraph()].map(promise => promise.then(() => seen.push(state.graph && state.graph.version)));
   const during = pending.length;
   pending.shift()({ version: 1 }); await first;
   await new Promise(resolve => setTimeout(resolve, 0));
-  const followUps = pending.length;
+  const followUps = pending.length, beforeFollowUp = seen.length;
   pending.shift()({ version: 2 });
-  await new Promise(resolve => setTimeout(resolve, 0));
-  console.log(JSON.stringify({ during, followUps, after: pending.length, graph: state.graph, loading: state.graphLoading, queued: state.graphRefreshQueued }));
+  await Promise.all(queued);
+  console.log(JSON.stringify({ during, followUps, beforeFollowUp, seen, after: pending.length, graph: state.graph, loading: state.graphLoading, queued: state.graphRefreshQueued }));
 })();
 """
         result = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout)
-        self.assertEqual({"during": 1, "followUps": 1, "after": 0, "graph": {"version": 2}, "loading": False, "queued": False}, result)
+        self.assertEqual({"during": 1, "followUps": 1, "beforeFollowUp": 0, "seen": [2, 2], "after": 0,
+                          "graph": {"version": 2}, "loading": False, "queued": False}, result)
 
     def test_startup_does_not_wait_on_a_failed_graph(self):
         initialize = function_source("initialize")
