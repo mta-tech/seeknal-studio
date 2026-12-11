@@ -14,14 +14,10 @@ python3 launch.py --browser                                  # opens the demo in
 # then choose an AI provider in Configuration → Owned local agent
 ```
 
-The v1.0.0 candidate adds SQL completion and a verified, unsigned macOS arm64
-bundle build. See the [release plan](docs/plans/2026-11-12-feat-studio-v1-release-plan.md),
-[distribution contract](docs/studio-v1-distribution.md), and
-[release notes](docs/releases/studio-v1.0.0.md). The declared local/native/SSH release gates pass for the host-bound
-candidate at commit `b436838`; accessibility testing was explicitly deferred. Since
-commit `d99efd3` the builder bundles its own runtime (see [macOS development bundle](#macos-development-bundle));
-the v1 package gates have not been re-run against it. See the local
-`evidence/studio-v1/release-readiness.md` ledger.
+Seeknal Studio 1.0.0 runs from a source checkout in your browser. The macOS app
+bundle builder is development tooling and not part of the release (see
+[macOS development bundle](#macos-development-bundle) and the
+[distribution contract](docs/studio-v1-distribution.md)).
 
 ### SQL editor intelligence
 
@@ -80,7 +76,7 @@ To open the verified synthetic pilot, double-click **Open Seeknal Pilot.command*
 python3 open_pilot.py
 ```
 
-This fixed launcher accepts no project argument. It verifies `pilot/workspace/` against the source-only template and clears exactly `ATLAS_API_URL` and `ATLAS_PORTAL_URL` from the pilot child. Those unrelated operator settings cannot make the standalone synthetic fixture fail closed. The native launcher receipt confirms the exact model/project binding, a successful three-node run, a fresh three-row preview, and no recorded credential value.
+This fixed launcher accepts no project argument. It verifies `pilot/workspace/` against the source-only template and clears exactly `ATLAS_API_URL` and `ATLAS_PORTAL_URL` from the pilot child. Those unrelated operator settings cannot make the standalone synthetic fixture fail closed. The pilot uses the AI provider configured in Studio.
 
 For the ordinary commerce demo, run:
 
@@ -202,7 +198,7 @@ In the workspace form, set **Location** to **SSH remote host**, enter the host a
 - Agent provider settings and the key file are the host's (configure the provider while the remote workspace is open). Nothing is copied from this Mac.
 - Remote workspaces are never used as the startup project, so launching Studio never depends on the network.
 
-Live acceptance: `python tests/remote_ssh_e2e.py` (set `SEEKNAL_REMOTE_E2E_HOST` to the SSH host; the remote project defaults to `~/project/seeknal-studio-remote-demo`; receipt in `evidence/remote-ssh/receipt.json`).
+Live acceptance: `python tests/remote_ssh_e2e.py` (set `SEEKNAL_REMOTE_E2E_HOST` to the SSH host; the remote project defaults to `~/project/seeknal-studio-remote-demo`; it writes its receipt to the untracked `evidence/remote-ssh/` directory).
 
 ### Several Studios on one project
 
@@ -230,7 +226,7 @@ The clean editor shows its saved state without disabled Draft/Dry run/Apply butt
 
 ## SQL REPL
 
-Open the **SQL REPL** tab and select **Start REPL**. Studio starts a persistent, read-only Seeknal REPL bound to the selected project and its profile/environment context. It loads non-provider values from the project's `.env`; provider API keys and tokens are removed from the REPL process.
+Open the **SQL REPL** tab and select **Start REPL**. Studio starts a persistent, read-only Seeknal REPL bound to the selected project and its profile/environment context. It loads non-provider values from the project's `.env`. Model provider keys, and any variable named like a credential (ending in `_API_KEY`, `_APIKEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` or `_ACCESS_KEY`), are removed from the REPL process, except those Seeknal needs to reach data: `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN`, and names your `profiles.yml` interpolates as `${NAME}`.
 
 The REPL supports SQL plus:
 
@@ -262,51 +258,25 @@ python3 launch.py
 
 External gateway health does not attest project identity. Studio labels that mode as unverified and requires acknowledgement before sending a prompt.
 
-## Current IDE workflow verification
+## Testing
 
-The final current-source Seeknal 2.14 gate passed. The deterministic end-to-end receipt records 7/7 checks: managed PyPI identity; replay of the preserved real-turn event shape without another provider request; real YAML and Python CLI scaffolds; a three-row dry-run preview; exact apply; explicit pipeline run; persistent REPL query; a fresh verified worker nonce after Apply; isolated project switching; and unchanged canonical fixtures. The separate native package receipt passes 2/2 checks: all 12 packaged sources plus `.runtime/runtime-config.json` match the frozen source, the packaged backend launches on managed Seeknal 2.14.0, and closing the launcher stops it. See the [2.14 end-to-end receipt](evidence/seeknal-2.14/e2e-receipt.json), [package receipt](evidence/seeknal-2.14/package-receipt.json), and [13-entry bundle manifest](evidence/seeknal-2.14/bundle-manifest.json).
-
-The preserved real-agent observation records one actual provider turn on managed Seeknal 2.14.0 before the final rebind delta. Final deterministic replay verified that observed event shape and the answer/status deduplication without issuing another user turn; it does not claim a fresh full provider turn after the final source hash. The frozen runtime uses `pydantic-ai-slim==1.107.9` and `pydantic-deep==0.3.31`. [Independent review](evidence/seeknal-2.14/code-review.md) approved the upgrade after 12 focused runtime/compatibility tests and the broader 69-test scoped set; managed-runtime Pyright reported zero errors and warnings, Ruff and compilation passed, and all 152 locked distributions were compatible.
-
-The adjacent dirty Signal checkout and its editable Seeknal 2.12.0 environment were not upgraded or modified. Studio's Pydantic AI 1.107 streaming/native-tool compatibility, managed-interpreter binding, and SDK identity checks live in Studio code rather than changes to Seeknal package source. See [the 2.14 runtime guide](docs/runtime-2.14.md) and [runtime receipt](evidence/seeknal-2.14/runtime-receipt.json).
-
-The current frozen source passed a 14-check end-to-end workflow covering the real model draft, dirty-buffer review, hash-bound dry run and apply, explicit pipeline run, persistent REPL, SQL-to-REPL provenance, output reload, project switching, cleanup, and unchanged canonical pilot fixtures. See the [IDE workflow receipt](evidence/ide-workflow/receipt.json).
-
-The manual dirty-buffer regression separately proves that draft creation and dry run do not write the source, while explicit Apply writes the exact reviewed snapshot. The architecture review additionally confirms that newer editor changes are preserved instead of discarded. See the [manual dirty-buffer receipt](evidence/ide-workflow/manual-dirty-regression.json), [native observation](evidence/ide-workflow/manual-dirty-apply.png), and [architecture review](evidence/ide-workflow/architecture-review.md).
-
-The rebuilt development app matched all 11 packaged source files to the frozen source. In the actual packaged app, a typed canonical path switched project A to project B on the same port, reaped the old project processes, and reached **Ready · verified** with fresh project identity. See the [bundle manifest](evidence/ide-workflow/bundle-manifest.json) and [native package receipt](evidence/ide-workflow/native-package.json). This receipt and the 2.14 package receipt above were taken on host-bound builds that launched the checkout's `.runtime/venv`; they predate the bundled runtime and do not verify it.
-
-The macOS **Browse…** control launched the native folder picker, but the separate OS dialog was not addressable through Computer Use. Native-picker selection is therefore unverified; the typed-path fallback is verified. Independent review concluded **APPROVE** and architecture review concluded **CLEAR**. The focused frozen-source records show [99 unit tests](evidence/ide-workflow/final-unit-tests.txt) and [5 frontend checks](evidence/ide-workflow/final-frontend-tests.txt) passing. At documentation close, the final aggregate was rerunning after a test-fixture-only positive-PID publication race fix; no product defect or packaged-source change was identified.
-
-The earlier real-agent synthetic pilot evidence remains valid historical evidence for its own frozen source and fixture. The current IDE workflow receipt is the authority for the newer editor, project-switch, and persistent-REPL claims.
-
-## Historical pilot verification
-
-Run the offline regression suite and static checks:
+Run the unit suite with the managed runtime, clearing Python variables from your shell (and Atlas endpoints, so governed-project settings in your shell do not affect the tests):
 
 ```sh
-env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python -m unittest discover -s tests -v
-env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python tests/frontend_pilot_checks.py
-env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python -m unittest discover -s tests -p 'pilot_fixture_test.py' -v
-env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python -m py_compile server.py engine_bridge.py agent_runtime.py agent_worker.py launch.py build_app.py tests/pilot_e2e.py
+env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ -u ATLAS_API_URL -u ATLAS_PORTAL_URL \
+  .runtime/venv/bin/python -m unittest discover -s tests
+```
+
+It takes about 4 minutes and needs no network access or provider key; model turns are scripted with pydantic-ai test models.
+
+The frontend checks drive `app.js` with Node and are separate scripts:
+
+```sh
+for check in tests/*_checks.py; do python3 "$check"; done
 node --check app.js
 ```
 
-For the earlier frozen pilot source, the recorded verification passed 75 checks: 63 discovered regression tests, 9 frontend contract checks, and 3 source-only fixture checks. The receipts cover turn correlation, project identity mismatch, missing/failed provider readiness, draft-only tool policy, draft-path and symlink escape rejection, worker/descendant cancellation, API redaction, file/job serialization, hash-bound draft application, stale-output behavior, fixed-workspace validation, selective Atlas isolation, launcher ownership, and bundle boundaries.
-
-The real provider-backed acceptance command is:
-
-```sh
-env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python tests/pilot_e2e.py
-```
-
-That command makes a real, billable request to the configured AI provider (configure one first). It recreates and mutates only `pilot/workspace/` from the source-only template and requires the configured key file.
-
-The frozen-source browser acceptance run succeeded with the provider configured at the time. Its client UUID matched the runtime `turn_id`; it used only draft-safe tools, stopped before apply/run, displayed and validated the real diff, applied the exact reviewed SHA through an explicit action, ran the pipeline explicitly, and matched three output rows and lineage to the independent expected result. The receipt is [evidence/pilot/e2e-real.json](evidence/pilot/e2e-real.json); the earlier completed run remains in [evidence/pilot/e2e-real-first-success.json](evidence/pilot/e2e-real-first-success.json).
-
-A metamorphic check then added one synthetic paid order, observed the expected output change, restored the source, and recovered the original output. Native Webframe also loaded the verified project, real three-node graph, and three-row preview. See [evidence/pilot/e2e-metamorphic.json](evidence/pilot/e2e-metamorphic.json) and [evidence/pilot/e2e-native.json](evidence/pilot/e2e-native.json).
-
-These receipts verify the pilot and its input sensitivity. The asynchronous frontend regression records **Checking** → **Ready · verified**, and the native run independently confirms the real owned runtime ready against the completed project. The fixed launcher then repeated the real native run successfully while isolating only the two Atlas variables. Independent architecture review is **CLEAR**. The tracked goal still awaits the root workflow's final state audit and completion transition; these execution receipts do not perform that transition.
+`tests/test_e2e_process_checks.py` belongs to the unit suite. Scripts named `*_e2e.py`, `*_native.py` and `*_smoke.py` are live acceptance runs: some make real, billable requests to the configured AI provider, need an SSH host, or build the macOS app. Release verification records are kept outside this repository.
 
 ## macOS development bundle
 
@@ -346,9 +316,7 @@ directory, and runs the copy with a temporary HOME, a bare PATH and uv offline;
 run. Its latest passing run, with that option, recorded commit `75056e1` on a
 clean working tree; the receipt is not stored in this repository. It ran on
 the build machine only; the app has not been run on a second machine.
-Historical package evidence at
-[evidence/seeknal-2.14/package-receipt.json](evidence/seeknal-2.14/package-receipt.json)
-does not verify this candidate. The app is signed ad-hoc only, not notarized
+The app is signed ad-hoc only, not notarized
 and macOS arm64 only. `tests/studio_dmg_e2e.py` builds the app and its disk
 image and runs the app from the read-only image, from a copy and through
 LaunchServices, on the build machine. Developer ID signing, notarization, a

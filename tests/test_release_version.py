@@ -46,6 +46,18 @@ class PublicTreeTests(unittest.TestCase):
                 offenders.append(name.decode())
         self.assertEqual([], offenders)
 
+    def test_markdown_does_not_link_into_the_untracked_evidence_directory(self):
+        if shutil.which("git") is None or not (ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
+        names = subprocess.run(["git", "ls-files", "-z", "*.md"], cwd=ROOT, capture_output=True, check=True).stdout.split(b"\0")
+        link = re.compile(r"\]\(\s*<?(?:\./|\.\./)*evidence/")
+        offenders = [name.decode() for name in names if name and link.search((ROOT / name.decode()).read_text())]
+        self.assertEqual([], offenders)
+
+    def test_only_one_set_of_release_notes_for_the_version(self):
+        notes = sorted(path.name for path in (ROOT / "docs" / "releases").glob(f"*{VERSION}*"))
+        self.assertEqual([f"v{VERSION}.md"], notes)
+
     def test_lock_header_is_neutral(self):
         header = (ROOT / "requirements-runtime.lock.txt").read_text().splitlines()[:2]
         self.assertEqual([

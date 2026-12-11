@@ -50,8 +50,6 @@ The runtime receipt records:
 | System site packages | disabled |
 | Provenance | `managed-pypi` |
 
-See [`evidence/seeknal-2.14/runtime-receipt.json`](../evidence/seeknal-2.14/runtime-receipt.json) for the wheel and runtime identity and [`evidence/seeknal-2.14/runtime-freeze.txt`](../evidence/seeknal-2.14/runtime-freeze.txt) for the installed distribution snapshot.
-
 The existing dirty Signal checkout and its editable Seeknal 2.12.0 virtual environment were preserved. The upgrade does not claim that repository or its virtual environment was upgraded. Compatibility changes remain in Studio: adapters handle Pydantic AI 1.107 streaming and native tool events, subprocesses bind to the lexical managed-venv interpreter, and readiness reports the actual SDK distribution and module origin. The installed Seeknal package source remains the published wheel baseline.
 
 ## Verify locally
@@ -65,11 +63,7 @@ env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/v
 env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python -m unittest discover -s tests -p 'test_sdk214_compat.py' -v
 ```
 
-The runtime-specific commands above pass 7 resolver tests and 5 SDK compatibility tests. The [independent final review](../evidence/seeknal-2.14/code-review.md) also records the broader 69-test scoped set, managed-runtime Pyright with zero errors and warnings, Ruff and compilation passing, and all 152 locked distributions compatible. The checks cover managed identity under a polluted `PYTHONPATH`, the real CLI draft/dry-run/apply/run path, the persistent REPL, agent event/tool compatibility, cancellation, and project rebind behavior.
-
-The final deterministic browser acceptance passes 7/7 checks. It verifies the managed PyPI SDK identity, real YAML and Python CLI scaffolds, a three-row dry-run preview, exact apply, explicit run, persistent REPL results, a fresh worker nonce after the Apply fingerprint change, project-switch isolation, and unchanged canonical fixtures. See [`evidence/seeknal-2.14/e2e-receipt.json`](../evidence/seeknal-2.14/e2e-receipt.json).
-
-One real provider turn was observed on managed Seeknal 2.14.0 before the final rebind delta and preserved in [`real-agent-turn-observation.json`](../evidence/seeknal-2.14/real-agent-turn-observation.json). The final run replayed that observed event shape to verify one answer, one terminal status, and stable scrolling without making another provider request. This proves deterministic UI handling of the real event shape; it does not claim a fresh full model turn after the final source hash.
+The checks cover managed identity under a polluted `PYTHONPATH`, the real CLI draft/dry-run/apply/run path, the persistent REPL, agent event/tool compatibility, cancellation, and project rebind behavior. Release verification records are kept outside this repository.
 
 ## Runtime modes
 
@@ -96,8 +90,6 @@ Both digests must be 64 lowercase hex characters and the count a positive intege
 ## Local macOS bundle boundary
 
 `build_app.py` no longer points the app at `.runtime/venv`. It copies a python-build-standalone CPython 3.11.11 tree into `Contents/Resources/runtime/python`, installs the locked distributions straight into its `site-packages` with `uv pip sync --require-hashes --no-build`, adds `uv` and a `seeknal` shim under `Contents/Resources/runtime/tools`, and writes the schema-2 config. The source must be a standalone CPython; a virtualenv or conda interpreter is refused. See the [distribution contract](studio-v1-distribution.md) for prerequisites, flags and limits.
-
-The earlier final package QA passed 2/2 checks on a host-bound build: the bundle manifest matched 12 packaged source files and `.runtime/runtime-config.json` to the frozen source, the native app launched the managed 2.14.0 backend, and closing the launcher stopped it. That receipt predates the bundled runtime and does not verify it. See [`package-receipt.json`](../evidence/seeknal-2.14/package-receipt.json) and the [13-entry bundle manifest](../evidence/seeknal-2.14/bundle-manifest.json).
 
 Build only when `dist/Seeknal Studio.app` does not exist; the builder refuses to overwrite an existing bundle:
 
