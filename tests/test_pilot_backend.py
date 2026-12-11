@@ -45,6 +45,7 @@ class FakeAgent:
         self.project = project.resolve()
         self.config = None
         self.sessions = {}
+        self.last_context = None
         self.closed = False
 
     def status(self):
@@ -60,7 +61,8 @@ class FakeAgent:
         self.config = dict(payload)
         return self.status()
 
-    def start(self, question, session_id, turn_id):
+    def start(self, question, session_id, turn_id, context=None):
+        self.last_context = context
         session = {
             "session_id": session_id, "turn_id": turn_id,
             "status": "running", "events": [],
@@ -77,6 +79,9 @@ class FakeAgent:
             return None
         self.sessions[session_id]["status"] = "cancelled"
         return dict(self.sessions[session_id])
+
+    def busy(self):
+        return any(session["status"] == "running" for session in self.sessions.values())
 
     def close(self):
         self.closed = True
@@ -158,6 +163,44 @@ class PilotBackendHTTPTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertEqual("cancelled", cancelled["status"])
 
+    def test_context_accepts_project_editor_only_in_edit_mode(self):
+        path = "seeknal/transforms/customer_ltv.yml"
+        request = {
+            "question": "Update the calculation", "session_id": "context_editor",
+            "turn_id": "f908461e-9f67-4a8d-8620-8d6b618183fb",
+        }
+        self.addCleanup(self.agent.sessions.pop, request["session_id"], None)
+        editor = {"path": path, "content": "\n" * (256 * 1024)}
+        context = {"mode": "edit", "node_id": "transform.customer_ltv", "editor": editor}
+        status, started = self.request("/api/agent/ask", method="POST", payload={**request, "context": context})
+        self.assertEqual(202, status)
+        self.assertEqual(context, self.agent.last_context)
+        self.assertNotIn("context", started)
+        for invalid in (
+            {"mode": "edit"},
+            {"mode": "ask", "editor": editor},
+            {"mode": "ask", "node_id": ["transform.customer_ltv"]},
+            {"mode": "edit", "editor": {"path": "seeknal/../../outside.yml", "content": "test"}},
+            {"mode": "edit", "editor": {"path": "seeknal/transforms/missing.yml", "content": "test"}},
+            {"mode": "edit", "editor": {**editor, "content": editor["content"] + "x"}},
+        ):
+            with self.subTest(mode=invalid["mode"], path=invalid.get("editor", {}).get("path")):
+                status, rejected = self.request("/api/agent/ask", method="POST", payload={**request, "context": invalid})
+                self.assertEqual(400, status, rejected)
+                self.assertEqual(context, self.agent.last_context)
+
+    def test_external_gateway_takes_questions_without_pipeline_context(self):
+        service = self.server.AgentService()
+        service.mode = "external"
+        turn_id = "0b9f1f0e-6a8e-4c11-9a51-8f3f5d7c2a10"
+        with mock.patch.object(self.server, "gateway_request", return_value={"answer": "ok"}) as gateway:
+            with self.assertRaisesRegex(ValueError, "owned Studio agent"):
+                service.start("Which node?", "external_s", turn_id, {"mode": "ask"})
+            gateway.assert_not_called()
+            response = service.start("Which node?", "external_s", turn_id)
+        self.assertEqual(turn_id, response["turn_id"])
+        self.assertNotIn("context", gateway.call_args.args[1])
+
     def test_turn_id_is_required_and_old_turn_is_not_accepted_as_new(self):
         first_turn = "e691b28b-dd6f-4f13-8d7c-385362764b2a"
         status, _first = self.request(
@@ -206,6 +249,13 @@ class PilotBackendHTTPTests(unittest.TestCase):
         self.assertNotIn("key_path", response)
         self.assertNotIn("api_key", json.dumps(response).lower())
         self.assertEqual(payload, self.agent.config)
+
+    def test_configuration_file_errors_return_json(self):
+        with mock.patch.object(self.agent, "configure", side_effect=PermissionError(13, "Permission denied", "/private/key")):
+            status, response = self.request("/api/agent/config", method="POST", payload={})
+        self.assertEqual(400, status)
+        self.assertIn("Permission denied", response["error"])
+        self.assertNotIn("/private/key", response["error"])
 
     def test_failed_configuration_returns_non_success(self):
         original = self.agent.configure

@@ -86,13 +86,27 @@ To open another trusted Seeknal project:
 python3 launch.py --project /absolute/path/to/seeknal-project
 ```
 
-The normal launcher preserves the project's governance environment, including Atlas variables; only the fixed synthetic-pilot launcher removes those two variables. Use `--browser` to open the same interface in the system browser. Set `SEEKNAL_WEBFRAME` only when the binary lives elsewhere. Use the runtime overrides described above only to select another verified Seeknal 2.14.0 environment.
+The normal launcher preserves the project's governance environment, including Atlas variables. The fixed synthetic-pilot launcher removes those two variables. Set `SEEKNAL_WEBFRAME` when the binary lives elsewhere. Use the runtime overrides described above to select another verified Seeknal 2.14.0 environment.
 
 Both launchers select an available loopback port, start the Studio service, wait for readiness, and open Webframe. Closing the window stops the owned service and agent process. On macOS, service logs are stored under `~/Library/Logs/Seeknal Studio/`.
 
+### Run Studio in a browser
+
+The browser workbench includes the project explorer, pipeline graph, YAML and Python editor, run logs, SQL REPL, workspace settings, and project-bound agent.
+
+```sh
+python3 launch.py --browser --project /absolute/path/to/seeknal-project
+```
+
+This starts the local Studio service and opens the workbench in your default browser. Keep the launcher running while you work. Press **Ctrl+C** in the launch terminal to stop the service.
+
+To choose the browser yourself or start the service from a terminal without opening a tab, add `--no-open`. Open the URL from the private file printed as **Access link file** on the same machine. The Studio service listens on loopback and continues to manage local and SSH workspaces.
+
+Browser mode isolates Studio less than the app window on a shared machine: use it only on a machine where you are the only user (see the limitations under [Local access token](#local-access-token)). The one-time bootstrap link (`http://127.0.0.1:<port>/?studio_session=…`) can appear in the browser's history. It stops working when the launcher exits, but treat it as private while Studio runs.
+
 ### Local access token
 
-Each app launch creates a random browser secret and hands it to the local service (or SSH gateway) through a private environment variable. A loopback request is served only when it carries the port-scoped `seeknal_studio_<port>` cookie (HttpOnly, SameSite=Strict) or the secret in the `X-Seeknal-Studio-Token` header; anything else gets `403 Open Seeknal Studio from the app`, so other users and processes on this machine cannot drive Studio. The browser obtains the cookie once from `http://127.0.0.1:<port>/?studio_session=<secret>`, which redirects to `/`; the query is never accepted on `/api` paths. Webframe receives the secret through its environment rather than its command line, and `--browser` opens the one-time link. If cookies are blocked, the window tries the bootstrap once per tab and then shows the message.
+Each app launch creates a random browser secret and hands it to the local service (or SSH gateway) through a private environment variable. A loopback request is served only when it carries the port-scoped `seeknal_studio_<port>` cookie (HttpOnly, SameSite=Strict) or the secret in the `X-Seeknal-Studio-Token` header; anything else gets `403 Open Seeknal Studio from the app`, so other users and processes on this machine cannot drive Studio. The browser obtains the cookie once from `http://127.0.0.1:<port>/?studio_session=<secret>`, which redirects to `/`; the query is never accepted on `/api` paths. Webframe receives the secret through its environment. Browser mode uses the private access URL to establish the same session. If cookies are blocked, the window tries the bootstrap once per tab and then shows the message.
 
 The launcher binds the loopback port once and hands that listening socket to every service incarnation, so the port is never free during a workspace switch or reconnect; requests made during a restart wait in the socket backlog. The same secret is reused for the whole launch. The launcher's readiness probe sends no credential: the service answers a random challenge with an HMAC proof that it holds the secret.
 
@@ -116,16 +130,13 @@ The current pilot is pinned to:
 
 Before enabling the prompt box, Studio verifies the exact model, checks function calling, authenticates the worker handshake, matches the worker to the canonical selected project and its current fingerprint, and confirms a draft-only tool surface. The credential value never enters browser state, evidence files, or the app bundle.
 
-The agent can inspect pipeline definitions and create files under `.seeknal/drafts`. It cannot validate, apply, run, execute Python or SQL, publish, or ingest. Those actions remain explicit Studio controls.
+Choose a mode in the agent composer.
 
-The controlled workflow is:
+- **Ask** uses the selected node as context. Ask where a table or column comes from, then select **Focus** on a result to see the matching node and its immediate dependencies in the graph.
+- **Build pipeline** takes a description and can create multiple YAML or Python drafts in `.seeknal/drafts`. Open the draft files from the answer. For dependent drafts, review and apply upstream nodes first.
+- **Edit tab** is also available from **Ask AI** in the editor. Sending shares the current pipeline YAML or Python buffer, including unsaved edits, with the configured model. Review the suggested replacement and select **Insert into editor** to accept it as one undoable edit.
 
-1. Ask the agent to inspect the selected project and create a draft.
-2. Open **Review drafts** and inspect the real destination diff.
-3. Select **Validate draft** to run Seeknal validation.
-4. Select **Apply changes** to apply the exact reviewed and validated content.
-5. Select **Run pipeline** explicitly.
-6. Inspect the materialized output and lineage.
+Use the editor’s **Dry run** and **Apply draft** actions to promote a generated draft. The editor’s existing save workflow applies to inserted suggestions. Run the pipeline from the Studio controls to materialize its output.
 
 Source and destination hashes bind review approval to the applied content. A changed draft or destination requires a fresh review. Applying a draft never starts a pipeline run automatically.
 

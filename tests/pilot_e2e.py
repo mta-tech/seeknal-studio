@@ -214,7 +214,7 @@ def main() -> None:
             "if(url.endsWith('/api/agent/ask')&&typeof init.body==='string'){"
             "window.__pilotAgentAskBody=JSON.parse(init.body)}return original(input,init)};return true})()"
         )
-        browser_eval(f"(async()=>{{await studio.askAgent({json.dumps(PROMPT)});return true}})()", timeout=700)
+        browser_eval(f"(async()=>{{await studio.askAgent({json.dumps(PROMPT)},{{context:{{mode:'build'}}}});return true}})()", timeout=700)
         ask_body = browser_eval("window.__pilotAgentAskBody")
         assert ask_body.get("session_id") == session_id, ask_body
         turn_id = ask_body.get("turn_id")

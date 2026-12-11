@@ -16,6 +16,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
+# The graph cold-starts Seeknal and reads every definition. Studio's service and
+# its agent worker both wait this long for one graph snapshot.
+GRAPH_TIMEOUT_SECONDS = 90
+
 
 def draft_options() -> dict:
     """Return draft capabilities from the installed Seeknal runtime."""

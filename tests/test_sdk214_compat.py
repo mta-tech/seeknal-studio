@@ -187,6 +187,7 @@ class SDK214CompatibilityTests(unittest.TestCase):
         tools = verify_effective_tools(self.project, config, "test-only-key")
         self.assertEqual(sorted(tools), sorted({
             "read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft", "ask_user",
+            "find_pipeline_nodes", "focus_pipeline_node", "propose_editor_edit",
         }))
 
         async def collect_events() -> list[object]:
@@ -196,7 +197,7 @@ class SDK214CompatibilityTests(unittest.TestCase):
             )
             model = TestModel(call_tools=[], custom_output_text="sdk 2.14 event verified")
             events = []
-            with agent.override(model=model, toolsets=[_safe_toolset()]):
+            with agent.override(model=model, toolsets=[_safe_toolset("build")]):
                 async with agent.run_stream_events(
                     "Acknowledge readiness.", deps=deps, capabilities=[]
                 ) as stream:
@@ -249,7 +250,8 @@ class SDK214CompatibilityTests(unittest.TestCase):
                 "'project_fingerprint':fp,'proof':proof,'provider':config['provider'],"
                 "'model':config['model'],'model_verified':True,'tool_calling_verified':True,"
                 "'capabilities':{'draft_only':True,'tools':['read_pipeline','search_pipelines',"
-                "'search_project_files','draft_node','write_draft','ask_user']}}),flush=True)\n"
+                "'search_project_files','draft_node','write_draft','ask_user',"
+                "'find_pipeline_nodes','focus_pipeline_node','propose_editor_edit']}}),flush=True)\n"
                 "for line in sys.stdin:\n"
                 " request=json.loads(line); print(json.dumps({'type':'response',"
                 "'request_id':request.get('request_id'),'ok':True,'result':{'pong':True}}),flush=True)\n"

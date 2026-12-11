@@ -495,7 +495,7 @@ def run_mock_agent_visual(base: str, receipt: dict[str, Any]) -> None:
           return true;
         }})()'''
     )
-    browser_eval(f"studio.askAgent({json.dumps('Inspect the synthetic CSV and draft a transform.')})")
+    browser_eval(f"studio.askAgent({json.dumps('Inspect the synthetic CSV and draft a transform.')},{{context:{{mode:'build'}}}})")
     wait_for(
         lambda: browser_eval("({busy:studio.state.agent.busy,polls:window.__agentMock.polls,feed:document.querySelector('#agent-feed').innerText,status:document.querySelector('#status-message').textContent,turn:document.querySelector('.turn-status-copy')?.textContent||''})"),
         lambda value: bool(value and not value.get("busy") and value.get("polls", 0) >= 3 and value.get("turn") == "Turn complete · no new draft reported"),

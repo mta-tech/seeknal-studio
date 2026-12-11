@@ -115,13 +115,48 @@ const http = status => Object.assign(new Error(`HTTP ${status}`), { status });
         self.assertIn("apply/run denied", self.app)
 
     def test_agent_cannot_silently_apply_or_run(self):
-        ask_body = re.search(r"async function askAgent\(question\).*?\n}\n", self.app, re.DOTALL)
+        ask_body = re.search(r"async function askAgent\(question, .*?\n}\n", self.app, re.DOTALL)
         self.assertIsNotNone(ask_body)
         self.assertNotIn("apply-draft", ask_body.group(0))
         self.assertNotIn('startJob("run")', ask_body.group(0))
         self.assertIn("Review drafts", self.html)
         self.assertIn("Apply changes", self.html)
         self.assertIn("Run pipeline", self.html)
+
+    def test_code_suggestion_requires_the_same_open_buffer(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        helper = re.search(r"function editorSuggestionIsCurrent\(snapshot\).*?\n}\n", self.app, re.DOTALL)
+        self.assertIsNotNone(helper)
+        script = helper.group(0) + """
+const snapshot = { path: "seeknal/transforms/orders.yml", content: "# unsaved", projectPath: "/project", fileRequest: 3 };
+const editor = { value: snapshot.content };
+const $ = () => editor;
+const state = {
+  selectedFile: snapshot.path,
+  project: { project_path: snapshot.projectPath },
+  fileRequest: snapshot.fileRequest,
+  openingFile: false,
+  editorGroups: { owners: { yaml: "left" } },
+  editorFlow: { phase: "idle", busy: false },
+};
+const initial = editorSuggestionIsCurrent(snapshot);
+editor.value += "\\n# newer edit";
+const changedText = editorSuggestionIsCurrent(snapshot);
+editor.value = snapshot.content;
+state.openingFile = true;
+const opening = editorSuggestionIsCurrent(snapshot);
+state.openingFile = false;
+state.fileRequest += 1;
+const reopened = editorSuggestionIsCurrent(snapshot);
+state.fileRequest = snapshot.fileRequest;
+state.editorFlow.phase = "applying";
+const saving = editorSuggestionIsCurrent(snapshot);
+console.log(JSON.stringify([initial, changedText, opening, reopened, saving]));
+"""
+        result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual([True, False, False, False, False], json.loads(result.stdout))
 
     def test_cancellation_requires_backend_confirmation_and_recovers_polling(self):
         cancel_body = re.search(r"async function cancelAgent\(\).*?\n}\n", self.app, re.DOTALL)

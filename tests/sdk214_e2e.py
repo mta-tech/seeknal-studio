@@ -301,7 +301,7 @@ def run_one_real_agent_turn(base: str, receipt: dict[str, Any]) -> None:
         "(()=>{const original=window.fetch.bind(window);window.__sdk214Ask=null;window.fetch=(input,init={})=>{"
         "if(String(input).endsWith('/api/agent/ask'))window.__sdk214Ask=JSON.parse(init.body);return original(input,init)};return true})()"
     )
-    browser_eval(f"studio.askAgent({json.dumps(AGENT_PROMPT)})", timeout=700)
+    browser_eval(f"studio.askAgent({json.dumps(AGENT_PROMPT)},{{context:{{mode:'build'}}}})", timeout=700)
     ask = browser_eval("window.__sdk214Ask")
     session = wait_for(
         lambda: api(base, f"/api/agent/sessions/{quote(ask['session_id'])}?turn_id={quote(ask['turn_id'])}", timeout=20)[1],
@@ -351,7 +351,7 @@ def replay_observed_agent_ui(base: str, receipt: dict[str, Any]) -> None:
         project_path:studio.state.project.project_path,capabilities:{draft_only:true},model:'deepseek-v4.1-flash:netra'});
       return true})()'''.replace("__ANSWER__", json.dumps(answer))
     browser_eval(replay_script)
-    browser_eval(f"studio.askAgent({json.dumps(AGENT_PROMPT)})")
+    browser_eval(f"studio.askAgent({json.dumps(AGENT_PROMPT)},{{context:{{mode:'build'}}}})")
     ui = wait_for(
         lambda: browser_eval(
             f'''(()=>{{const feed=document.querySelector('#agent-feed');return {{polls:window.__sdk214Replay.polls,

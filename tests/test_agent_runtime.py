@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 from agent_runtime import AgentRuntime, DEFAULT_CONFIG
-from agent_worker import SAFE_TOOL_NAMES, _safe_drafts_root, write_draft
+from agent_worker import ProviderHTTPError, SAFE_TOOL_NAMES, _safe_drafts_root, verify_provider, write_draft
 from runtime_resolver import resolve_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,10 +42,23 @@ if config.get('identity_mismatch'):
 proof=hmac.new(token.encode(),f"{nonce}\n{project}\n{fingerprint}".encode(),hashlib.sha256).hexdigest()
 if config.get('fail_init'):
  print(json.dumps({'type':'fatal','error':'provider readiness failed'}),flush=True); raise SystemExit(1)
-print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':'openai','model':'deepseek-v4.1-flash:netra','model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user']}}),flush=True)
+tools = ['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user',
+         'find_pipeline_nodes','focus_pipeline_node','propose_editor_edit']
+print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':'openai','model':'deepseek-v4.1-flash:netra','model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':tools}}),flush=True)
 for line in sys.stdin:
  request=json.loads(line)
  if request['operation']=='ask':
+  if request['question'] in ('edit buffer', 'wrong editor'):
+   context=request['context']
+   assert context['mode']=='edit' and context['editor']['content']=='# unsaved marker'
+   path=context['editor']['path'] if request['question']=='edit buffer' else 'seeknal/wrong.yml'
+   result={'answer':'suggestion ready','node_ids':[context['node_id']],
+           'editor_proposal':{'path':path,'content':'# proposed'}}
+   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':True,'result':result}),flush=True)
+   continue
+  if request['question']=='fail after draft':
+   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':False,'error':'tool_calls_limit exceeded','draft_paths':['.seeknal/drafts/draft_transform_partial.yml',7]}),flush=True)
+   continue
   if request['question']=='block':
    if config.get('descendant_pid_file'):
     child=subprocess.Popen([sys.executable,'-c','import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)'])
@@ -66,6 +79,30 @@ for line in sys.stdin:
   print(json.dumps({'type':'event','request_id':request['request_id'],'event':{'type':'tool_call','data':{'name':'draft_node'}}}),flush=True)
   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':True,'result':{'answer':'draft ready','events':[{'seq':1,'type':'tool_call','data':{'name':'draft_node'}}]}}),flush=True)
 '''
+
+
+class ProviderVerificationTests(unittest.TestCase):
+    def test_rejected_named_tool_choice_retries_and_requires_expected_call(self):
+        model_list = {"data": [{"id": DEFAULT_CONFIG["model"]}]}
+        for calls in ([{"function": {"name": "studio_probe"}}], []):
+            with self.subTest(calls=calls):
+                choices = []
+                def request(_url, _key, *, payload=None, timeout):
+                    if payload is None:
+                        return model_list
+                    choices.append(payload["tool_choice"])
+                    if len(choices) == 1:
+                        raise ProviderHTTPError(422, "completions")
+                    return {"choices": [{"message": {"tool_calls": calls}}]}
+
+                with mock.patch("agent_worker._request_json", side_effect=request):
+                    if calls:
+                        verify_provider(DEFAULT_CONFIG, "synthetic-key")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "required tool call"):
+                            verify_provider(DEFAULT_CONFIG, "synthetic-key")
+                self.assertIsInstance(choices[0], dict)
+                self.assertEqual(choices[1:], ["auto"])
 
 
 class AgentRuntimeTests(unittest.TestCase):
@@ -117,6 +154,30 @@ class AgentRuntimeTests(unittest.TestCase):
         second = self.runtime.ask("another draft", "pilot-1", timeout=5)
         self.assertEqual(1, len([event for event in second["events"] if event["type"] == "tool_call"]))
 
+    def test_editor_turn_returns_only_proposal_bound_to_requested_path(self):
+        path = "seeknal/transforms/example.yml"
+        context = {
+            "mode": "edit", "node_id": "transform.example",
+            "editor": {"path": path, "content": "# unsaved marker"},
+        }
+        for index, question in enumerate(("edit buffer", "wrong editor")):
+            with self.subTest(question=question):
+                turn_id = f"edit-{index}"
+                started = self.runtime.start(question, "editor", turn_id=turn_id, context=context)
+                self.assertNotIn("context", started)
+                deadline = time.monotonic() + 5
+                turn = self.runtime.get("editor", turn_id)
+                while turn["status"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    turn = self.runtime.get("editor", turn_id)
+                self.assertEqual("succeeded", turn["status"])
+                self.assertEqual(["transform.example"], turn["node_ids"])
+                self.assertNotIn("# unsaved marker", json.dumps(turn))
+                if index == 0:
+                    self.assertEqual({"path": path, "content": "# proposed"}, turn["editor_proposal"])
+                else:
+                    self.assertNotIn("editor_proposal", turn)
+
     def test_turn_id_retry_is_idempotent_and_exactly_recoverable(self):
         first = self.runtime.start("make a draft", "stable-session", turn_id="turn-retry-1")
         retry = self.runtime.start("ignored duplicate body", "stable-session", turn_id="turn-retry-1")
@@ -150,6 +211,12 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertIsNone(failed["answer"])
         self.assertNotEqual(first["answer"], failed["answer"])
         self.assertEqual("turn-failed", self.runtime.get("stable-session")["turn_id"])
+
+    def test_failed_turn_keeps_drafts_written_before_the_failure(self):
+        turn = self.runtime.ask("fail after draft", "partial", timeout=5, turn_id="turn-partial")
+        self.assertEqual("failed", turn["status"])
+        self.assertIn("tool_calls_limit", turn["error"])
+        self.assertEqual([".seeknal/drafts/draft_transform_partial.yml"], turn["draft_paths"])
 
     def test_turn_id_validation(self):
         with self.assertRaisesRegex(ValueError, "invalid turn_id"):
@@ -525,11 +592,41 @@ class AgentRuntimeTests(unittest.TestCase):
 
     def test_tool_contract_is_draft_only(self):
         self.assertEqual(
-            {"read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft", "ask_user"},
+            {"read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft", "ask_user",
+             "find_pipeline_nodes", "focus_pipeline_node", "propose_editor_edit"},
             set(SAFE_TOOL_NAMES),
         )
         forbidden = {"apply_draft", "run_pipeline", "execute_python", "execute_uv_script", "write_project_file"}
         self.assertFalse(forbidden.intersection(SAFE_TOOL_NAMES))
+
+    def test_context_tools_are_limited_to_the_requested_mode(self):
+        _ensure_runtime_imports()
+        from agent_worker import _safe_toolset
+
+        read = set(SAFE_TOOL_NAMES) - {"draft_node", "write_draft", "propose_editor_edit"}
+        self.assertEqual(read, set(_safe_toolset("ask").tools))
+        self.assertEqual(read | {"draft_node", "write_draft"}, set(_safe_toolset("build").tools))
+        self.assertEqual(read | {"propose_editor_edit"}, set(_safe_toolset("edit").tools))
+
+    def test_lookup_finds_output_columns_and_links_only_existing_nodes(self):
+        _ensure_runtime_imports()
+        import agent_worker
+
+        project = (ROOT / "demo").resolve()
+        turn = agent_worker.TurnActions(project, {"mode": "ask"})
+        with mock.patch.object(agent_worker, "_turn_actions", turn):
+            table = json.loads(agent_worker.find_pipeline_nodes("source.orders"))["matches"]
+            self.assertEqual(["source.orders"], [match["id"] for match in table])
+            self.assertIn({"name": "customer_id", "origin": "declared"}, table[0]["columns"])
+            column = json.loads(agent_worker.find_pipeline_nodes("customer_ltv.lifetime_value"))["matches"]
+            self.assertEqual(["transform.customer_ltv"], [match["id"] for match in column])
+            self.assertEqual([{"name": "lifetime_value", "origin": "inferred"}], column[0]["columns"])
+            self.assertIn("Unknown", agent_worker.focus_pipeline_node("transform.fabricated"))
+            agent_worker.focus_pipeline_node("transform.customer_ltv")
+            agent_worker.focus_pipeline_node("transform.customer_ltv")
+            self.assertEqual(["transform.customer_ltv"], turn.node_ids)
+            self.assertIn("require edit mode", agent_worker.propose_editor_edit("replacement"))
+            self.assertIsNone(turn.editor_proposal)
 
     def test_real_seeknal_agent_effective_schema_is_exact_allowlist(self):
         script = """

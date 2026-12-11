@@ -7,6 +7,34 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class EditorFlowChecks(unittest.TestCase):
+    def test_editor_undo_restores_original_buffer_and_redo_restores_edit(self):
+        script = r"""
+          const assert = require('node:assert/strict');
+          const { createEditorHistory, recordEditorEdit, restoreEditorEdit } = require('./app.js');
+          const editor = {
+            value: 'original', selectionStart: 8, selectionEnd: 8,
+            setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+          };
+          const history = createEditorHistory(editor);
+          for (const [data, timeStamp] of [['x', 100], ['y', 200]]) {
+            editor.value += data;
+            editor.setSelectionRange(editor.value.length, editor.value.length);
+            recordEditorEdit(history, editor, { inputType: 'insertText', data, timeStamp });
+          }
+          assert.equal(restoreEditorEdit(history, editor, false), true);
+          assert.equal(editor.value, 'original');
+          assert.equal(editor.selectionStart, 8);
+          recordEditorEdit(history, editor, {});
+          assert.equal(restoreEditorEdit(history, editor, true), true);
+          assert.equal(editor.value, 'originalxy');
+          assert.equal(restoreEditorEdit(history, editor, false), true);
+          editor.value += 'z';
+          recordEditorEdit(history, editor, { inputType: 'insertText', data: 'z', timeStamp: 300 });
+          assert.equal(restoreEditorEdit(history, editor, true), false);
+          assert.equal(editor.value, 'originalz');
+        """
+        subprocess.run(["node", "-e", script], cwd=ROOT, check=True)
+
     def test_runtime_model_covers_active_and_draft_lifecycle(self):
         script = r"""
           const assert = require('node:assert/strict');

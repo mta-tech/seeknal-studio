@@ -19,10 +19,12 @@ import re
 import tempfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer  # noqa: F401 - route tests serve Handler with it
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
 from app_paths import inside_app_bundle
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
@@ -34,6 +36,7 @@ from environment_service import (
 )
 from repl_service import ReplService
 from agent_worker import _safe_drafts_root
+from engine_bridge import GRAPH_TIMEOUT_SECONDS
 from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 
 ROOT = Path(__file__).resolve().parent
@@ -457,7 +460,7 @@ def bridge(action: str, *arguments: str) -> dict:
             env=clean_environment(),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=GRAPH_TIMEOUT_SECONDS if action == "graph" else 20,
             shell=False,
         )
     except subprocess.TimeoutExpired as error:
@@ -1802,11 +1805,13 @@ class AgentService:
                 })
                 raise
 
-    def start(self, question: str, session_id: str, turn_id: str) -> dict:
+    def start(self, question: str, session_id: str, turn_id: str, context: AgentContext | None = None) -> dict[str, Any]:
         with self.status_lock:
             self.active_calls += 1
         try:
             if self.mode == "external":
+                if context is not None:
+                    raise ValueError("Pipeline context requires the owned Studio agent")
                 response = gateway_request(
                     "/ask", {
                         "question": question, "session_id": session_id,
@@ -1823,7 +1828,7 @@ class AgentService:
             status = self.status()
             if not status.get("ready") or not status.get("project_verified"):
                 raise RuntimeError(status.get("error") or "Owned agent readiness check failed")
-            response = self.runtime.start(question, session_id, turn_id=turn_id)
+            response = self.runtime.start(question, session_id, turn_id=turn_id, **({"context": context} if context else {}))
             if response.get("turn_id") != turn_id:
                 raise RuntimeError("Owned agent returned a mismatched turn_id")
             return response
@@ -1996,7 +2001,9 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as error:
             raise ValueError("invalid content length") from error
-        if length < 0 or length > MAX_BODY:
+        # JSON escaping can expand a bounded editor buffer independently of its UTF-8 size.
+        limit = MAX_AGENT_REQUEST_BYTES if self.path == "/api/agent/ask" else MAX_BODY
+        if length < 0 or length > limit:
             raise ValueError("request too large")
         data = json.loads(self.rfile.read(length) or b"{}")
         if not isinstance(data, dict):
@@ -2354,14 +2361,19 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 if (
                     not isinstance(question, str)
                     or not question.strip()
+                    or len(question.encode()) > MAX_BODY
                     or not isinstance(session_id, str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id)
                     or not valid_turn_id(turn_id)
                 ):
                     raise ValueError("question, session_id, and UUID turn_id are required")
                 assert isinstance(turn_id, str)
+                context = validate_agent_context(data.get("context"))
                 with WORK_ACCEPTANCE_LOCK:
-                    response = AGENT.start(question.strip(), session_id, turn_id)
+                    editor = context.get("editor") if context else None
+                    if editor and safe_file(editor["path"]) is None:
+                        raise ValueError("Editor file is unavailable in this project")
+                    response = AGENT.start(question.strip(), session_id, turn_id, **({"context": context} if context else {}))
                 if response.get("turn_id") != turn_id:
                     raise RuntimeError("Agent response turn_id does not match the request")
                 self.send_json(response, 202 if AGENT.mode == "owned" else 200)
@@ -2378,7 +2390,12 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 self.send_json(AGENT.answer(session_id, turn_id, data.get("question_id"), data.get("answer")))
             elif self.path == "/api/agent/config":
                 with WORK_ACCEPTANCE_LOCK:
-                    result = AGENT.configure(data)
+                    if AGENT.busy():
+                        raise ValueError("Finish or cancel the current agent turn before changing its setup")
+                    try:
+                        result = AGENT.configure(data)
+                    except OSError as error:
+                        raise RuntimeError(f"Could not configure the local agent: {error.strerror or type(error).__name__}") from error
                 self.send_json(result)
             elif self.path == "/api/agent/cancel":
                 session_id = data.get("session_id")

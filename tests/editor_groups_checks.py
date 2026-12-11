@@ -107,7 +107,7 @@ class EditorGroupsContractTests(unittest.TestCase):
         self.assertIn('function isViewVisible(view)', self.app)
         self.assertIn('ready && isViewVisible("repl")', self.app)
         self.assertIn('await openFile(file.path); setMainView("yaml", groupId)', self.app)
-        self.assertIn('selectNode(node.id).then(() => setMainView("yaml", groupId))', self.app)
+        self.assertIn('if (await selectNode(node.id) && nodePath(node)) setMainView("yaml", groupId)', self.app)
         self.assertIn('setMainView("repl", groupId)', self.app)
         self.assertGreaterEqual(self.app.count("const handle = event.currentTarget"), 3)
         self.assertNotIn('event.currentTarget.removeEventListener("pointermove"', self.app)

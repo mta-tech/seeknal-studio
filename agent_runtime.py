@@ -16,6 +16,7 @@ import subprocess
 import threading
 import tempfile
 import time
+from typing import Any, NotRequired, TypedDict
 import uuid
 
 
@@ -31,8 +32,58 @@ _QUESTION_ID = re.compile(r"^[0-9a-f]{32}$")
 _EXPECTED_TOOLS = {
     "read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft",
     "ask_user",
+    "find_pipeline_nodes", "focus_pipeline_node", "propose_editor_edit",
 }
 TURN_ACTIVE_SECONDS = 600
+MAX_EDITOR_CONTEXT_BYTES = 256 * 1024
+MAX_EDITOR_PROPOSAL_BYTES = 300_000
+MAX_AGENT_REQUEST_BYTES = 2_000_000
+
+
+class EditorContext(TypedDict):
+    path: str
+    content: str
+
+
+class AgentContext(TypedDict):
+    mode: str
+    node_id: NotRequired[str]
+    editor: NotRequired[EditorContext]
+
+
+def validate_agent_context(context: object) -> AgentContext | None:
+    if context is None:
+        return None
+    if not isinstance(context, dict) or context.get("mode") not in ("ask", "build", "edit"):
+        raise ValueError("Agent context must specify ask, build, or edit mode")
+    mode = context["mode"]
+    normalized: AgentContext = {"mode": mode}
+    node_id = context.get("node_id")
+    if node_id is not None:
+        if (
+            not isinstance(node_id, str) or not 0 < len(node_id) <= 300
+            or not node_id.isprintable() or any(char in node_id for char in "/\\")
+        ):
+            raise ValueError("Invalid agent node context")
+        normalized["node_id"] = node_id
+    if mode == "edit":
+        editor = context.get("editor")
+        if not isinstance(editor, dict):
+            raise ValueError("Edit mode requires an open pipeline file")
+        path, content = editor.get("path"), editor.get("content")
+        if (
+            not isinstance(path, str) or not path.isprintable() or "\\" in path
+            or not path.startswith(("seeknal/", ".seeknal/drafts/"))
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or Path(path).suffix not in {".yml", ".yaml", ".py"}
+            or not isinstance(content, str) or "\0" in content
+            or len(content.encode()) > MAX_EDITOR_CONTEXT_BYTES
+        ):
+            raise ValueError("Invalid editor context or buffer exceeds the 256 KB limit")
+        normalized["editor"] = {"path": path, "content": content}
+    elif context.get("editor") is not None:
+        raise ValueError("Editor content is accepted only in edit mode")
+    return normalized
 
 
 def _fingerprint(project: Path) -> str:
@@ -414,7 +465,9 @@ class AgentRuntime:
                 **({"error": self._error} if self._error else {}),
             }
 
-    def start(self, question: str, session_id: str, turn_id: str | None = None) -> dict:
+    def start(
+        self, question: str, session_id: str, turn_id: str | None = None, context: AgentContext | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question is required")
         if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
@@ -422,6 +475,7 @@ class AgentRuntime:
         resolved_turn_id = turn_id or uuid.uuid4().hex
         if not isinstance(resolved_turn_id, str) or not _TURN_ID.fullmatch(resolved_turn_id):
             raise ValueError("invalid turn_id")
+        context = validate_agent_context(context)
         key = (session_id, resolved_turn_id)
         with self._lock:
             existing = self._turns.get(key)
@@ -464,7 +518,7 @@ class AgentRuntime:
                 raise RuntimeError("agent worker generation is unavailable")
         threading.Thread(
             target=self._execute_turn,
-            args=(question.strip(), session_id, resolved_turn_id, generation),
+            args=(question.strip(), session_id, resolved_turn_id, generation, context),
             daemon=True,
         ).start()
         created = self.get(session_id, resolved_turn_id)
@@ -473,7 +527,7 @@ class AgentRuntime:
         return created
 
     def _execute_turn(
-        self, question: str, session_id: str, turn_id: str, generation: int,
+        self, question: str, session_id: str, turn_id: str, generation: int, context: AgentContext | None = None,
     ) -> None:
         request_id = uuid.uuid4().hex
         waiter: queue.Queue = queue.Queue(maxsize=1)
@@ -491,6 +545,7 @@ class AgentRuntime:
                     "request_id": request_id,
                     "session_id": session_id,
                     "question": question,
+                    **({"context": context} if context is not None else {}),
                 }, generation=generation)
                 # Time spent waiting for the user to answer ask_user does not
                 # count toward the turn's active-time limit.
@@ -526,10 +581,21 @@ class AgentRuntime:
                         "seq": len(turn["events"]), "type": "answer", "data": {"text": result.get("answer", "")}
                     })
                     turn["answer"] = result.get("answer", "")
+                    for field in ("node_ids", "draft_paths"):
+                        if isinstance(values := result.get(field), list):
+                            turn[field] = [value for value in values[:16] if isinstance(value, str)]
+                    editor = context.get("editor") if context else None
+                    proposal = result.get("editor_proposal")
+                    if editor and isinstance(proposal, dict) and proposal.get("path") == editor["path"]:
+                        content = proposal.get("content")
+                        if isinstance(content, str) and "\0" not in content and len(content.encode()) <= MAX_EDITOR_PROPOSAL_BYTES:
+                            turn["editor_proposal"] = {"path": editor["path"], "content": content}
                     turn["status"] = "succeeded"
                 else:
                     turn["status"] = "failed"
                     turn["error"] = str(response.get("error", "agent turn failed"))[-1000:]
+                    if isinstance(values := response.get("draft_paths"), list):
+                        turn["draft_paths"] = [value for value in values[:16] if isinstance(value, str)]
                     turn["events"].append({
                         "seq": len(turn["events"]), "type": "error", "data": {"message": turn["error"]}
                     })

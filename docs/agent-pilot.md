@@ -45,15 +45,27 @@ The project fingerprint covers the project configuration, `seeknal/` definitions
 
 ## Agent authority
 
-The model receives these tools:
+The owned worker verifies this tool allowlist and exposes the subset permitted by the selected mode.
 
 - `read_pipeline`
 - `search_pipelines`
 - `search_project_files`
+- `find_pipeline_nodes` searches saved definitions and available schema metadata for table and output column names.
+- `focus_pipeline_node` attaches a graph action for an existing node.
+- `ask_user`
+
+**Build pipeline** also exposes:
+
 - `draft_node`
 - `write_draft`
 
 Draft writes are constrained to regular YAML/Python files inside the selected project's `.seeknal/drafts` directory. The runtime rejects symlink escapes and oversized or invalid draft paths.
+
+**Edit tab** exposes `propose_editor_edit` for a replacement tied to the file and buffer sent at the start of the turn. Studio checks that buffer before inserting the suggestion. **Ask** uses the read-only tools and `ask_user`. A request without a mode gets the Ask tools. Readiness checks the effective tool list of each mode separately, and during a turn any call outside the active mode's tools stops the turn.
+
+The edit buffer reaches the model once, in the user message; the system instructions carry only the mode and node ID. Ask and Edit turns allow 16 tool calls; Build turns allow 48 so a multi-node pipeline can be drafted in one turn. If a Build turn fails part-way, the session still lists the drafts it already wrote and the panel offers **Open** for each. `find_pipeline_nodes` and `focus_pipeline_node` read the saved graph with the same timeout as the Studio service; a timeout or bridge failure becomes a short tool message instead of ending the turn.
+
+With `SEEKNAL_STUDIO_AGENT_MODE=external`, the composer hides the mode selector and sends the question only: an external gateway cannot attest the project, so the service rejects pipeline context in that mode.
 
 The agent does not receive apply, run, execution, shell, publish, ingest, web, or arbitrary project-write tools. Prompt instructions reinforce this boundary, but the enforced tool allowlist is the authority.
 
@@ -72,8 +84,8 @@ The browser uses these loopback endpoints:
 | --- | --- |
 | `GET /api/agent/status` | Read provider, model, readiness, verified project identity, and capabilities. |
 | `POST /api/agent/config` | Validate backend-only provider settings and restart the owned worker. |
-| `POST /api/agent/ask` | Start an asynchronous turn; returns HTTP 202 for owned mode. |
-| `GET /api/agent/sessions/<session_id>` | Poll status, ordered tool events, answer, or sanitized error. |
+| `POST /api/agent/ask` | Start a turn with optional mode, node ID, and edit buffer context. Owned mode returns HTTP 202. |
+| `GET /api/agent/sessions/<session_id>` | Poll status, ordered tool events, answer, and any matching node IDs, draft paths, or editor proposal. |
 | `POST /api/agent/cancel` | Cancel the active turn and reap the worker. |
 
 The frontend polls events by sequence number, refreshes the project and draft list after completion, and keeps review/apply/run as separate controls.

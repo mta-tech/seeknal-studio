@@ -78,6 +78,44 @@ function editorMerge(model) {
   return model;
 }
 
+function editorSnapshot(editor) {
+  return { value: editor.value, start: editor.selectionStart, end: editor.selectionEnd };
+}
+
+function createEditorHistory(editor) {
+  return { current: editorSnapshot(editor), before: null, undo: [], redo: [], typingAt: null };
+}
+
+function recordEditorEdit(history, editor, event) {
+  const next = editorSnapshot(editor);
+  const previous = history.before || history.current;
+  history.before = null;
+  if (next.value === previous.value) return;
+  const typing = event.inputType === "insertText" && !event.isComposing
+    && event.data && !event.data.includes("\n") && previous.start === previous.end;
+  const continuesTyping = typing && history.typingAt !== null
+    && event.timeStamp - history.typingAt <= 750 && previous.start === history.current.end;
+  if (!continuesTyping) {
+    history.undo.push(previous);
+    if (history.undo.length > 50) history.undo.shift();
+  }
+  history.redo.length = 0;
+  history.current = next;
+  history.typingAt = typing ? event.timeStamp : null;
+}
+
+function restoreEditorEdit(history, editor, redo) {
+  const target = (redo ? history.redo : history.undo).pop();
+  history.typingAt = null;
+  history.before = null;
+  if (!target) return false;
+  (redo ? history.undo : history.redo).push(editorSnapshot(editor));
+  editor.value = target.value;
+  editor.setSelectionRange(target.start, target.end);
+  history.current = target;
+  return true;
+}
+
 function createEditorFlowState() {
   return { kind: "plain", phase: "saved", approval: null, validationMessage: null, request: 0, busy: false };
 }
@@ -406,8 +444,9 @@ const state = {
   selectedLogJobId: null,
   jobTimer: null,
   graphQuery: "",
-  agent: { mode: "owned", configured: false, healthy: false, ready: false, project_verified: false, busy: false, cancelled: false, cancelPending: false, request: 0, sessionId: `studio-${Date.now()}`, activeTurnId: null, eventSeq: -1, seenEvents: new Set(), completedTurns: new Set(), pollTimer: null, readinessGeneration: 0, readinessTimer: null },
+  agent: { mode: "owned", configured: false, healthy: false, ready: false, project_verified: false, busy: false, cancelled: false, cancelPending: false, request: 0, sessionId: `studio-${Date.now()}`, activeTurnId: null, eventSeq: -1, seenEvents: new Set(), completedTurns: new Set(), pollTimer: null, readinessGeneration: 0, readinessTimer: null, setupSubmitting: false },
   fileRequest: 0,
+  openingFile: false,
   selectionRequest: 0,
   drafts: [],
   draftErrors: [],
@@ -419,7 +458,6 @@ const state = {
   agentProjectAcknowledged: false,
   projects: { current: null, recent: [], can_switch: false },
   workspaces: { current: null, entries: [], managed: false, can_switch: false, loading: true, editingId: null, forgetId: null, formSnapshot: null, openPending: null, confirmTarget: null, savePending: false, forgetPending: null, unloadAuthorized: false },
-  sqlDraftContext: null,
   draftOptions: [],
   handledDraftJobs: new Set(),
   draftJobContexts: new Map(),
@@ -428,6 +466,7 @@ const state = {
   graphPositions: {},
   environment: { contentHash: null, entries: [], loaded: false, dirty: false },
   editorFlow: createEditorFlowState(),
+  editorHistory: null,
   editorPrepareGeneration: { value: 0 },
   editorValidation: null,
   diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null, pendingDefinition: null },
@@ -628,10 +667,17 @@ function graphEmptyText(graph, query = "") {
   return graph?.advisory?.complete === false ? "The graph is incomplete because some pipeline definitions could not be inspected." : "No pipeline nodes found in this project.";
 }
 
+function matchingGraphNodeIds(query) {
+  const exact = state.graph.nodes.find(node => node.id.toLowerCase() === query);
+  return new Set(exact ? [exact.id] : state.graph.nodes
+    .filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(query))
+    .map(node => node.id));
+}
+
 function renderGraphStatus({ query = state.graphQuery, matches = null, visible = null } = {}) {
   const normalized = String(query || "").trim().toLowerCase();
   if (normalized && (matches === null || visible === null)) {
-    const matched = new Set(state.graph.nodes.filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(normalized)).map(node => node.id));
+    const matched = matchingGraphNodeIds(normalized);
     const context = new Set(matched);
     for (const edge of state.graph.edges) if (matched.has(edge.source) || matched.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
     matches = matched.size;
@@ -829,6 +875,7 @@ function resetGraphLayout() {
 }
 
 function renderGraph() {
+  renderAgentComposer();
   const nodesRoot = $("#graph-nodes");
   nodesRoot.replaceChildren();
   $("#node-count").textContent = `${state.graph.nodes.length} nodes`;
@@ -838,7 +885,7 @@ function renderGraph() {
   let visibleEdges = state.graph.edges;
   let matchCount = 0;
   if (query) {
-    const matches = new Set(state.graph.nodes.filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(query)).map(node => node.id));
+    const matches = matchingGraphNodeIds(query);
     matchCount = matches.size;
     const context = new Set(matches);
     for (const edge of state.graph.edges) if (matches.has(edge.source) || matches.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
@@ -913,7 +960,10 @@ function renderGraph() {
       button.addEventListener("pointermove", move); button.addEventListener("pointerup", up);
     });
     button.addEventListener("click", event => { if (!dragged) selectNode(node.id); else event.preventDefault(); });
-    button.addEventListener("dblclick", () => { const groupId = state.editorGroups.activeGroup; selectNode(node.id).then(() => setMainView("yaml", groupId)); });
+    button.addEventListener("dblclick", async () => {
+      const groupId = state.editorGroups.activeGroup;
+      if (await selectNode(node.id) && nodePath(node)) setMainView("yaml", groupId);
+    });
     button.addEventListener("keydown", event => {
       const delta = event.shiftKey ? 5 : 1;
       const next = { ...state.graphPositions[node.id] };
@@ -979,8 +1029,10 @@ async function openFile(path, { guard = true } = {}) {
   state.completion.controller?.abort();
   closeCompletion({ clearCache: true });
   nextRequestGeneration(state.editorPrepareGeneration);
+  const request = ++state.fileRequest;
+  state.openingFile = true;
+  renderAgentComposer();
   try {
-    const request = ++state.fileRequest;
     setStatus(`Opening ${path}…`);
     const payload = await api(`/api/file?path=${encodeURIComponent(path)}`);
     if (request !== state.fileRequest) return;
@@ -991,6 +1043,7 @@ async function openFile(path, { guard = true } = {}) {
     const editor = $("#code-editor");
     editor.disabled = false;
     editor.value = state.originalContent;
+    state.editorHistory = createEditorHistory(editor);
     if (!isDraftPath(state.selectedFile)) { state.currentDraft = null; state.currentDiff = null; }
     resetEditorFlow(state.selectedFile);
     $("#editor-title").textContent = fileName(state.selectedFile);
@@ -1007,22 +1060,45 @@ async function openFile(path, { guard = true } = {}) {
     }
     setStatus(`Opened ${state.selectedFile}`);
   } catch (error) { showError(error); }
+  finally {
+    if (request === state.fileRequest) {
+      state.openingFile = false;
+      renderAgentComposer();
+    }
+  }
 }
 
 async function selectNode(id, { guard = true } = {}) {
   const selection = ++state.selectionRequest;
   const node = state.graph.nodes.find(item => item.id === id);
-  if (!node) return;
+  if (!node) return false;
   const path = nodePath(node);
   if (path && path !== state.selectedFile) {
-    if (guard && !canLeaveBuffer()) return;
+    if (guard && !canLeaveBuffer()) return false;
     await openFile(path, { guard: false });
   }
-  if (selection !== state.selectionRequest) return;
-  state.selectedNode = id;
+  if (selection !== state.selectionRequest || (path && state.selectedFile !== path)) return false;
+  selectGraphNode(node);
+  return true;
+}
+
+function selectGraphNode(node) {
+  state.selectedNode = node.id;
   $("#pipeline-title").textContent = nodeName(node).replaceAll("_", " ");
   $("#pipeline-breadcrumb").textContent = `${state.project?.project || "project"} / ${displayKind(node.kind)} / ${nodeName(node)}`;
   renderGraph();
+}
+
+function focusAgentNode(id) {
+  const node = state.graph.nodes.find(item => item.id === id);
+  if (!node) return setStatus("This node is no longer in the graph", "error");
+  state.selectionRequest += 1;
+  state.graphQuery = id;
+  $("#graph-search").value = id;
+  $("#global-search").value = id;
+  setMainView("graph", state.editorGroups.owners.graph || state.editorGroups.activeGroup);
+  selectGraphNode(node);
+  requestAnimationFrame(() => $(`.graph-node[data-node-id="${CSS.escape(id)}"]`)?.focus());
 }
 
 function updateLineNumbers() {
@@ -1489,6 +1565,7 @@ function acceptCompletion(index = state.completion.selected) {
   let inserted = false;
   try { inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, text); } catch (_error) { inserted = false; }
   if (!inserted) {
+    state.editorHistory.before = editorSnapshot(editor);
     editor.setRangeText(text, start, end, "end");
     editor.dispatchEvent(new Event("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
   }
@@ -1681,6 +1758,10 @@ async function pollJob(id) {
           : "Draft validation failed; inspect run logs";
         state.editorValidation = null;
         updateEditorActions();
+        if (validation.closeAfterSave && exactEditor && state.editorFlow.phase === "passed") {
+          await applyPreparedEditor({ closeAfterSave: true });
+          return;
+        }
       }
       if (job.action === "apply-draft" && isSuccess(job)) {
         const applied = state.pendingDraftApply;
@@ -1693,6 +1774,7 @@ async function pollJob(id) {
           setMainView("yaml", applied.groupId);
           $("#save-status").textContent = "Saved · Active";
           setStatus(`Saved validated changes to ${applied.destination}`, "success");
+          if (applied.closeAfterSave && state.selectedFile === applied.destination && !state.dirty) closeEditorView("yaml");
         } else if (applied && state.selectedFile === applied.sourcePath) {
           const editor = $("#code-editor");
           const rebased = rebaseEditorAfterApply(applied, editor.value);
@@ -1797,6 +1879,88 @@ async function cancelActiveJob() {
 
 function capitalize(value) { return String(value).charAt(0).toUpperCase() + String(value).slice(1); }
 
+function editorAgentContext() {
+  const path = state.selectedFile;
+  const content = $("#code-editor").value;
+  if (state.openingFile || !isViewVisible("yaml") || !path || !/^(?:seeknal\/|\.seeknal\/drafts\/).+\.(?:ya?ml|py)$/.test(path)) return null;
+  if (new TextEncoder().encode(content).length > MAX_AI_BUFFER_BYTES) return null;
+  return { path, content };
+}
+
+function editorAgentUnavailableReason() {
+  const path = state.selectedFile;
+  if (!path || !/^(?:seeknal\/|\.seeknal\/drafts\/).+\.(?:ya?ml|py)$/.test(path)) return null;
+  if (new TextEncoder().encode($("#code-editor").value).length > MAX_AI_BUFFER_BYTES) {
+    return `${fileName(path)} exceeds the 256 KB limit for sharing with the agent`;
+  }
+  return null;
+}
+
+function composerAgentContext(mode = $("#agent-mode").value) {
+  const editor = mode === "edit" ? editorAgentContext() : null;
+  if (mode === "edit" && !editor) return null;
+  const nodes = editor ? state.graph.nodes.filter(node => nodePath(node) === editor.path) : state.graph.nodes;
+  const node = nodes.find(item => item.id === state.selectedNode) || (editor ? nodes[0] : null);
+  return { mode, ...(node ? { node_id: node.id } : {}), ...(editor ? { editor } : {}) };
+}
+
+function submitAgentComposer(event) {
+  event.preventDefault();
+  const input = $("#agent-input");
+  const question = input.value.trim();
+  if (!question || $("#agent-send").disabled) return;
+  // An external gateway cannot attest this project, so it receives the question only.
+  const external = state.agent.mode === "external";
+  const context = external ? null : composerAgentContext();
+  if (!external && !context) {
+    const message = editorAgentUnavailableReason() || "Open a pipeline file to use Edit tab";
+    $("#agent-hint").textContent = message;
+    setStatus(message, "error");
+    return;
+  }
+  input.value = "";
+  void askAgent(question, context ? { context } : {});
+}
+
+function renderAgentComposer() {
+  const external = state.agent.mode === "external";
+  const mode = external ? "ask" : $("#agent-mode").value;
+  const editing = mode === "edit";
+  const editor = editorAgentContext();
+  const node = state.graph.nodes.find(item => item.id === state.selectedNode);
+  const tooLarge = editing && !editor ? editorAgentUnavailableReason() : null;
+  const scope = external ? "External gateway · question only" : editing
+    ? (editor ? `${fileName(editor.path)} · ${state.dirty ? "unsaved buffer" : "current buffer"}` : tooLarge ? "Buffer over 256 KB" : "Open a pipeline file ≤ 256 KB")
+    : (node ? node.id : "Entire project");
+  const context = $("#agent-context");
+  context.textContent = scope;
+  context.title = (editing && editor?.path) || scope;
+  const input = $("#agent-input");
+  input.placeholder = {
+    ask: "Which node outputs customer_id?",
+    build: "Describe the pipeline you want to build…",
+    edit: "Describe the change to this file…",
+  }[mode];
+  if (!input.disabled) $("#agent-hint").textContent = external
+    ? "External gateway · project identity unverified"
+    : editing
+      ? (tooLarge || (editor ? "Sending shares the current buffer with the model" : "Open a pipeline YAML or Python file"))
+      : (mode === "build" ? "Creates reviewable draft files" : "Search saved pipeline definitions and schemas");
+  $("#agent-send").disabled = input.disabled || (editing && !editor);
+  $("#agent-mode").hidden = external;
+  $("#agent-mode").disabled = state.agent.busy || external;
+  $("#editor-code-assist").disabled = external || !editor || !agentIsReady() || state.agent.busy;
+}
+
+function openEditorCodeAssist() {
+  if (state.agent.mode === "external" || !editorAgentContext() || !agentIsReady() || state.agent.busy) return;
+  if ($(".workspace").classList.contains("editor-focused")) $("#editor-focus").click();
+  $("#agent-panel").classList.add("open");
+  $("#agent-mode").value = "edit";
+  renderAgentComposer();
+  $("#agent-input").focus();
+}
+
 function renderAgentStatus() {
   const configured = Boolean(state.agent.configured);
   const identityMatches = Boolean(
@@ -1807,7 +1971,7 @@ function renderAgentStatus() {
   );
   const draftOnly = state.agent.capabilities?.draft_only === true;
   const ready = agentIsReady();
-  const checking = agentIsConfiguring();
+  const checking = state.agent.setupSubmitting || agentIsConfiguring();
   const badge = $("#agent-badge");
   badge.classList.toggle("connected", ready);
   badge.classList.toggle("checking", checking);
@@ -1851,7 +2015,7 @@ function renderAgentStatus() {
   $("#agent-model").value = state.agent.model || "deepseek-v4.1-flash:netra";
   let introText = "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
   if (ready) {
-    introText = "This verified local agent can inspect the selected project and create drafts. You validate, apply, and run every change.";
+    introText = "Find pipeline tables and columns, build new drafts, or suggest a change to the open code tab.";
   } else if (checking) {
     introText = "Starting the owned agent and verifying the selected project, model, and draft-only tool surface…";
   } else if (configured) {
@@ -1861,6 +2025,7 @@ function renderAgentStatus() {
   if (introCopy) introCopy.textContent = introText;
   const intro = $(".agent-intro");
   if (intro) {
+    $("#agent-open-settings").hidden = ready || checking;
     let facts = $(".workspace-facts", intro);
     if (!facts) { facts = document.createElement("div"); facts.className = "workspace-facts"; intro.append(facts); }
     facts.replaceChildren();
@@ -1875,6 +2040,7 @@ function renderAgentStatus() {
       strong.textContent = label; copy.append(strong, document.createTextNode(detail)); row.append(mark, copy); facts.append(row);
     }
   }
+  renderAgentComposer();
 }
 
 function appendAgentMessage(role, text, className = "") {
@@ -2013,18 +2179,92 @@ function renderAgentAnswer(turnId, text) {
   message.scrollIntoView({ block: "nearest" });
 }
 
-function renderAgentTurnStatus(turnId, status, draftCount = null) {
+function renderAgentTurnStatus(turnId, status) {
   let card = $$(".turn-status[data-turn-id]", $("#agent-feed")).find(item => item.dataset.turnId === turnId);
   if (!card) {
     card = document.createElement("div"); card.className = "turn-status"; card.dataset.turnId = turnId;
     const copy = document.createElement("span"); copy.className = "turn-status-copy";
-    const review = document.createElement("button"); review.type = "button"; review.className = "turn-review-button"; review.addEventListener("click", openDraftReview);
-    card.append(copy, review); $("#agent-feed").append(card);
+    card.append(copy); $("#agent-feed").append(card);
   }
   $(".turn-status-copy", card).textContent = status;
-  const review = $(".turn-review-button", card);
-  review.hidden = !(draftCount > 0);
-  review.textContent = draftCount > 0 ? `Review ${draftCount} draft${draftCount === 1 ? "" : "s"}` : "Review drafts";
+}
+
+function editorSuggestionIsCurrent(snapshot) {
+  return snapshot
+    && snapshot.projectPath === state.project?.project_path
+    && snapshot.fileRequest === state.fileRequest
+    && snapshot.path === state.selectedFile
+    && !state.openingFile
+    && Boolean(state.editorGroups.owners.yaml)
+    && snapshot.content === $("#code-editor").value
+    && !state.editorFlow.busy
+    && state.editorFlow.phase !== "applying";
+}
+
+function reviewAgentSuggestion(snapshot, content) {
+  const dialog = $("#editor-agent-dialog");
+  if (!editorSuggestionIsCurrent(snapshot)) {
+    setStatus("The editor changed. Request a new suggestion for the current buffer.", "error");
+    return;
+  }
+  state.editorAgentReview = { snapshot, content };
+  $("#editor-agent-path").textContent = snapshot.path;
+  $("#editor-agent-before").textContent = snapshot.content;
+  $("#editor-agent-after").textContent = content;
+  dialog.showModal();
+}
+
+function insertAgentSuggestion() {
+  const proposal = state.editorAgentReview;
+  $("#editor-agent-dialog").close();
+  if (!proposal || !editorSuggestionIsCurrent(proposal.snapshot)) {
+    setStatus("The editor changed. Request a new suggestion for the current buffer.", "error");
+    return;
+  }
+  setMainView("yaml", state.editorGroups.owners.yaml);
+  const editor = $("#code-editor");
+  state.editorHistory.before = editorSnapshot(editor);
+  editor.setRangeText(proposal.content, 0, editor.value.length, "preserve");
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  editor.focus();
+  setStatus("Suggestion inserted into the editor", "success");
+}
+
+function renderAgentResults(session, snapshot, draftPaths) {
+  const actions = document.createElement("div");
+  actions.className = "agent-result-actions";
+  const addAction = (label, action, title) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener("click", action);
+    actions.append(button);
+  };
+  const nodeIds = Array.isArray(session.node_ids) ? new Set(session.node_ids) : [];
+  for (const id of nodeIds) {
+    if (state.graph.nodes.some(node => node.id === id)) {
+      addAction(`Focus ${id}`, () => focusAgentNode(id), "Focus this node and its neighbors in the graph");
+    }
+  }
+  for (const path of draftPaths) {
+    addAction(`Open ${fileName(path)}`, async () => {
+      const draft = state.drafts.find(item => item.path === path);
+      const invalid = state.draftErrors.find(item => item.path === path);
+      if (draft) await selectDraft(draft);
+      else if (invalid) await openDraftError(invalid);
+      else setStatus("This draft is no longer available", "error");
+    }, path);
+  }
+  const proposal = session.editor_proposal;
+  if (snapshot && proposal?.path === snapshot.path && typeof proposal.content === "string"
+    && proposal.content !== snapshot.content && new TextEncoder().encode(proposal.content).length <= 300_000) {
+    addAction("Review code suggestion", () => reviewAgentSuggestion(snapshot, proposal.content), snapshot.path);
+  }
+  if (actions.childElementCount) {
+    $("#agent-feed").append(actions);
+    actions.scrollIntoView({ block: "nearest" });
+  }
 }
 
 // Seeknal's ask_user tool pauses the turn; the answer goes back through
@@ -2210,25 +2450,31 @@ async function finishAgentSession(session) {
   const unanswered = session.status === "cancelled" ? "The turn was cancelled before you answered" : "The turn ended before you answered";
   for (const card of $$(".agent-question:not(.answered):not(.expired)", $("#agent-feed"))) closeAgentQuestion(card.dataset.questionId, "", "expired", unanswered);
   forgetAgentTurn();
+  const turnContext = state.agent.turnContext?.turnId === turnId ? state.agent.turnContext : null;
+  state.agent.turnContext = null;
   state.agent.busy = false;
   state.agent.cancelPending = false;
   state.agent.activeTurnId = null;
   if (session.status === "succeeded") {
     state.agent.cancelled = false;
     if (session.answer) renderAgentAnswer(turnId, session.answer);
-    setStatus("Agent finished; review any generated drafts", "success");
-    renderAgentTurnStatus(turnId, "Turn complete · refreshing draft state");
-    await refreshWorkspaceState();
-    renderAgentTurnStatus(turnId, state.drafts.length ? "Turn complete · draft ready for explicit review" : "Turn complete · no new draft reported", state.drafts.length);
-    if (state.sqlDraftContext) {
-      const created = state.drafts.find(draft => !state.sqlDraftContext.before.has(draft.path));
-      const requestedContext = state.sqlDraftContext;
-      state.sqlDraftContext = null;
+    const draftPaths = Array.isArray(session.draft_paths) ? [...new Set(session.draft_paths)] : [];
+    if (draftPaths.length || turnContext?.sqlDraft) await loadDrafts();
+    const availableDrafts = draftPaths.filter(path => [...state.drafts, ...state.draftErrors].some(draft => draft.path === path));
+    let status = "Turn complete";
+    if (availableDrafts.length) status = "Turn complete · drafts ready for review";
+    else if (session.editor_proposal && !turnContext?.editorSnapshot) status = "Editor context expired · request a new suggestion";
+    else if (!turnContext?.mode && !session.node_ids?.length) status = "Turn complete · no new draft reported";
+    renderAgentTurnStatus(turnId, status);
+    renderAgentResults(session, turnContext?.editorSnapshot, availableDrafts);
+    setStatus("Agent finished", "success");
+    if (turnContext?.sqlDraft) {
+      const requestedContext = turnContext.sqlDraft;
+      const created = state.drafts.find(draft => availableDrafts.includes(draft.path) && !requestedContext.before.has(draft.path));
       if (created) {
         state.draftSnapshots.set(created.path, { path: requestedContext.path, content: requestedContext.content });
-        await openDraftReview();
         await selectDraft(created);
-      } else appendAgentMessage("agent", "The turn completed without a matching new draft. No source file was changed.");
+      } else appendAgentMessage("agent", "The turn completed without a matching new draft.");
     }
   } else if (session.status === "cancelled") {
     state.agent.cancelled = true;
@@ -2237,9 +2483,15 @@ async function finishAgentSession(session) {
   } else {
     state.agent.cancelled = false;
     appendAgentMessage("agent", session.error || "Agent turn failed.", "error");
-    renderAgentTurnStatus(turnId, "Turn failed");
+    // Drafts written before the failure stay on disk; offer them for review.
+    const draftPaths = Array.isArray(session.draft_paths) ? [...new Set(session.draft_paths)] : [];
+    if (draftPaths.length) await loadDrafts();
+    const availableDrafts = draftPaths.filter(path => [...state.drafts, ...state.draftErrors].some(draft => draft.path === path));
+    renderAgentTurnStatus(turnId, availableDrafts.length ? "Turn failed · drafts written before the failure are ready for review" : "Turn failed");
+    if (availableDrafts.length) renderAgentResults({ draft_paths: availableDrafts }, null, availableDrafts);
     setStatus("Agent request failed", "error");
   }
+  if (session.status !== "succeeded" && (turnContext?.mode === "build" || turnContext?.sqlDraft)) await loadDrafts();
   renderAgentStatus();
 }
 
@@ -2282,13 +2534,14 @@ async function pollAgentSession(request, sessionId, turnId, failures = 0) {
     renderAgentTurnStatus(turnId, "Connection lost");
     state.agent.busy = false;
     state.agent.activeTurnId = null;
+    state.agent.turnContext = null;
     appendAgentMessage("agent", error.message, "error");
     setStatus("Agent session polling failed", "error");
     renderAgentStatus();
   }
 }
 
-async function askAgent(question) {
+async function askAgent(question, { context, sqlDraft } = {}) {
   if (state.agent.resuming) await state.agent.resuming;
   if (!agentIsReady() || state.agent.busy) return;
   if (state.agent.mode === "external" && !state.agentProjectAcknowledged) {
@@ -2298,13 +2551,17 @@ async function askAgent(question) {
   }
   const request = ++state.agent.request;
   const turnId = createAgentTurnId();
+  state.agent.turnContext = {
+    turnId, sqlDraft, mode: context?.mode,
+    editorSnapshot: context?.editor ? { ...context.editor, projectPath: state.project.project_path, fileRequest: state.fileRequest } : null,
+  };
   state.agent.activeTurnId = turnId;
   rememberAgentTurn(state.agent.sessionId, turnId);
   state.agent.busy = true; state.agent.cancelled = false; state.agent.cancelPending = false; state.agent.eventSeq = -1; state.agent.seenEvents = new Set(); renderAgentStatus(); appendAgentMessage("user", question); renderAgentTurnStatus(turnId, "Agent working…");
   setStatus("Agent is working…");
   try {
     const payload = requireAgentTurn(
-      await api("/api/agent/ask", { method: "POST", body: { question, session_id: state.agent.sessionId, turn_id: turnId } }),
+      await api("/api/agent/ask", { method: "POST", body: { question, session_id: state.agent.sessionId, turn_id: turnId, ...(context ? { context } : {}) } }),
       turnId,
     );
     if (request !== state.agent.request || state.agent.cancelled) return;
@@ -2339,6 +2596,7 @@ async function askAgent(question) {
     state.agent.busy = false;
     state.agent.cancelPending = false;
     state.agent.activeTurnId = null;
+    state.agent.turnContext = null;
     appendAgentMessage("agent", error.message, "error");
     setStatus("Agent request failed or acceptance is unknown", "error");
     renderAgentStatus();
@@ -2385,8 +2643,10 @@ async function cancelAgent() {
 
 async function configureAgent() {
   const button = $("#agent-configure");
+  if (button.disabled) return;
   clearTimeout(state.agent.readinessTimer);
   state.agent.readinessGeneration += 1;
+  state.agent.setupSubmitting = true;
   button.disabled = true;
   $("#agent-config-status").textContent = "Starting the owned runtime and probing the configured model…";
   setStatus("Verifying agent provider and project identity…");
@@ -2401,18 +2661,17 @@ async function configureAgent() {
       },
     });
     state.agent = { ...state.agent, ...normalizeAgentStatus(status) };
-    renderAgentStatus();
     if (agentIsReady()) setStatus("Project-bound draft agent ready", "success");
     else if (agentIsConfiguring()) {
       setStatus("Agent startup continues in the background");
       startAgentReadinessWatch();
     } else throw new Error(state.agent.error || "Agent readiness, project identity, or draft-only policy verification failed");
   } catch (error) {
-    state.agent = { ...state.agent, ready: false, healthy: false, error: error.message };
-    renderAgentStatus();
-    setStatus("Agent setup failed", "error");
+    state.agent = { ...state.agent, state: "failed", ready: false, healthy: false, error: error.message };
+    setStatus(`Agent setup failed: ${error.message}`, "error");
   } finally {
-    button.disabled = false;
+    state.agent.setupSubmitting = false;
+    renderAgentStatus();
   }
 }
 
@@ -2536,7 +2795,7 @@ async function prepareEditorSnapshot() {
   return { ...prepared, buffer };
 }
 
-async function dryRunEditor() {
+async function dryRunEditor({ closeAfterSave = false } = {}) {
   const flow = state.editorFlow;
   if (!state.selectedFile || !["active", "draft"].includes(flow.kind) || flow.busy || (state.activeJob && !isTerminal(state.activeJob))) return;
   flow.busy = true;
@@ -2550,7 +2809,7 @@ async function dryRunEditor() {
     const job = await startJob("validate-draft", null, { path: prepared.path, content_hash: prepared.contentHash });
     if (!job) { invalidateEditorApproval("failed"); return; }
     state.draftValidationJobId = job.id;
-    state.editorValidation = { jobId: job.id, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, preparedPath: prepared.path, contentHash: prepared.contentHash, buffer: prepared.buffer };
+    state.editorValidation = { closeAfterSave, jobId: job.id, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, preparedPath: prepared.path, contentHash: prepared.contentHash, buffer: prepared.buffer };
     setStatus(`Dry run started for ${fileName(prepared.path)}`);
   } catch (error) {
     invalidateEditorApproval("failed");
@@ -2561,7 +2820,7 @@ async function dryRunEditor() {
   }
 }
 
-async function applyPreparedEditor() {
+async function applyPreparedEditor({ closeAfterSave = false } = {}) {
   const flow = state.editorFlow;
   const approval = flow.approval;
   const bufferAtApply = $("#code-editor").value;
@@ -2570,7 +2829,7 @@ async function applyPreparedEditor() {
     return;
   }
   state.editorFlow = editorFlowTransition(flow, "apply-start");
-  state.pendingDraftApply = { preparedPath: approval.path, contentHash: approval.contentHash, destination: approval.destination, destinationHash: approval.destinationHash, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, bufferAtApply };
+  state.pendingDraftApply = { closeAfterSave, preparedPath: approval.path, contentHash: approval.contentHash, destination: approval.destination, destinationHash: approval.destinationHash, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, bufferAtApply };
   updateEditorActions();
   const job = await startJob("apply-draft", null, { path: approval.path, content_hash: approval.contentHash, destination_hash: approval.destinationHash, confirmed: true }, { snapshotAuthorized: true });
   if (!job) {
@@ -2590,7 +2849,8 @@ async function runEditorFlowAction() {
 function currentTransformContext() {
   const path = state.selectedFile || "";
   const content = $("#code-editor").value;
-  const node = state.graph.nodes.find(item => item.id === state.selectedNode || nodePath(item) === path);
+  const nodes = state.graph.nodes.filter(item => nodePath(item) === path);
+  const node = nodes.find(item => item.id === state.selectedNode) || nodes[0];
   const eligible = /\.ya?ml$/i.test(path) && (node?.kind === "transform" || /^\s*kind\s*:\s*transform\s*$/im.test(content));
   const inputIds = state.graph.edges.filter(edge => edge.target === node?.id).map(edge => edge.source);
   const inputs = inputIds.map(id => state.graph.nodes.find(item => item.id === id)).filter(Boolean).map(item => ({ id: item.id, name: nodeName(item), kind: item.kind }));
@@ -2778,10 +3038,12 @@ async function sendSqlDraftRequest() {
     `Context metadata: ${boundedContext}`,
     `Full current editor buffer (${context.size} bytes):\n---BEGIN YAML---\n${context.content}\n---END YAML---`,
   ].join("\n\n");
-  state.sqlDraftContext = { before: new Set(state.drafts.map(draft => draft.path)), path: context.path, content: context.content };
+  const sqlDraft = { before: new Set(state.drafts.map(draft => draft.path)), path: context.path, content: context.content };
   $("#sql-ai-dialog").close();
   $("#sql-ai-request").value = "";
-  await askAgent(prompt);
+  // Drafting needs Build tools; an external gateway receives the prompt only.
+  const agentContext = state.agent.mode === "external" ? null : { mode: "build", ...(context.node ? { node_id: context.node.id } : {}) };
+  await askAgent(prompt, { sqlDraft, ...(agentContext ? { context: agentContext } : {}) });
 }
 
 function closeMenus() {
@@ -3309,6 +3571,7 @@ function renderEditorGroups() {
   }
   const yamlVisible = Object.values(model.groups).some(group => group.active === "yaml");
   $(".workspace").classList.toggle("has-yaml", yamlVisible);
+  renderAgentComposer();
   requestAnimationFrame(renderEdges);
 }
 
@@ -3328,10 +3591,66 @@ function setMainView(view, groupId = state.editorGroups.activeGroup) {
 }
 
 function closeEditorView(view) {
-  if (view === "yaml" && state.dirty) { setStatus("Save the modified YAML before closing its tab", "error"); $("#code-editor").focus(); return false; }
+  if (view === "yaml" && state.editorFlow.phase === "applying") return false;
+  if (view === "yaml" && state.dirty) {
+    const dialog = $("#editor-close-dialog");
+    if (dialog.open) return false;
+    const name = fileName(state.selectedFile);
+    const action = editorFlowAction(state.editorFlow, true).action;
+    $("#editor-close-detail").textContent = state.editorFlow.kind === "active"
+      ? `Save changes to ${name}? Pipeline changes must pass a dry run before saving.`
+      : `Save changes to ${name}?`;
+    $("#editor-close-save").disabled = !action || Boolean(state.activeJob && !isTerminal(state.activeJob));
+    setMainView("yaml", state.editorGroups.owners.yaml);
+    dialog.returnValue = "";
+    dialog.showModal();
+    return false;
+  }
   const closed = editorClose(state.editorGroups, view, { dirty: state.dirty });
   if (closed) { renderEditorGroups(); activateEditorView(state.editorGroups.groups[state.editorGroups.activeGroup].active); }
   return closed;
+}
+
+async function finishEditorClose() {
+  const choice = $("#editor-close-dialog").returnValue;
+  const editor = $("#code-editor");
+  if (choice === "discard") {
+    nextRequestGeneration(state.editorPrepareGeneration);
+    editor.value = state.originalContent;
+    state.editorHistory = createEditorHistory(editor);
+    resetEditorFlow();
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    closeEditorView("yaml");
+    return;
+  }
+  editor.focus();
+  if (choice !== "save") return;
+  const path = state.selectedFile;
+  const action = editorFlowAction(state.editorFlow, state.dirty).action;
+  if (state.editorFlow.kind === "draft") {
+    const flow = state.editorFlow;
+    flow.busy = true;
+    updateEditorActions();
+    try {
+      if (await prepareEditorSnapshot()) {
+        resetEditorFlow();
+        markDirty();
+      }
+    } catch (error) { showError(error); }
+    finally {
+      flow.busy = false;
+      updateEditorActions();
+    }
+  } else if (action === "dry-run") {
+    await dryRunEditor({ closeAfterSave: true });
+    return;
+  } else if (action === "apply") {
+    await applyPreparedEditor({ closeAfterSave: true });
+    return;
+  } else if (action === "save") {
+    await saveCurrentFile();
+  }
+  if (state.selectedFile === path && !state.dirty) closeEditorView("yaml");
 }
 
 function splitEditorRight() { editorSplit(state.editorGroups); renderEditorGroups(); }
@@ -3592,12 +3911,32 @@ function openRunHistory() {
   setMainView("logs");
 }
 
+function replayEditorEdit(redo) {
+  const editor = $("#code-editor");
+  if (!state.editorHistory || !restoreEditorEdit(state.editorHistory, editor, redo)) return;
+  closeCompletion({ clearCache: true });
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function bindEvents() {
-  $("#code-editor").addEventListener("input", event => {
+  const codeEditor = $("#code-editor");
+  codeEditor.addEventListener("beforeinput", event => {
+    if (!state.editorHistory) return;
+    if (event.inputType === "historyUndo" || event.inputType === "historyRedo") {
+      event.preventDefault();
+      replayEditorEdit(event.inputType === "historyRedo");
+      return;
+    }
+    state.editorHistory.before = editorSnapshot(codeEditor);
+  });
+  codeEditor.addEventListener("input", event => {
+    if (state.editorHistory) recordEditorEdit(state.editorHistory, codeEditor, event);
     updateLineNumbers(); markDirty(); scheduleDiagnostics();
     if (event.isComposing) closeCompletion({ clearCache: true });
     else updateCompletionAfterInput();
     updateDiagnosticStatus();
+    // The composer shows saved/unsaved state and the agent buffer limit.
+    renderAgentComposer();
   });
   for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, event => {
     updateDiagnosticStatus();
@@ -3608,7 +3947,13 @@ function bindEvents() {
   $("#code-editor").addEventListener("mouseleave", clearEditorHover);
   $("#code-editor").addEventListener("mousedown", event => definitionClick(event));
   $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); closeCompletion(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
-  $("#code-editor").addEventListener("keydown", event => {
+  codeEditor.addEventListener("keydown", event => {
+    const shortcut = isMacPlatform(navigator) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (shortcut && !event.altKey && !event.isComposing && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      replayEditorEdit(event.shiftKey);
+      return;
+    }
     if (handleCompletionKey(event)) return;
     if (event.key === "F12" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); showCaretHover(); return; }
     const navigation = navigationKey(event, isMacPlatform(navigator));
@@ -3623,6 +3968,7 @@ function bindEvents() {
       event.preventDefault();
       const editor = event.currentTarget;
       const start = editor.selectionStart, end = editor.selectionEnd;
+      state.editorHistory.before = editorSnapshot(editor);
       editor.setRangeText("  ", start, end, "end");
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     }
@@ -3639,11 +3985,24 @@ function bindEvents() {
   $("#refresh-graph").addEventListener("click", refreshGraph);
   $("#fit-graph").addEventListener("click", fitGraph);
   $("#layout-graph").addEventListener("click", resetGraphLayout);
-  $("#open-selected-editor").addEventListener("click", () => { if (state.selectedFile) setMainView("yaml"); else setStatus("Select a graph node with a YAML file first", "error"); });
+  $("#open-selected-editor").addEventListener("click", async () => {
+    const groupId = state.editorGroups.activeGroup;
+    const node = state.graph.nodes.find(item => item.id === state.selectedNode);
+    if (!node || !nodePath(node)) return setStatus("Select a graph node with a source file first", "error");
+    if (await selectNode(node.id)) setMainView("yaml", groupId);
+  });
   $("#graph-search").addEventListener("input", event => { state.graphQuery = event.target.value; renderGraph(); });
   $("#reset-graph").addEventListener("click", () => { state.graphQuery = ""; $("#graph-search").value = ""; renderGraph(); });
   $("#global-search").addEventListener("input", event => { state.graphQuery = event.target.value; $("#graph-search").value = event.target.value; renderGraph(); });
   $("#agent-toggle").addEventListener("click", () => $("#agent-panel").classList.toggle("open"));
+  $("#agent-mode").addEventListener("change", renderAgentComposer);
+  $("#editor-code-assist").addEventListener("click", openEditorCodeAssist);
+  $("#editor-agent-insert").addEventListener("click", event => { event.preventDefault(); insertAgentSuggestion(); });
+  $("#editor-agent-dialog").addEventListener("close", () => {
+    state.editorAgentReview = null;
+    $("#editor-agent-before").textContent = "";
+    $("#editor-agent-after").textContent = "";
+  });
   $("#agent-cancel").addEventListener("click", cancelAgent);
   $("#agent-configure").addEventListener("click", configureAgent);
   $("#workspace-menu-trigger").addEventListener("click", event => { event.stopPropagation(); void toggleWorkspaceMenu(); });
@@ -3691,6 +4050,12 @@ function bindEvents() {
   $("#repl-editor").addEventListener("input", () => markReplStale("SQL text changed"));
   const showSettings = () => setMainView("config");
   $("#settings-nav").addEventListener("click", showSettings);
+  $("#menu-view-settings").addEventListener("click", () => { closeMenus(); showSettings(); });
+  $("#agent-open-settings").addEventListener("click", () => {
+    showSettings();
+    $("#agent-key-path").focus();
+  });
+  $("#editor-close-dialog").addEventListener("close", finishEditorClose);
   $("#project-info-button").addEventListener("click", showSettings);
   const setRailActive = button => { for (const item of $$(".rail-button")) item.classList.toggle("active", item === button); };
   $("#files-nav").addEventListener("click", event => { $(".workspace").classList.remove("explorer-collapsed"); setRailActive(event.currentTarget); setMainView("yaml"); });
@@ -3762,9 +4127,7 @@ function bindEvents() {
     const next = Math.max(110, Math.min(main.clientHeight - 150, editor.clientHeight + (event.key === "ArrowDown" ? 16 : -16)));
     main.style.setProperty("--repl-editor-size", `${next}px`); event.currentTarget.setAttribute("aria-valuemax", String(Math.max(110, Math.round(main.clientHeight - 150)))); event.currentTarget.setAttribute("aria-valuenow", String(Math.round(next)));
   });
-  $("#agent-form").addEventListener("submit", event => {
-    event.preventDefault(); const input = $("#agent-input"); const question = input.value.trim(); if (!question) return; input.value = ""; askAgent(question);
-  });
+  $("#agent-form").addEventListener("submit", submitAgentComposer);
   document.addEventListener("keydown", event => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); runEditorFlowAction(); }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "o") { event.preventDefault(); openProjectDialog(); }
@@ -3788,7 +4151,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
+  module.exports = { createEditorHistory, recordEditorEdit, restoreEditorEdit, createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

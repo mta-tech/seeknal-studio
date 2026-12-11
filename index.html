@@ -11,7 +11,6 @@
   <div class="app-shell">
     <header class="titlebar">
       <div class="titlebar-menu">
-      <div class="window-controls" aria-hidden="true"><i></i><i></i><i></i></div>
       <a class="wordmark" href="#" aria-label="Seeknal Studio home">Seeknal <span>Studio</span></a>
       <nav class="app-menu" role="menubar" aria-label="Application menu">
         <div class="menu-group"><button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button><div class="menu-popover" role="menu" hidden>
@@ -22,7 +21,7 @@
           <button id="menu-save" type="button" role="menuitem">Save <kbd>⌘S</kbd></button>
         </div></div>
         <div class="menu-group"><button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">View</button><div class="menu-popover" role="menu" hidden>
-          <button id="menu-view-pipeline" type="button" role="menuitem">Pipeline</button><button id="menu-view-repl" type="button" role="menuitem">SQL REPL</button><button id="menu-view-agent" type="button" role="menuitem">Agent</button>
+          <button id="menu-view-pipeline" type="button" role="menuitem">Pipeline</button><button id="menu-view-repl" type="button" role="menuitem">SQL REPL</button><button id="menu-view-settings" type="button" role="menuitem">Settings</button><button id="menu-view-agent" type="button" role="menuitem">Agent</button>
         </div></div>
         <div class="menu-group"><button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Run</button><div class="menu-popover" role="menu" hidden>
           <button id="menu-dry-run" type="button" role="menuitem">Dry run changes</button><button id="menu-apply" type="button" role="menuitem">Save validated changes</button><button id="menu-run" type="button" role="menuitem">Run pipeline</button>
@@ -143,7 +142,7 @@
           <div class="editor-pane">
             <div class="pane-tabbar">
               <span class="pane-tab active"><svg viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5V3Z"/><path d="M14 3v6h5"/></svg><span id="editor-title">Select a pipeline file</span></span>
-              <div class="pane-actions editor-actions"><span id="save-status">No file</span><button id="editor-focus" class="text-button" type="button" aria-pressed="false">Focus</button><div class="editor-tools"><button id="draft-menu-trigger" class="text-button" type="button" aria-label="Editor utilities" aria-haspopup="menu" aria-expanded="false" disabled>Tools ···</button><div id="draft-action-menu" class="action-menu" role="menu" hidden><button id="draft-sql-ai" type="button" role="menuitem">Draft SQL with AI</button><button id="send-sql-repl" type="button" role="menuitem">Send SQL to REPL</button></div></div></div>
+              <div class="pane-actions editor-actions"><span id="save-status">No file</span><button id="editor-code-assist" class="text-button" type="button" disabled>Ask AI</button><button id="editor-focus" class="text-button" type="button" aria-pressed="false">Focus</button><div class="editor-tools"><button id="draft-menu-trigger" class="text-button" type="button" aria-label="Editor utilities" aria-haspopup="menu" aria-expanded="false" disabled>Tools ···</button><div id="draft-action-menu" class="action-menu" role="menu" hidden><button id="draft-sql-ai" type="button" role="menuitem">Draft SQL with AI</button><button id="send-sql-repl" type="button" role="menuitem">Send SQL to REPL</button></div></div></div>
             </div>
             <div class="editor-wrap">
               <pre id="line-numbers" aria-hidden="true">1</pre>
@@ -203,7 +202,7 @@
               </form>
             </section>
             <section class="configuration-card"><h2>Workspace</h2><dl><dt>Project</dt><dd id="settings-project">—</dd><dt>Path</dt><dd id="settings-path">—</dd><dt>Engine</dt><dd id="settings-engine">—</dd><dt>Agent</dt><dd id="settings-agent">—</dd><dt>Identity</dt><dd id="settings-agent-identity">—</dd><dt>Authority</dt><dd id="settings-agent-authority">—</dd></dl></section>
-            <section class="configuration-card agent-setup"><h2>Owned local agent</h2><p>The model may inspect this project and create drafts. Apply and execution remain explicit.</p><div class="agent-config-grid"><label>Provider<input id="agent-provider" value="openai" readonly></label><label>Model<input id="agent-model" value="deepseek-v4.1-flash:netra" readonly></label><label class="wide">API key file<input id="agent-key-path" value="~/sumopod-ai-api-key" autocomplete="off" spellcheck="false"></label></div><button id="agent-configure" class="agent-configure" type="button">Start and verify agent</button><small id="agent-config-status">Credentials stay in the backend and never enter page state.</small></section>
+            <section class="configuration-card agent-setup"><h2>Owned local agent</h2><p>The model may inspect this project and create drafts. Apply and execution remain explicit.</p><div class="agent-config-grid"><label>Provider<input id="agent-provider" value="openai" readonly></label><label>Model<input id="agent-model" value="deepseek-v4.1-flash:netra" readonly></label><label class="wide">API key file<input id="agent-key-path" value="~/sumopod-ai-api-key" autocomplete="off" spellcheck="false"></label></div><button id="agent-configure" class="agent-configure" type="button">Start and verify agent</button><small id="agent-config-status" role="status">Credentials stay in the backend and never enter page state.</small></section>
             <section class="configuration-card environment-card"><div class="card-heading"><div><h2>Environment variables</h2><p id="environment-path">Loading project environment…</p></div><span id="environment-status">Not loaded</span></div><form id="environment-form"><div id="environment-entries" class="environment-entries"><div class="empty-state">Open Configuration to load environment metadata.</div></div><div class="environment-add"><input id="environment-new-key" type="text" autocomplete="off" spellcheck="false" placeholder="NEW_VARIABLE"><button id="environment-add" type="button">Add variable</button></div><div class="environment-actions"><small>Existing values are never returned to the browser. Leave a value blank to preserve it.</small><button id="environment-save" type="submit">Save environment</button></div></form></section>
           </div>
         </section>
@@ -235,6 +234,7 @@
             <div class="agent-mark"><svg viewBox="0 0 24 24"><path d="M12 3 14 9l6 2-6 2-2 6-2-6-6-2 6-2 2-6Z"/></svg></div>
             <h3>Pipeline-aware assistance</h3>
             <p id="agent-intro-copy">Checking the project-bound Seeknal agent…</p>
+            <button id="agent-open-settings" class="agent-configure" type="button" hidden>Open agent settings</button>
           </div>
         </div>
         <div class="local-tools">
@@ -244,7 +244,15 @@
           <button data-local-action="validate" type="button">Validate project</button>
         </div>
         <form id="agent-form" class="agent-composer">
-          <textarea id="agent-input" rows="3" placeholder="Ask the agent to draft a pipeline change…" disabled></textarea>
+          <div class="agent-composer-context">
+            <select id="agent-mode" aria-label="Agent mode">
+              <option value="ask">Ask</option>
+              <option value="build">Build pipeline</option>
+              <option value="edit">Edit tab</option>
+            </select>
+            <span id="agent-context">Entire project</span>
+          </div>
+          <textarea id="agent-input" rows="3" aria-label="Message to the pipeline agent" aria-describedby="agent-context agent-hint" placeholder="Find a table or column in this pipeline…" disabled></textarea>
           <div class="composer-footer"><small id="agent-hint">Checking agent readiness</small><button id="agent-cancel" type="button" hidden aria-label="Cancel agent request"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button><button id="agent-send" type="submit" disabled aria-label="Send prompt"><svg viewBox="0 0 24 24"><path d="m4 4 17 8-17 8 4-8-4-8Z"/><path d="M8 12h13"/></svg></button></div>
         </form>
       </aside>
@@ -272,6 +280,27 @@
         <div class="settings-title"><div><h2>Run history</h2><p>Jobs reported by this Studio process</p></div><button class="quiet-icon" value="close" aria-label="Close run history">×</button></div>
         <div id="history-list" class="history-list"></div>
         <button class="settings-close" value="close">Done</button>
+      </form>
+    </dialog>
+    <dialog id="editor-agent-dialog" class="settings-dialog editor-agent-dialog" aria-labelledby="editor-agent-title">
+      <form method="dialog" class="settings-card">
+        <div class="settings-title"><div><h2 id="editor-agent-title">Review code suggestion</h2><p id="editor-agent-path"></p></div><button class="quiet-icon" value="cancel" aria-label="Close code suggestion">×</button></div>
+        <div class="editor-agent-changes">
+          <section><h3>Current code</h3><pre id="editor-agent-before" tabindex="0"></pre></section>
+          <section><h3>Suggested code</h3><pre id="editor-agent-after" tabindex="0"></pre></section>
+        </div>
+        <div class="dialog-actions"><button value="cancel">Cancel</button><button id="editor-agent-insert" class="settings-close" value="insert">Insert into editor</button></div>
+      </form>
+    </dialog>
+    <dialog id="editor-close-dialog" class="settings-dialog" aria-labelledby="editor-close-title" aria-describedby="editor-close-detail">
+      <form method="dialog" class="settings-card">
+        <h2 id="editor-close-title">Save changes before closing?</h2>
+        <p id="editor-close-detail"></p>
+        <div class="dialog-actions">
+          <button value="cancel" autofocus>Cancel</button>
+          <button value="discard">Discard changes</button>
+          <button id="editor-close-save" class="settings-close" value="save">Save and close</button>
+        </div>
       </form>
     </dialog>
     <dialog id="workspace-switch-dialog" class="settings-dialog workspace-switch-dialog" aria-labelledby="workspace-switch-title" aria-describedby="workspace-switch-detail">
