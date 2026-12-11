@@ -30,7 +30,7 @@ from importlib import metadata
 from urllib.parse import urlsplit
 import uuid
 
-from agent_runtime import AgentContext, EditorContext, MAX_EDITOR_PROPOSAL_BYTES, validate_agent_context
+from agent_runtime import AgentContext, EditorContext, MAX_EDITOR_PROPOSAL_BYTES, read_key_file, validate_agent_context
 from engine_bridge import GRAPH_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -45,7 +45,13 @@ PROVIDER_LABELS = {
 # The package pydantic-ai imports for each provider's model class.
 PROVIDER_PACKAGES = {"openai": "openai", "anthropic": "anthropic", "google": "google.genai", "ollama": "openai"}
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
-PROBE_TIMEOUT_SECONDS = 30
+# Worst case: /models (10 s) plus two attempts of two requests each, well
+# inside the supervisor's WORKER_STARTUP_SECONDS (150 s). The second attempt
+# runs only after a fast HTTP 400/422 rejection of tool_choice=required.
+PROBE_TIMEOUT_SECONDS = 25
+PROBE_REQUEST_LIMIT = 2
+# Thinking models spend tokens before the call; 256 was too few for some.
+PROBE_MAX_TOKENS = 1024
 # Cleared before the selected provider's settings are set, so nothing from
 # another provider (or the parent environment) can steer a request.
 _PROVIDER_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "OLLAMA_", "SEEKNAL_ASK_")
@@ -65,8 +71,10 @@ ASK_USER_TIMEOUT_SECONDS = 900
 _DRAFT_NAME = re.compile(r"^draft_[A-Za-z_]+_[A-Za-z0-9_]+\.(?:yml|yaml|py)$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SECRET_PATTERN = re.compile(
-    r"(?i)(api[_-]?key|authorization|bearer|token)(\s*[:=]\s*|\s+)[^\s,;]+"
+    r"(?i)(api[ _-]?key(?:\s+provided)?|authorization|bearer|token)(\s*[:=]\s*|\s+)[^\s,;]+"
 )
+# Provider key shapes quoted on their own (OpenAI/Anthropic "sk-…", Google "AIza…").
+_KEY_SHAPE_PATTERN = re.compile(r"\b(?:sk-[A-Za-z0-9_*.\-]{8,}|AIza[A-Za-z0-9_\-]{20,})")
 
 
 def _emit(payload: dict) -> None:
@@ -77,6 +85,7 @@ def _emit(payload: dict) -> None:
 def _redact(value: object) -> str:
     text = str(value)
     text = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", text)
+    text = _KEY_SHAPE_PATTERN.sub("[REDACTED]", text)
     return text[-4000:]
 
 
@@ -151,8 +160,7 @@ async def draft_node(
         with context.fs_lock:
             _atomic_draft_write(drafts, filename, content, replace=False)
             _AGENT_DRAFTS[(_ACTIVE_SESSION, filename)] = _content_hash(content)
-            if _turn_actions is not None:
-                _turn_actions.draft_paths.add(f".seeknal/drafts/{filename}")
+            _record_draft(f".seeknal/drafts/{filename}")
         context.artifact_discovery.refresh()
         return f"Created draft for Studio review: .seeknal/drafts/{filename}\n\n{content}"
     except Exception as error:
@@ -213,6 +221,15 @@ class TurnActions:
 
 
 _turn_actions: TurnActions | None = None
+
+
+def _record_draft(path: str) -> None:
+    """Remember a written draft and tell Studio at once, so it can be offered
+    for review even if the turn later times out or the worker is stopped."""
+    if _turn_actions is None:
+        return
+    _turn_actions.draft_paths.add(path)
+    _emit({"type": "event", "request_id": _ACTIVE_REQUEST, "event": {"type": "draft_written", "data": {"path": path}}})
 
 
 def find_pipeline_nodes(query: str) -> str:
@@ -368,8 +385,7 @@ def write_draft(file_name: str, content: str) -> str:
             # created the same name in the meantime instead of replacing it.
             _atomic_draft_write(drafts, file_name, content, replace=existing)
             _AGENT_DRAFTS[(_ACTIVE_SESSION, file_name)] = _content_hash(content)
-            if _turn_actions is not None:
-                _turn_actions.draft_paths.add(f".seeknal/drafts/{file_name}")
+            _record_draft(f".seeknal/drafts/{file_name}")
         context.artifact_discovery.refresh()
     except FileExistsError:
         return (
@@ -390,18 +406,10 @@ def _read_api_key(config: dict) -> str:
     """Read the provider key from its owner-only file; Ollama takes no key."""
     if config.get("provider") == "ollama":
         return ""
-    raw = Path(str(config.get("api_key_file") or "")).expanduser()
-    if raw.is_symlink():
-        raise ValueError("configured API key file is missing or unsafe")
-    path = raw.resolve()
-    if not path.is_file() or path.is_symlink():
-        raise ValueError("configured API key file is missing or unsafe")
-    if path.stat().st_mode & 0o077:
-        raise ValueError("API key file permissions must be owner-only (chmod 600)")
-    key = path.read_text(encoding="utf-8").strip()
-    if not key:
-        raise ValueError("configured API key file is empty")
-    return key
+    try:
+        return read_key_file(str(config.get("api_key_file") or ""))[1]
+    except ValueError as error:
+        raise ValueError(f"configured {error}") from None
 
 
 class ProviderHTTPError(RuntimeError):
@@ -410,11 +418,23 @@ class ProviderHTTPError(RuntimeError):
         super().__init__(f"Agent provider rejected {endpoint} (HTTP {code})")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends Authorization on redirects, even to another host or to
+    plain http. The key goes to the configured URL only: a redirect is an
+    HTTP error (3xx) here."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_KEYED_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
 def _request_json(url: str, key: str, *, timeout: int = 30) -> dict:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _KEYED_OPENER.open(request, timeout=timeout) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise ProviderHTTPError(error.code, url.rsplit("/", 1)[-1]) from error
@@ -503,19 +523,35 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
         calls.append(ready)
         return "ready"
 
-    probe = Agent(
-        model,
-        output_type=ToolOutput(studio_probe, name="studio_probe"),
-        instructions="You are a readiness probe. Call the studio_probe tool exactly once with ready=true.",
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    attempts = (
+        # Only the tool may answer: pydantic-ai sends tool_choice=required.
+        ToolOutput(studio_probe, name="studio_probe"),
+        # Some providers reject a required tool choice. As the earlier probe
+        # did with a named choice, retry with tool_choice=auto (text allowed)
+        # and still require the call.
+        [ToolOutput(studio_probe, name="studio_probe"), str],
     )
-    try:
-        probe.run_sync(
-            "Call studio_probe now.",
-            usage_limits=UsageLimits(request_limit=3),
-            model_settings={"max_tokens": 256, "timeout": PROBE_TIMEOUT_SECONDS},
+    for attempt, output_type in enumerate(attempts):
+        probe = Agent(
+            model,
+            output_type=output_type,
+            instructions="You are a readiness probe. Call the studio_probe tool exactly once with ready=true.",
         )
-    except Exception as error:
-        raise RuntimeError(_probe_error(config, error)) from None
+        try:
+            probe.run_sync(
+                "Call studio_probe now.",
+                usage_limits=UsageLimits(request_limit=PROBE_REQUEST_LIMIT),
+                model_settings={"max_tokens": PROBE_MAX_TOKENS, "timeout": PROBE_TIMEOUT_SECONDS},
+            )
+        except ModelHTTPError as error:
+            if attempt == 0 and error.status_code in (400, 422):
+                continue
+            raise RuntimeError(_probe_error(config, error)) from None
+        except Exception as error:
+            raise RuntimeError(_probe_error(config, error)) from None
+        break
     if not calls:
         raise RuntimeError(f"model {config['model']} did not call the required studio_probe tool")
 

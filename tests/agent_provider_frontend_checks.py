@@ -114,6 +114,33 @@ console.log(JSON.stringify({ presets, synced, kept: $("#agent-model").value, lab
         self.assertEqual("claude-opus-edit", result["kept"])
         self.assertEqual("Anthropic", result["label"])
 
+    def test_retry_after_a_failed_status_keeps_the_sumopod_endpoint(self):
+        # Reported trigger: the key file was chmod 644, so status came back
+        # failed. An older status carried only provider+model; the form then
+        # switched to OpenAI and Save sent the Sumopod key to api.openai.com.
+        result = self.run_node("""
+// index.html's initial form values: the Sumopod preset.
+$("#agent-preset").value = "sumopod"; $("#agent-model").value = "deepseek-v4.1-flash:netra";
+$("#agent-base-url").value = "https://ai.sumopod.com/v1"; $("#agent-key-path").value = "~/sumopod-ai-api-key";
+const saves = [];
+state.agent = { state: "failed", provider: "openai", model: "deepseek-v4.1-flash:netra", error: "configured API key file permissions must be owner-only (chmod 600)" };
+syncAgentForm();
+saves.push({ preset: $("#agent-preset").value, label: agentProviderLabel(state.agent), payload: agentConfigPayload() });
+// The fixed backend reports every saved setting even when failed.
+state.agent = { ...state.agent, base_url: "https://ai.sumopod.com/v1", api_key_file: "/Users/me/sumopod-ai-api-key" };
+syncAgentForm();
+// The user runs chmod 600 and selects Save & verify.
+saves.push({ preset: $("#agent-preset").value, label: agentProviderLabel(state.agent), payload: agentConfigPayload() });
+console.log(JSON.stringify(saves));
+""")
+        for save in result:
+            self.assertEqual("sumopod", save["preset"])
+            self.assertEqual("openai", save["payload"]["provider"])
+            self.assertEqual("https://ai.sumopod.com/v1", save["payload"]["base_url"])
+        self.assertEqual("OpenAI-compatible", result[0]["label"])
+        self.assertEqual("~/sumopod-ai-api-key", result[0]["payload"]["key_path"])
+        self.assertEqual("/Users/me/sumopod-ai-api-key", result[1]["payload"]["key_path"])
+
     def test_agent_panel_shows_the_active_provider_and_model(self):
         status = function_source("renderAgentStatus")
         self.assertIn('$("#agent-session-label").textContent = ready ? `${agentProviderLabel(state.agent)} · ${state.agent.model} · draft only`', status)

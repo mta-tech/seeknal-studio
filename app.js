@@ -5,6 +5,18 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const MAX_AI_BUFFER_BYTES = 256 * 1024;
 const EDITOR_VIEWS = ["graph", "yaml", "logs", "repl", "config"];
 
+// Studio's own undo/redo keys: Cmd+Z / Cmd+Shift+Z on macOS; Ctrl+Z,
+// Ctrl+Shift+Z and Ctrl+Y elsewhere (the browser's native Ctrl+Y would
+// bypass Studio's history).
+function editorHistoryKey(event, mac) {
+  const shortcut = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!shortcut || event.altKey || event.isComposing) return null;
+  const key = String(event.key || "").toLowerCase();
+  if (key === "z") return event.shiftKey ? "redo" : "undo";
+  if (key === "y" && !mac && !event.shiftKey) return "redo";
+  return null;
+}
+
 function createEditorGroupState() {
   return {
     activeGroup: "left",
@@ -436,6 +448,7 @@ const state = {
   graph: { nodes: [], edges: [] },
   graphError: null,
   graphLoading: true,
+  graphRefreshQueued: false,
   selectedFile: null,
   selectedNode: null,
   originalContent: "",
@@ -574,6 +587,7 @@ function agentPresetFor(config = {}) {
 }
 
 function agentProviderLabel(config = {}) {
+  if (config.provider === "openai" && typeof config.base_url !== "string") return "OpenAI-compatible";
   return AGENT_PROVIDER_PRESETS[agentPresetFor(config)]?.label || config.provider || "provider";
 }
 
@@ -598,7 +612,10 @@ function applyAgentPreset(preset) {
 // Fill the form from the saved settings unless the user is editing it.
 function syncAgentForm(force = false) {
   if (state.agent.formDirty && !force) return;
-  if (!state.agent.provider || !state.agent.model) return;
+  // A status without the saved base URL (an older backend, or a failure
+  // reported before settings load) cannot tell Sumopod from OpenAI: keep the
+  // form as it is rather than point the key at another provider's endpoint.
+  if (!state.agent.provider || !state.agent.model || typeof state.agent.base_url !== "string") return;
   const preset = agentPresetFor(state.agent);
   $("#agent-preset").value = preset;
   $("#agent-model").value = state.agent.model;
@@ -676,6 +693,7 @@ async function initialize() {
     state.project = project;
     state.files = Array.isArray(project.files) ? project.files : [];
     state.graphLoading = false;
+    if (state.graphRefreshQueued) { state.graphRefreshQueued = false; setTimeout(() => { void refreshGraph(); }, 0); }
     state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
     state.graph = normalizeGraph(state.graphError ? {} : graph);
     state.jobs = Array.isArray(jobs.jobs) ? jobs.jobs : Array.isArray(jobs) ? jobs : [];
@@ -1771,8 +1789,11 @@ async function saveCurrentFile() {
 }
 
 async function refreshGraph() {
-  if (state.graphLoading) return;
+  // A save or finished job during a refresh must still be reflected: queue
+  // one follow-up refresh instead of dropping the request.
+  if (state.graphLoading) { state.graphRefreshQueued = true; return; }
   state.graphLoading = true;
+  state.graphRefreshQueued = false;
   if (state.graphError) { state.graphError = null; renderGraph(); }
   try {
     $("#graph-state").textContent = "syncing";
@@ -1787,6 +1808,10 @@ async function refreshGraph() {
   } finally {
     state.graphLoading = false;
     renderGraph();
+    if (state.graphRefreshQueued) {
+      state.graphRefreshQueued = false;
+      void refreshGraph();
+    }
   }
 }
 
@@ -2108,7 +2133,7 @@ function renderAgentStatus() {
   let hintText = "Start the project-bound agent in Settings";
   if (state.agent.cancelPending) hintText = "Requesting cancellation…";
   else if (ready) hintText = `${agentProviderLabel(state.agent)} · ${state.agent.model || "model"} · drafts only`;
-  else if (checking) hintText = "Verifying provider, tool calling, and project identity…";
+  else if (checking) hintText = state.agent.message || "Verifying provider, tool calling, and project identity…";
   else if (configured) hintText = state.agent.error || "Verifying model and project identity…";
   $("#agent-hint").textContent = hintText;
   $("#agent-cancel").hidden = !state.agent.busy;
@@ -2465,6 +2490,7 @@ function appendAgentEvents(events, turnId = state.agent.activeTurnId || "unknown
       continue;
     }
     const row = document.createElement("div"); row.className = "event-row";
+    if (kind === "draft_written") { row.classList.add("tool"); row.textContent = `Draft written · ${String(event.data?.path || "")}`; list.append(row); continue; }
     if (kind === "tool_call" || kind === "tool_result") row.classList.add("tool");
     if (kind === "error") row.classList.add("error");
     if (kind === "tool_result" && text.length > 180) {
@@ -4060,10 +4086,10 @@ function bindEvents() {
   $("#code-editor").addEventListener("mousedown", event => definitionClick(event));
   $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); closeCompletion(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
   codeEditor.addEventListener("keydown", event => {
-    const shortcut = isMacPlatform(navigator) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    if (shortcut && !event.altKey && !event.isComposing && event.key.toLowerCase() === "z") {
+    const history = editorHistoryKey(event, isMacPlatform(navigator));
+    if (history) {
       event.preventDefault();
-      replayEditorEdit(event.shiftKey);
+      replayEditorEdit(history === "redo");
       return;
     }
     if (handleCompletionKey(event)) return;
@@ -4266,7 +4292,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorHistory, recordEditorEdit, restoreEditorEdit, createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
+  module.exports = { editorHistoryKey, createEditorHistory, recordEditorEdit, restoreEditorEdit, createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
+import threading
 import stat
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
+import agent_runtime
 from agent_runtime import AgentRuntime, DEFAULT_CONFIG, OLLAMA_DEFAULT_BASE_URL, normalize_agent_config
 from runtime_resolver import resolve_runtime
 
@@ -30,6 +34,8 @@ init=json.loads(sys.stdin.readline())
 config=init['config']; project=init['project_path']; nonce=init['nonce']; token=init['token']
 fingerprint='__FINGERPRINT__'
 proof=hmac.new(token.encode(),f"{nonce}\n{project}\n{fingerprint}".encode(),hashlib.sha256).hexdigest()
+if config['model']=='broken':
+    print(json.dumps({'type':'fatal','error':'the Anthropic provider needs a client package'}),flush=True); raise SystemExit(1)
 tools=['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user',
        'find_pipeline_nodes','focus_pipeline_node','propose_editor_edit']
 print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,
@@ -85,7 +91,7 @@ class ProviderConfigValidationTests(unittest.TestCase):
                     normalize_agent_config({**base, **change})
 
 
-class ProviderRuntimeTests(unittest.TestCase):
+class ProviderFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -108,6 +114,8 @@ class ProviderRuntimeTests(unittest.TestCase):
         self.runtime.close()
         self.temp.cleanup()
 
+
+class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
     def test_legacy_sumopod_config_loads_unchanged(self):
         # Exactly what earlier Studio versions wrote for the pilot.
         legacy = {**DEFAULT_CONFIG, "api_key_file": str(self.key)}
@@ -153,6 +161,57 @@ class ProviderRuntimeTests(unittest.TestCase):
             with self.subTest(path=path.name), self.assertRaisesRegex(ValueError, message):
                 self.runtime.configure({"provider": "anthropic", "model": "claude-sonnet-4-6", "api_key_file": str(path)})
 
+    def test_failed_verification_keeps_the_previous_settings(self):
+        working = self.runtime.configure({"api_key_file": str(self.key)})
+        self.assertTrue(working["ready"], working)
+        saved = self.config.read_text()
+        with self.assertRaisesRegex(RuntimeError, "client package.*previous agent settings were kept"):
+            self.runtime.configure({"provider": "anthropic", "model": "broken", "api_key_file": str(self.key)})
+        self.assertEqual(saved, self.config.read_text())
+        self.assertEqual("deepseek-v4.1-flash:netra", self.runtime.provider_identity()["model"])
+        restored = self.runtime.status()
+        self.assertTrue(restored["ready"], restored)
+        self.assertEqual(("openai", "https://ai.sumopod.com/v1"), (restored["provider"], restored["base_url"]))
+
+    def test_first_failed_configuration_writes_nothing(self):
+        with self.assertRaises(RuntimeError):
+            self.runtime.configure({"model": "broken", "api_key_file": str(self.key)})
+        self.assertFalse(self.config.exists())
+
+    def test_key_file_must_hold_one_short_token(self):
+        cases = {
+            "ssh-key": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\n",
+            "spaces": "sk-one two\n",
+            "large": "k" * 5000,
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_text(content)
+                os.chmod(path, 0o600)
+                with self.assertRaisesRegex(ValueError, "only the key|larger than 4 KB") as raised:
+                    self.runtime.configure({"api_key_file": str(path)})
+                self.assertNotIn("b3BlbnNzaC1rZXk", str(raised.exception))
+        self.assertEqual(SECRET, agent_runtime.read_key_file(str(self.key))[1])
+
+    def test_turn_timeout_keeps_drafts_the_worker_announced(self):
+        worker = self.worker.read_text().replace("for line in sys.stdin:\n    pass\n", (
+            "for line in sys.stdin:\n"
+            "    request=json.loads(line)\n"
+            "    print(json.dumps({'type':'event','request_id':request['request_id'],'event':{'type':'draft_written',"
+            "'data':{'path':'.seeknal/drafts/draft_transform_partial.yml'}}}),flush=True)\n"
+            "    print(json.dumps({'type':'event','request_id':request['request_id'],'event':{'type':'draft_written',"
+            "'data':{'path':'../outside.yml'}}}),flush=True)\n"
+            "    import time; time.sleep(60)\n"
+        ))
+        self.worker.write_text(worker)
+        self.runtime.configure({"api_key_file": str(self.key)})
+        with mock.patch.object(agent_runtime, "TURN_ACTIVE_SECONDS", 1):
+            turn = self.runtime.ask("draft slowly", "slow", timeout=10, turn_id="turn-slow")
+        self.assertEqual("failed", turn["status"])
+        self.assertIn("timed out", turn["error"])
+        self.assertEqual([".seeknal/drafts/draft_transform_partial.yml"], turn["draft_paths"])
+
     def test_key_value_never_appears_in_status_or_saved_config(self):
         configured = self.runtime.configure({"provider": "openai", "model": "gpt-4o", "base_url": "", "api_key_file": str(self.key)})
         responses = [configured, self.runtime.status(), self.runtime.peek_status(), self.runtime.provider_identity()]
@@ -160,6 +219,59 @@ class ProviderRuntimeTests(unittest.TestCase):
             self.assertNotIn(SECRET, json.dumps(response))
         self.assertNotIn(SECRET, self.config.read_text())
         self.assertEqual(str(self.key.resolve()), configured["api_key_file"])
+
+
+def load_server(project: Path):
+    previous = os.environ.get("SEEKNAL_STUDIO_PROJECT")
+    os.environ["SEEKNAL_STUDIO_PROJECT"] = str(project)
+    try:
+        spec = importlib.util.spec_from_file_location("studio_provider_server_test", ROOT / "server.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if previous is None:
+            os.environ.pop("SEEKNAL_STUDIO_PROJECT", None)
+        else:
+            os.environ["SEEKNAL_STUDIO_PROJECT"] = previous
+
+
+class ServiceStatusIdentityTests(ProviderFixture, unittest.TestCase):
+    """A failed or not-started status still names the saved endpoint."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = load_server(ROOT / "demo")
+        patcher = mock.patch.object(agent_runtime, "default_config_path", return_value=self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def service(self):
+        service = self.server.AgentService()
+        service._create_runtime = self.make_runtime
+        self.addCleanup(service.close)
+        return service
+
+    def test_failed_status_reports_every_saved_setting_but_the_key(self):
+        self.config.write_text(json.dumps({**DEFAULT_CONFIG, "api_key_file": str(self.key)}))
+        os.chmod(self.config, 0o600)
+        os.chmod(self.key, 0o644)  # the reported trigger: a key file that is not owner-only
+        service = self.service()
+        expected = {**DEFAULT_CONFIG, "api_key_file": str(self.key)}
+        before = service.status()
+        self.assertEqual("not_started", before["state"])
+        self.assertEqual(expected, {key: before[key] for key in agent_runtime.CONFIG_KEYS})
+        failed = service.start_default()
+        self.assertEqual("failed", failed["state"])
+        self.assertIn("owner-only", failed["error"])
+        self.assertEqual(expected, {key: failed[key] for key in agent_runtime.CONFIG_KEYS})
+        self.assertNotIn(SECRET, json.dumps(failed))
+        os.chmod(self.key, 0o600)
+        ready = service.configure({"provider": "openai", "model": DEFAULT_CONFIG["model"],
+                                   "base_url": DEFAULT_CONFIG["base_url"], "key_path": str(self.key)})
+        self.assertTrue(ready["ready"], ready)
+        self.assertEqual(DEFAULT_CONFIG["base_url"], json.loads(self.config.read_text())["base_url"])
 
 
 class ProviderEnvironmentTests(unittest.TestCase):
@@ -228,6 +340,40 @@ class ProviderProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not complete the required studio_probe tool call"):
             agent_worker.verify_provider(self.config, SECRET, model=FunctionModel(answers_in_text))
 
+    def test_probe_retries_with_auto_tool_choice_and_allows_thinking_tokens(self):
+        from pydantic_ai.exceptions import ModelHTTPError
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        seen = []
+
+        def rejects_required(_messages, info):
+            seen.append((info.allow_text_output, info.model_settings.get("max_tokens")))
+            if not info.allow_text_output:
+                raise ModelHTTPError(400, "gpt-4o", body={"error": "tool_choice=required is not supported"})
+            return ModelResponse(parts=[ToolCallPart("studio_probe", {"ready": True})])
+
+        agent_worker.verify_provider(self.config, SECRET, model=FunctionModel(rejects_required))
+        self.assertEqual([(False, 1024), (True, 1024)], seen)
+
+        def never_calls(_messages, info):
+            if not info.allow_text_output:
+                raise ModelHTTPError(422, "gpt-4o", body={})
+            from pydantic_ai.messages import TextPart
+            return ModelResponse(parts=[TextPart("ready")])
+
+        with self.assertRaisesRegex(RuntimeError, "did not call the required studio_probe tool"):
+            agent_worker.verify_provider(self.config, SECRET, model=FunctionModel(never_calls))
+
+    def test_probe_worst_case_fits_the_worker_startup_time(self):
+        import inspect
+
+        probe = agent_worker.PROBE_TIMEOUT_SECONDS * agent_worker.PROBE_REQUEST_LIMIT * 2
+        model_list = 10
+        self.assertLess(probe + model_list + 30, agent_runtime.WORKER_STARTUP_SECONDS)
+        default = inspect.signature(AgentRuntime._start_worker).parameters["timeout"].default
+        self.assertEqual(agent_runtime.WORKER_STARTUP_SECONDS, default)
+
     def test_probe_accepts_the_test_model(self):
         from pydantic_ai.models.test import TestModel
 
@@ -275,6 +421,66 @@ class ProviderProbeTests(unittest.TestCase):
         with mock.patch.object(agent_worker, "_request_json", side_effect=agent_worker.ProviderHTTPError(401, "models")):
             with self.assertRaisesRegex(RuntimeError, "rejected the API key"):
                 agent_worker._check_model_list(self.config, SECRET)
+
+    def test_model_list_request_does_not_follow_redirects_with_the_key(self):
+        received = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(self.headers.get("Authorization"))
+                self.send_response(200); self.end_headers(); self.wfile.write(b'{"data": []}')
+
+            def log_message(self, *_args):
+                pass
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        location = f"http://127.0.0.1:{target.server_address[1]}/v1/models"
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", location); self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        for server in (target, origin):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        base_url = f"http://127.0.0.1:{origin.server_address[1]}/v1"
+        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+            with self.assertRaises(agent_worker.ProviderHTTPError) as raised:
+                agent_worker._request_json(f"{base_url}/models", SECRET, timeout=5)
+            self.assertEqual(302, raised.exception.code)
+            agent_worker._check_model_list({**self.config, "base_url": base_url}, SECRET)
+        self.assertEqual([], received)
+
+    def test_redaction_catches_provider_key_messages(self):
+        message = f"Error code: 401 - Incorrect API key provided: {SECRET}. Get a key at platform.example"
+        self.assertNotIn(SECRET, agent_worker._redact(message))
+        self.assertNotIn(SECRET, agent_worker._redact(f"rejected token {SECRET[3:]} and sk-ant-{SECRET[3:]}"))
+        self.assertNotIn("AIzaSyA1234567890abcdefghijk", agent_worker._redact("bad AIzaSyA1234567890abcdefghijk"))
+        server = load_server(ROOT / "demo")
+        self.assertNotIn(SECRET, server.safe_agent_error(RuntimeError(message)))
+
+    def test_written_drafts_are_announced_as_they_are_written(self):
+        emitted = []
+        turn = agent_worker.TurnActions(ROOT / "demo", {"mode": "build"})
+        with mock.patch.object(agent_worker, "_turn_actions", turn), mock.patch.object(agent_worker, "_emit", emitted.append):
+            agent_worker._record_draft(".seeknal/drafts/draft_transform_a.yml")
+        self.assertEqual({".seeknal/drafts/draft_transform_a.yml"}, turn.draft_paths)
+        self.assertEqual({"type": "draft_written", "data": {"path": ".seeknal/drafts/draft_transform_a.yml"}}, emitted[0]["event"])
+
+    def test_anthropic_client_is_installed_and_builds_offline(self):
+        from pydantic_ai.models import infer_model
+
+        self.assertIsNotNone(importlib.util.find_spec("anthropic"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "placeholder"}):
+            model = infer_model("anthropic:claude-sonnet-4-6")
+        self.assertEqual("claude-sonnet-4-6", model.model_name)
+        with self.assertRaisesRegex(ValueError, "configured API key file is missing"):
+            agent_worker._read_api_key({"provider": "anthropic", "api_key_file": "/nonexistent/anthropic-key"})
 
     def test_worker_hello_reports_the_configured_provider(self):
         config = {"provider": "google", "model": "gemini-2.5-flash", "base_url": "", "api_key_file": "/unused"}

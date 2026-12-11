@@ -24,7 +24,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from agent_runtime import DEFAULT_CONFIG as DEFAULT_AGENT_CONFIG, AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
+import agent_runtime
+from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
 from app_paths import inside_app_bundle
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
@@ -1598,13 +1599,20 @@ JOBS = JobStore()
 
 
 
+AGENT_VERIFYING_MESSAGE = (
+    "Verifying provider and project identity; a slow or local model can take up to "
+    f"{agent_runtime.WORKER_STARTUP_SECONDS // 60} minutes"
+)
+
+
 def safe_agent_error(error: Exception) -> str:
     """Keep agent diagnostics useful without reflecting credentials."""
     message = str(error).replace("\n", " ").strip()[-1000:]
     message = re.sub(
-        r"(?i)(api[_ -]?key|authorization|bearer)(\s*[:=]\s*)\S+",
+        r"(?i)(api[_ -]?key(?:\s+provided)?|authorization|bearer)(\s*[:=]\s*|\s+)[^\s,;]+",
         r"\1\2[redacted]", message,
     )
+    message = re.sub(r"\b(?:sk-[A-Za-z0-9_*.\-]{8,}|AIza[A-Za-z0-9_\-]{20,})", "[redacted]", message)
     message = re.sub(
         r"([?&](?:api_?key|token|access_token)=)[^&\s]+",
         r"\1[redacted]", message, flags=re.I,
@@ -1638,17 +1646,24 @@ class AgentService:
         self.cached_status = {
             "mode": self.mode, "configured": False, "healthy": False,
             "ready": False, "project_verified": False,
-            "provider": DEFAULT_AGENT_CONFIG["provider"],
-            "model": DEFAULT_AGENT_CONFIG["model"],
+            **self._provider_identity(),
             "state": "not_started",
         }
 
     def _provider_identity(self, runtime=None) -> dict[str, str]:
-        """The configured provider and model, or the built-in default before a runtime exists."""
-        runtime = runtime or self.runtime
+        """Every non-secret setting (provider, model, base URL, key-file path).
+
+        Before a runtime exists this reads the saved settings, so a status that
+        reports a failure still describes the configuration in force and the
+        settings form never falls back to another provider's endpoint.
+        """
+        runtime = runtime or getattr(self, "runtime", None)
         identity = getattr(runtime, "provider_identity", None)
-        configured = identity() if callable(identity) else DEFAULT_AGENT_CONFIG
-        return {"provider": configured["provider"], "model": configured["model"]}
+        if callable(identity):
+            configured = identity()
+        else:
+            configured, _error = agent_runtime.load_saved_config(agent_runtime.default_config_path())
+        return {key: str(configured.get(key, "")) for key in agent_runtime.CONFIG_KEYS}
 
     def _cache_status(self, status: dict) -> dict:
         sanitized = {"mode": self.mode, **status}
@@ -1689,7 +1704,7 @@ class AgentService:
                     "project_verified": False,
                     **identity,
                     "state": "configuring",
-                    "message": "Verifying provider and project identity",
+                    "message": AGENT_VERIFYING_MESSAGE,
                 })
                 status = self.runtime.status()
                 if not status.get("ready") or not status.get("project_verified"):
@@ -1764,7 +1779,7 @@ class AgentService:
             elif previous_state == "configuring" and not live.get("error"):
                 live.update(
                     state="configuring",
-                    message="Verifying provider and project identity",
+                    message=AGENT_VERIFYING_MESSAGE,
                 )
             else:
                 live.update(state="failed" if live.get("error") else "not_ready")

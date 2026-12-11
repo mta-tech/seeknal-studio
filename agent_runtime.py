@@ -97,19 +97,71 @@ def normalize_agent_config(payload: dict) -> dict[str, str]:
     return {"provider": provider, "model": model, "base_url": base_url, "api_key_file": key_file}
 
 
-def check_key_file(path_value: str) -> Path:
-    """Return the key file's resolved path after the owner-only file checks."""
+MAX_KEY_FILE_BYTES = 4096
+WORKER_STARTUP_SECONDS = 150
+
+
+def read_key_file(path_value: str) -> tuple[Path, str]:
+    """Read a provider key file after the owner-only file checks.
+
+    The file must hold one short token on one line, so a private key or other
+    secret file (for example ~/.ssh/id_ed25519) is refused. Errors never quote
+    the content.
+    """
     raw = Path(path_value).expanduser()
     if raw.is_symlink():
         raise ValueError("API key file must not be a symlink")
     path = raw.resolve()
     if not path.is_file() or path.is_symlink():
         raise ValueError("API key file is missing or unsafe")
-    if path.stat().st_mode & 0o077:
+    info = path.stat()
+    if info.st_mode & 0o077:
         raise ValueError("API key file permissions must be owner-only (chmod 600)")
-    if path.stat().st_size == 0 or not path.read_text(encoding="utf-8").strip():
+    if info.st_size > MAX_KEY_FILE_BYTES:
+        raise ValueError("API key file is larger than 4 KB; it must hold only the key")
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except UnicodeError:
+        raise ValueError("API key file must hold only the key as text") from None
+    if not key:
         raise ValueError("API key file is empty")
-    return path
+    if any(char.isspace() for char in key) or not key.isprintable():
+        raise ValueError("API key file must hold only the key, on one line without spaces")
+    return path, key
+
+
+def check_key_file(path_value: str) -> Path:
+    """Return the key file's resolved path after the owner-only file checks."""
+    return read_key_file(path_value)[0]
+
+
+def default_config_path() -> Path:
+    return Path.home() / "Library" / "Application Support" / "Seeknal Studio" / "agent.json"
+
+
+def load_saved_config(config_path: Path) -> tuple[dict[str, str], str | None]:
+    """Return the saved non-secret settings (or the default) and any load error."""
+    config = dict(DEFAULT_CONFIG)
+    if not (config_path.exists() or config_path.is_symlink()):
+        return config, None
+    try:
+        if config_path.is_symlink() or not config_path.is_file():
+            raise ValueError("saved agent configuration path is unsafe")
+        if config_path.stat().st_mode & 0o077:
+            raise ValueError("saved agent configuration permissions must be owner-only")
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        # Earlier Studio versions saved exactly these four keys for the
+        # Sumopod pilot; that file loads unchanged.
+        if not isinstance(loaded, dict) or set(loaded) != set(CONFIG_KEYS):
+            raise ValueError("saved agent configuration schema is invalid")
+        if not all(isinstance(loaded[key], str) for key in CONFIG_KEYS):
+            raise ValueError("saved agent configuration values are invalid")
+        try:
+            return normalize_agent_config(loaded), None
+        except ValueError as error:
+            raise ValueError(f"saved agent configuration is invalid: {error}") from error
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        return config, str(error)
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TURN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _QUESTION_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -181,6 +233,18 @@ def _fingerprint(project: Path) -> str:
     return digest.hexdigest()
 
 
+_DRAFT_PATH = re.compile(r"^\.seeknal/drafts/draft_[A-Za-z_]+_[A-Za-z0-9_]+\.(?:yml|yaml|py)$")
+
+
+def _announced_drafts(turn: dict) -> list[str]:
+    paths = []
+    for event in turn.get("events", []):
+        path = (event.get("data") or {}).get("path") if event.get("type") == "draft_written" else None
+        if isinstance(path, str) and _DRAFT_PATH.fullmatch(path) and path not in paths:
+            paths.append(path)
+    return paths[:16]
+
+
 class AgentRuntime:
     """Own one draft-only worker and expose asynchronous, pollable turns."""
 
@@ -206,9 +270,7 @@ class AgentRuntime:
         self.sdk_version = sdk_version
         self.sdk_module_file = sdk_module_file.resolve() if sdk_module_file else None
         self.execution_lock = execution_lock or threading.Lock()
-        self.config_path = (config_path or (
-            Path.home() / "Library" / "Application Support" / "Seeknal Studio" / "agent.json"
-        )).expanduser()
+        self.config_path = (config_path or default_config_path()).expanduser()
         self._lock = threading.RLock()
         self._startup_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -230,29 +292,30 @@ class AgentRuntime:
         self._last_start_attempt = 0.0
 
     def _load_config(self) -> dict:
-        config = dict(DEFAULT_CONFIG)
-        if self.config_path.exists() or self.config_path.is_symlink():
-            try:
-                if self.config_path.is_symlink() or not self.config_path.is_file():
-                    raise ValueError("saved agent configuration path is unsafe")
-                if self.config_path.stat().st_mode & 0o077:
-                    raise ValueError("saved agent configuration permissions must be owner-only")
-                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
-                # Earlier Studio versions saved exactly these four keys for the
-                # Sumopod pilot; that file loads unchanged.
-                if not isinstance(loaded, dict) or set(loaded) != set(CONFIG_KEYS):
-                    raise ValueError("saved agent configuration schema is invalid")
-                if not all(isinstance(loaded[key], str) for key in CONFIG_KEYS):
-                    raise ValueError("saved agent configuration values are invalid")
-                try:
-                    config = normalize_agent_config(loaded)
-                except ValueError as error:
-                    raise ValueError(f"saved agent configuration is invalid: {error}") from error
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-                self._config_load_error = str(error)
-        config["sdk_root"] = str(self.sdk_root)
-        config["expected_seeknal_version"] = "2.14.0"
-        return config
+        config, self._config_load_error = load_saved_config(self.config_path)
+        return self._runtime_config(config)
+
+    def _runtime_config(self, settings: dict) -> dict:
+        return {**settings, "sdk_root": str(self.sdk_root), "expected_seeknal_version": "2.14.0"}
+
+    def _persist(self, settings: dict) -> None:
+        parent = self.config_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".agent-", dir=parent)
+        temporary = Path(temporary_name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                json.dump(settings, stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.config_path)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            temporary.unlink(missing_ok=True)
+        os.chmod(self.config_path, 0o600)
 
     def configure(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
@@ -273,32 +336,29 @@ class AgentRuntime:
         parent = self.config_path.parent
         if parent.is_symlink() or self.config_path.is_symlink():
             raise ValueError("agent configuration path is unsafe")
-        parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=".agent-", dir=parent)
-        temporary = Path(temporary_name)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                descriptor = -1
-                json.dump(persisted, stream, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.config_path)
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-            temporary.unlink(missing_ok=True)
-        os.chmod(self.config_path, 0o600)
+        # Verify the candidate before saving it: a candidate that fails (a
+        # missing client package, a wrong model) never replaces the settings
+        # that worked. Only a verified candidate is written.
         with self._lock:
-            self._config = {
-                **persisted,
-                "sdk_root": str(self.sdk_root),
-                "expected_seeknal_version": "2.14.0",
-            }
+            previous = self._config
+            previous_load_error = self._config_load_error
+            self._config = self._runtime_config(persisted)
             self._config_load_error = None
             self._error = None
             self._last_start_attempt = 0.0
             self._stop_worker()
+        try:
+            self._start_worker()
+            self._persist(persisted)
+        except Exception as error:
+            with self._lock:
+                self._stop_worker()
+                self._config = previous
+                self._config_load_error = previous_load_error
+                self._error = None
+                self._last_start_attempt = 0.0
+            reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+            raise RuntimeError(f"{reason[-900:]} (the previous agent settings were kept)") from None
         return self.status()
 
     def _child_environment(self) -> dict[str, str]:
@@ -326,7 +386,7 @@ class AgentRuntime:
         except (OSError, UnicodeError, RuntimeError):
             return False
 
-    def _start_worker(self, timeout: float = 45) -> None:
+    def _start_worker(self, timeout: float = WORKER_STARTUP_SECONDS) -> None:
         with self._startup_lock:
             try:
                 self._start_worker_serialized(timeout)
@@ -689,6 +749,10 @@ class AgentRuntime:
                     turn["status"] = "failed"
                     turn["pending_question"] = None
                     turn["error"] = str(error)[-1000:]
+                    # A timed-out worker cannot report its drafts: use the ones it announced.
+                    written = _announced_drafts(turn)
+                    if written and not turn.get("draft_paths"):
+                        turn["draft_paths"] = written
                     turn["events"].append({
                         "seq": len(turn["events"]), "type": "error", "data": {"message": turn["error"]}
                     })

@@ -123,6 +123,24 @@ console.log(JSON.stringify({ hint, scope, sendDisabled, ask: calls.ask.length, s
         self.assertIn("renderAgentResults(", failed)
 
 
+class EditorHistoryKeyChecks(unittest.TestCase):
+    def test_redo_keys_use_studio_history_on_every_platform(self):
+        result = run_node("""
+const { editorHistoryKey } = require("./app.js");
+const key = (key, mods = {}) => ({ key, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, isComposing: false, ...mods });
+console.log(JSON.stringify({
+  linux: [key("z", { ctrlKey: true }), key("Z", { ctrlKey: true, shiftKey: true }), key("y", { ctrlKey: true }), key("y", { metaKey: true }), key("z", { ctrlKey: true, altKey: true })].map(e => editorHistoryKey(e, false)),
+  mac: [key("z", { metaKey: true }), key("z", { metaKey: true, shiftKey: true }), key("y", { metaKey: true }), key("z", { ctrlKey: true })].map(e => editorHistoryKey(e, true)),
+}));
+""")
+        self.assertEqual(["undo", "redo", "redo", None, None], result["linux"])
+        self.assertEqual(["undo", "redo", None, None], result["mac"])
+        self.assertIn("editorHistoryKey(event, isMacPlatform(navigator))", APP)
+
+    def test_announced_drafts_are_shown_in_the_turn(self):
+        self.assertIn('if (kind === "draft_written")', function_source("appendAgentEvents"))
+
+
 class SaveAndCloseChecks(unittest.TestCase):
     """Closing a dirty pipeline tab saves or applies only on the explicit button."""
 
