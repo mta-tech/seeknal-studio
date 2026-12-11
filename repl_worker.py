@@ -14,7 +14,7 @@ import sys
 import time
 from typing import Any
 
-from environment_service import HOST_CONTROL_ENV
+from environment_service import HOST_CONTROL_ENV, default_profile_paths, is_secret_name, profile_references
 
 
 MAX_ROWS = 500
@@ -24,7 +24,7 @@ _TABLE_NAME = re.compile(
     r'(?:\.(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")){0,2}$'
 )
 _PROVIDER_ENV = re.compile(
-    r"(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|MISTRAL|COHERE|TOGETHER|GROQ|SUMOPOD)",
+    r"(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|MISTRAL|COHERE|TOGETHER|GROQ|OLLAMA|OPENROUTER)",
     re.IGNORECASE,
 )
 _PROVIDER_ENV_EXACT = {
@@ -67,11 +67,12 @@ def _safe_error(error: BaseException) -> str:
     return " ".join(message.split())[-2000:] or error.__class__.__name__
 
 
-def _is_provider_environment(name: str) -> bool:
+def _is_provider_environment(name: str, keep: frozenset[str] = frozenset()) -> bool:
     return bool(
         name in _PROVIDER_ENV_EXACT
         or name.startswith("SEEKNAL_ASK_")
         or _PROVIDER_ENV.search(name)
+        or is_secret_name(name, keep)
     )
 
 
@@ -102,8 +103,9 @@ def _normalize_single_statement(sql: str) -> str:
     return normalized
 
 
-def _load_project_environment(project_path: Path) -> None:
+def _load_project_environment(project_path: Path, profile_path: Path | None = None) -> None:
     """Load only the selected project's dotenv values needed by profiles."""
+    keep = profile_references(*default_profile_paths(project_path, profile_path))
     env_file = project_path / ".env"
     if not env_file.is_file() or env_file.is_symlink():
         return
@@ -114,13 +116,13 @@ def _load_project_environment(project_path: Path) -> None:
     values = dotenv_values(env_file)
     for raw_name, value in values.items():
         name = str(raw_name)
-        if value is None or _is_provider_environment(name) or _is_private_studio_environment(name):
+        if value is None or _is_provider_environment(name, keep) or _is_private_studio_environment(name):
             continue
         os.environ.setdefault(name, value)
     # Defense in depth: provider and Studio host-control capabilities are never
     # needed by the project-scoped SQL process.
     for name in list(os.environ):
-        if _is_provider_environment(name) or _is_private_studio_environment(name):
+        if _is_provider_environment(name, keep) or _is_private_studio_environment(name):
             os.environ.pop(name, None)
 
 
@@ -142,7 +144,7 @@ class Worker:
         environment = request.get("environment")
         if environment is not None and not isinstance(environment, str):
             raise ValueError("environment must be a string")
-        _load_project_environment(project_path)
+        _load_project_environment(project_path, profile_path)
         self.project_path = project_path
         self.profile_path = profile_path
         self.environment = environment

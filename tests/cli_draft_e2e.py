@@ -495,7 +495,7 @@ def run_mock_agent_visual(base: str, receipt: dict[str, Any]) -> None:
           return true;
         }})()'''
     )
-    browser_eval(f"studio.askAgent({json.dumps('Inspect the synthetic CSV and draft a transform.')})")
+    browser_eval(f"studio.askAgent({json.dumps('Inspect the synthetic CSV and draft a transform.')},{{context:{{mode:'build'}}}})")
     wait_for(
         lambda: browser_eval("({busy:studio.state.agent.busy,polls:window.__agentMock.polls,feed:document.querySelector('#agent-feed').innerText,status:document.querySelector('#status-message').textContent,turn:document.querySelector('.turn-status-copy')?.textContent||''})"),
         lambda value: bool(value and not value.get("busy") and value.get("polls", 0) >= 3 and value.get("turn") == "Turn complete · no new draft reported"),
@@ -589,7 +589,8 @@ def run_packaged_flow(receipt: dict[str, Any]) -> None:
         app_bytes = urlopen(Request(base + "/app.js", headers=ACCESS), timeout=10).read()
         assert_that(hashlib.sha256(app_bytes).hexdigest() == manifest["app.js"], "packaged HTTP app.js differs from frozen source")
         descendants = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True).splitlines()
-        webframes = [line.strip() for line in descendants if "Resources/studio/bin/webframe" in line and base in line]
+        # The window opens on its private studio-window.html page, which then redirects to base.
+        webframes = [line.strip() for line in descendants if "Resources/studio/bin/webframe" in line and " -w " in line and "studio-window.html" in line]
         assert_that(len(webframes) == 1, "packaged app did not own exactly one native webframe", webframes)
         record(receipt, "rebuilt 11-module packaged app launched with isolated external-agent authority", {
             "bundle": str(bundle),

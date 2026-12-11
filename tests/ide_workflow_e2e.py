@@ -1,6 +1,7 @@
 """Real IDE workflow acceptance against disposable, managed project copies.
 
-This test makes one real, billable Sumopod request.  It never reads the API
+This test makes one real, billable request to the AI provider configured in
+Studio.  It never reads the API
 key: only Studio's backend-owned worker may open the configured key file.
 Canonical pilot/template/workspace files are hashed before and after the run
 and are never used as mutable project roots.
@@ -466,8 +467,7 @@ def main(*, replay_ai_proposal: bool = False) -> None:
     )
     receipt: dict[str, Any] = {
         "scope": "disposable managed IDE projects only",
-        "provider": "Sumopod OpenAI-compatible",
-        "model": "deepseek-v4.1-flash:netra",
+        "provider": "configured in Studio",
         "credential_evidence": "backend-only key file; value was not read or recorded by this test",
         "ai_execution": "captured real turn replay; no new provider request" if replay_ai_proposal else "one real provider request",
         "projects": {"a": str(PROJECT_A.resolve()), "b": str(PROJECT_B.resolve())},
@@ -516,7 +516,7 @@ def main(*, replay_ai_proposal: bool = False) -> None:
         assert_that(Path(agent.get("project_path", "")).resolve() == PROJECT_A.resolve(), "agent bound to wrong project", agent)
         tools = set(agent.get("capabilities", {}).get("tools", []))
         assert_that(tools and not any(part in tool.lower() for tool in tools for part in ("run", "apply", "execute", "shell", "python")), "agent received execution tools", tools)
-        record(receipt, "backend-only Sumopod agent is exact-model, canonical-project, and draft-only", {
+        record(receipt, "backend-only agent uses the configured model, canonical project, and draft-only tools", {
             "provider": agent.get("provider"),
             "model": agent.get("model"),
             "project_path": agent.get("project_path"),

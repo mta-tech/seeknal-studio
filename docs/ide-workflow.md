@@ -2,8 +2,6 @@
 
 This guide covers the verified Seeknal Studio editor workflow: draft SQL inside transform YAML, validate and apply changes explicitly, inspect data in the project-bound SQL REPL, and switch project directories through the managed desktop launcher.
 
-The earlier 14-check [IDE workflow receipt](../evidence/ide-workflow/receipt.json) covers its frozen source, focused checks, and packaged native A-to-B project switching. A later [Computer Use prompt-builder receipt](../evidence/computer-use-prompt/README.md) verifies a real model draft, dry run, apply, and three-node execution on Seeknal 2.14.0. Each receipt applies to its recorded source and fixture.
-
 ## Editor groups
 
 The activity rail opens tools. The tab strip shows only tools that are open. Each editor group has its own selected tab. Use the group split control to create a right-hand group, move tabs between groups, and resize the divider to choose their widths. Tabs also move by drag and drop. `⌘\` / `Ctrl+\` opens the right group; arrow keys, Home, and End navigate tabs inside a group. Moving a tool tab preserves its editor buffer, query text, and running session. Closing a REPL tab keeps its query and session for reopening; a modified YAML tab stays open until saved. A tool has one live view and moves between groups; this does not create another REPL session or an independent duplicate YAML buffer.
@@ -69,13 +67,7 @@ This behavior isolates the synthetic fixture. It does not relax production gover
 
 ## Draft SQL with AI
 
-The current owned agent configuration remains:
-
-| Setting | Value |
-| --- | --- |
-| Provider protocol | OpenAI-compatible Sumopod |
-| Model | `deepseek-v4.1-flash:netra` |
-| Key file | `~/sumopod-ai-api-key` |
+The owned agent uses the provider, model and key file configured in **Configuration → Owned local agent** (see the README's [Owned AI agent](../README.md#owned-ai-agent)); Studio has no built-in provider.
 
 The backend reads the key file. The browser receives readiness and identity metadata, never the key value.
 
@@ -146,7 +138,7 @@ This action fills the REPL editor. It does not run the query, save the YAML, cre
 3. Enter SQL or a supported REPL command.
 4. Select **Run** or press `⌘Enter`/`Ctrl+Enter`.
 
-Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials—including Sumopod and other model API keys or tokens—are removed from the REPL environment.
+Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials and other credential-named variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_ACCESS_KEY`, except `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN` and names a profile interpolates) are removed from the REPL environment.
 
 The REPL is a read-only data-inspection surface. It does not expose a shell or pipeline execution control.
 
@@ -175,28 +167,16 @@ Reloading restarts only the REPL worker for the current project. Switching proje
 
 ## Delivery boundary
 
-The current deliverable remains a local development build. It does not include:
+The current deliverable remains a local development build. Since commit `d99efd3` the macOS app carries its own relocatable Seeknal 2.14.0 runtime instead of pointing at the checkout's `.runtime/venv`; it has been relocated and run only on the build machine (see the [distribution contract](studio-v1-distribution.md)). The packaged-app receipts below predate that change. The deliverable does not include:
 
 - a signed or notarized macOS application;
-- a portable managed Python/Seeknal runtime;
+- a `.dmg` or other macOS installer;
 - Windows or Linux installers;
 - automatic updates; or
 - an LSP, semantic refactoring engine, or code-intelligence server.
 
-The Sumopod model and backend-private key-file contract are unchanged. The new workflow does not broaden agent authority or production data access.
+The backend-private key-file contract is unchanged. The new workflow does not broaden agent authority or production data access.
 
-## Verification evidence
+## Verification
 
-Current workflow evidence:
-
-- [IDE workflow receipt](../evidence/ide-workflow/receipt.json): 14 passed checks covering the real model draft, hash-bound workflow, explicit materialization, real persistent REPL, provenance reload, A-to-B project rebind, cleanup, and unchanged canonical pilot fixtures.
-- [Manual dirty-buffer receipt](../evidence/ide-workflow/manual-dirty-regression.json) and [native screenshot](../evidence/ide-workflow/manual-dirty-apply.png): draft and dry run preserve unsaved content, and Apply alone writes the reviewed snapshot. The architecture review separately confirms that newer typing is not discarded.
-- [Native package receipt](../evidence/ide-workflow/native-package.json): actual packaged project A-to-B typed-path switch, fresh runtime and agent identity, **Ready · verified**, old-process cleanup, and the explicit native-picker observation gap.
-- [Bundle manifest](../evidence/ide-workflow/bundle-manifest.json): all 11 packaged source hashes match the frozen source.
-- [Architecture review](../evidence/ide-workflow/architecture-review.md): **CLEAR** for the frozen source and rebuilt development app.
-- [Final unit tests](../evidence/ide-workflow/final-unit-tests.txt): 99 passed.
-- [Final frontend checks](../evidence/ide-workflow/final-frontend-tests.txt): 5 passed.
-
-Independent review concluded **APPROVE** and architecture review concluded **CLEAR**. At documentation close, the final aggregate was rerunning after a test-fixture-only race where an old PID file was read before a valid positive PID was published. The corrected fixture waits for a nonempty positive PID; production source and packaged hashes were unchanged, and no product blocker was identified.
-
-Native folder-picker launch is verified, but native-dialog selection is not. The typed canonical path fallback in the actual packaged app is verified.
+The workflow is covered by the unit suite and the frontend checks (see the README's [Testing](../README.md#testing) section). Release verification records are kept outside this repository.

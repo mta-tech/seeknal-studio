@@ -45,14 +45,16 @@ class FakeAgent:
         self.project = project.resolve()
         self.config = None
         self.sessions = {}
+        self.last_context = None
         self.closed = False
+        self.held = 0
 
     def status(self):
         return {
             "mode": "owned", "configured": True, "healthy": True, "ready": True,
             "project_verified": True, "project_path": str(self.project),
             "project_fingerprint": "test-fingerprint", "identity_nonce": "test-nonce",
-            "provider": "openai", "model": "deepseek-v4.1-flash:netra",
+            "provider": "openai", "model": "example-model",
             "capabilities": {"draft_only": True, "tools": ["draft_node"]},
         }
 
@@ -60,7 +62,8 @@ class FakeAgent:
         self.config = dict(payload)
         return self.status()
 
-    def start(self, question, session_id, turn_id):
+    def start(self, question, session_id, turn_id, context=None):
+        self.last_context = context
         session = {
             "session_id": session_id, "turn_id": turn_id,
             "status": "running", "events": [],
@@ -77,6 +80,15 @@ class FakeAgent:
             return None
         self.sessions[session_id]["status"] = "cancelled"
         return dict(self.sessions[session_id])
+
+    def busy(self):
+        return self.held > 0 or any(session["status"] == "running" for session in self.sessions.values())
+
+    def hold(self):
+        self.held += 1
+
+    def release(self):
+        self.held -= 1
 
     def close(self):
         self.closed = True
@@ -126,7 +138,7 @@ class PilotBackendHTTPTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertTrue(agent["project_verified"])
         self.assertEqual(str(self.project.resolve()), agent["project_path"])
-        self.assertEqual("deepseek-v4.1-flash:netra", agent["model"])
+        self.assertEqual("example-model", agent["model"])
         status, state = self.request("/api/state")
         self.assertEqual(200, status)
         self.assertEqual(
@@ -157,6 +169,78 @@ class PilotBackendHTTPTests(unittest.TestCase):
         )
         self.assertEqual(200, status)
         self.assertEqual("cancelled", cancelled["status"])
+
+    def test_context_accepts_project_editor_only_in_edit_mode(self):
+        path = "seeknal/transforms/customer_ltv.yml"
+        request = {
+            "question": "Update the calculation", "session_id": "context_editor",
+            "turn_id": "f908461e-9f67-4a8d-8620-8d6b618183fb",
+        }
+        self.addCleanup(self.agent.sessions.pop, request["session_id"], None)
+        editor = {"path": path, "content": "\n" * (256 * 1024)}
+        context = {"mode": "edit", "node_id": "transform.customer_ltv", "editor": editor}
+        status, started = self.request("/api/agent/ask", method="POST", payload={**request, "context": context})
+        self.assertEqual(202, status)
+        self.assertEqual(context, self.agent.last_context)
+        self.assertNotIn("context", started)
+        for invalid in (
+            {"mode": "edit"},
+            {"mode": "ask", "editor": editor},
+            {"mode": "ask", "node_id": ["transform.customer_ltv"]},
+            {"mode": "edit", "editor": {"path": "seeknal/../../outside.yml", "content": "test"}},
+            {"mode": "edit", "editor": {"path": "seeknal/transforms/missing.yml", "content": "test"}},
+            {"mode": "edit", "editor": {**editor, "content": editor["content"] + "x"}},
+        ):
+            with self.subTest(mode=invalid["mode"], path=invalid.get("editor", {}).get("path")):
+                status, rejected = self.request("/api/agent/ask", method="POST", payload={**request, "context": invalid})
+                self.assertEqual(400, status, rejected)
+                self.assertEqual(context, self.agent.last_context)
+
+    def test_runs_and_saves_are_accepted_while_the_agent_is_starting(self):
+        entered, finish = threading.Event(), threading.Event()
+        original_configure = self.agent.configure
+
+        def slow_configure(payload):
+            entered.set()
+            finish.wait(10)  # a cold worker start and provider probe
+            return original_configure(payload)
+
+        path = "seeknal/transforms/customer_ltv.yml"
+        _, opened = self.request(f"/api/file?path={path}")
+        results = {}
+        worker = threading.Thread(target=lambda: results.update(config=self.request(
+            "/api/agent/config", method="POST", payload={"key_path": "~/.config/seeknal-studio/custom-api-key"})))
+        with mock.patch.object(self.agent, "configure", side_effect=slow_configure):
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            try:
+                # Job acceptance (run, validate, apply) takes this lock.
+                self.assertTrue(self.server.WORK_ACCEPTANCE_LOCK.acquire(timeout=1))
+                self.server.WORK_ACCEPTANCE_LOCK.release()
+                status, saved = self.request("/api/file", method="POST", payload={
+                    "path": path, "content": opened["content"], "base_hash": opened["content_hash"],
+                })
+                self.assertEqual(200, status, saved)
+                status, busy = self.request("/api/agent/config", method="POST", payload={})
+                self.assertEqual(400, status)
+                self.assertIn("setup", busy["error"])
+            finally:
+                finish.set()
+                worker.join(10)
+        self.assertEqual(200, results["config"][0])
+        self.assertEqual(0, self.agent.held)
+
+    def test_external_gateway_takes_questions_without_pipeline_context(self):
+        service = self.server.AgentService()
+        service.mode = "external"
+        turn_id = "0b9f1f0e-6a8e-4c11-9a51-8f3f5d7c2a10"
+        with mock.patch.object(self.server, "gateway_request", return_value={"answer": "ok"}) as gateway:
+            with self.assertRaisesRegex(ValueError, "owned Studio agent"):
+                service.start("Which node?", "external_s", turn_id, {"mode": "ask"})
+            gateway.assert_not_called()
+            response = service.start("Which node?", "external_s", turn_id)
+        self.assertEqual(turn_id, response["turn_id"])
+        self.assertNotIn("context", gateway.call_args.args[1])
 
     def test_turn_id_is_required_and_old_turn_is_not_accepted_as_new(self):
         first_turn = "e691b28b-dd6f-4f13-8d7c-385362764b2a"
@@ -197,15 +281,22 @@ class PilotBackendHTTPTests(unittest.TestCase):
 
     def test_configuration_is_sanitized_and_backend_only(self):
         payload = {
-            "provider": "openai", "model": "deepseek-v4.1-flash:netra",
-            "base_url": "https://ai.sumopod.com/v1",
-            "key_path": "~/sumopod-ai-api-key",
+            "provider": "openai", "model": "example-model",
+            "base_url": "https://llm.example.com/v1",
+            "key_path": "~/.config/seeknal-studio/custom-api-key",
         }
         status, response = self.request("/api/agent/config", method="POST", payload=payload)
         self.assertEqual(200, status)
         self.assertNotIn("key_path", response)
         self.assertNotIn("api_key", json.dumps(response).lower())
         self.assertEqual(payload, self.agent.config)
+
+    def test_configuration_file_errors_return_json(self):
+        with mock.patch.object(self.agent, "configure", side_effect=PermissionError(13, "Permission denied", "/private/key")):
+            status, response = self.request("/api/agent/config", method="POST", payload={})
+        self.assertEqual(400, status)
+        self.assertIn("Permission denied", response["error"])
+        self.assertNotIn("/private/key", response["error"])
 
     def test_failed_configuration_returns_non_success(self):
         original = self.agent.configure
@@ -230,15 +321,56 @@ class PilotBackendUnitTests(unittest.TestCase):
             shutil.copytree(ROOT / "demo", project)
             server = load_server(project)
 
-            class FailedRuntime:
-                def __init__(self):
-                    self.closed = False
+            class SavedButNotReady:
+                closed = False
 
                 def configure(self, _payload):
+                    # runtime.configure saved the verified settings, then
+                    # readiness lapsed.
                     return {
                         "configured": True, "healthy": False, "ready": False,
                         "project_verified": False, "error": "probe failed",
                     }
+
+                def close(self):
+                    self.closed = True
+
+            runtime = SavedButNotReady()
+            service = server.AgentService()
+            with mock.patch.object(service, "_create_runtime", return_value=runtime), \
+                    mock.patch.object(service, "start_default") as restart:
+                with self.assertRaisesRegex(server.AgentSettingsSavedNotReady, "were saved, but the agent is not ready: probe failed"):
+                    service.configure({"key_path": "~/alternate-key"})
+            restart.assert_not_called()
+            status = service.status()
+            self.assertEqual("failed", status["state"])
+            self.assertFalse(status["ready"])
+            self.assertNotIn("Restoring", json.dumps(status))
+
+    def test_failed_verification_restores_the_previous_settings_in_the_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "demo"
+            shutil.copytree(ROOT / "demo", project)
+            server = load_server(project)
+            restarting, finish = threading.Event(), threading.Event()
+            restoring = {"configured": True, "healthy": True, "ready": False, "project_verified": False,
+                         "provider": "openai", "model": "example-model"}
+
+            class FailedRuntime:
+                closed = False
+
+                def configure(self, _payload):
+                    raise RuntimeError("probe failed (the previous agent settings were kept)")
+
+                def peek_status(self):
+                    if finish.is_set():
+                        return {**restoring, "ready": True, "project_verified": True}
+                    return dict(restoring)
+
+                def status(self):
+                    restarting.set()
+                    finish.wait(10)
+                    return {**restoring, "ready": True, "project_verified": True}
 
                 def close(self):
                     self.closed = True
@@ -248,13 +380,54 @@ class PilotBackendUnitTests(unittest.TestCase):
             with mock.patch.object(service, "_create_runtime", return_value=runtime):
                 with self.assertRaisesRegex(RuntimeError, "probe failed"):
                     service.configure({"key_path": "~/alternate-key"})
-            status = service.status()
-            self.assertEqual("failed", status["state"])
-            self.assertFalse(status["ready"])
-            self.assertFalse(status["project_verified"])
-            self.assertEqual("probe failed", status["error"])
-            self.assertTrue(runtime.closed)
-            self.assertIsNone(service.runtime)
+                self.assertTrue(restarting.wait(5), "the previous settings were not restarted")
+                try:
+                    status = service.status()
+                    self.assertEqual("configuring", status["state"])
+                    self.assertEqual("Restoring the previous agent settings", status["message"])
+                    # Counted as agent work: setup and project switches wait for it.
+                    self.assertTrue(service.busy())
+                finally:
+                    finish.set()
+                deadline = time.monotonic() + 5
+                while service.busy() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertFalse(service.busy())
+            self.assertEqual("ready", service.status()["state"])
+            self.assertFalse(runtime.closed)
+            self.assertIs(runtime, service.runtime)
+
+    def test_rejected_configuration_leaves_the_running_agent_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "demo"
+            shutil.copytree(ROOT / "demo", project)
+            server = load_server(project)
+            ready = {"configured": True, "healthy": True, "ready": True, "project_verified": True,
+                     "provider": "openai", "model": "example-model"}
+
+            class RunningRuntime:
+                closed = False
+
+                def configure(self, _payload):
+                    raise ValueError("API key file is missing or unsafe")
+
+                def peek_status(self):
+                    return dict(ready)
+
+                def close(self):
+                    self.closed = True
+
+            runtime = RunningRuntime()
+            service = server.AgentService()
+            service.runtime = runtime
+            service._cache_status({**ready, "state": "ready"})
+            with mock.patch.object(service, "start_default") as restart:
+                with self.assertRaisesRegex(ValueError, "missing or unsafe"):
+                    service.configure({"key_path": "~/mistyped-key"})
+            restart.assert_not_called()
+            self.assertFalse(runtime.closed)
+            self.assertIs(runtime, service.runtime)
+            self.assertEqual("ready", service.status()["state"])
 
     def test_http_is_ready_while_agent_provider_probe_is_still_running(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -483,8 +656,8 @@ server.main()
                 with mock.patch.object(first, "_create_runtime", side_effect=PersistentRuntime):
                     configured = first.configure({
                         "provider": "openai",
-                        "model": "deepseek-v4.1-flash:netra",
-                        "base_url": "https://ai.sumopod.com/v1",
+                        "model": "example-model",
+                        "base_url": "https://llm.example.com/v1",
                         "key_path": str(alternate_key),
                     })
                 self.assertTrue(configured["ready"])
@@ -539,11 +712,38 @@ server.main()
             self.assertNotIn("token=secret", message)
             self.assertIn("[redacted]", message)
 
+    def test_switch_refusal_names_a_settings_restore_and_long_errors_keep_their_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "demo"
+            shutil.copytree(ROOT / "demo", project)
+            server = load_server(project)
+            service = server.AgentService()
+            original = server.AGENT
+            server.AGENT = service
+            try:
+                service.restoring = True
+                self.assertIn("agent settings restore", server.active_work())
+                self.assertNotIn("agent turn", server.active_work())
+                service.restoring = False
+                service.hold()
+                self.assertIn("agent turn", server.active_work())
+                service.release()
+            finally:
+                server.AGENT = original
+            cause = "x" * 2000 + " the model returned HTTP 429"
+            message = server.safe_agent_error(server.AgentSettingsSavedNotReady(
+                f"The new agent settings were saved, but the agent is not ready: {cause}"
+            ))
+            self.assertTrue(message.startswith("The new agent settings were saved"), message[:80])
+            self.assertTrue(message.endswith("HTTP 429"))
+            self.assertLessEqual(len(message), 1000)
+
     def test_bundle_manifest_includes_runtime_without_credentials(self):
         source = (ROOT / "build_app.py").read_text()
         self.assertIn("'agent_runtime.py'", source)
         self.assertIn("'agent_worker.py'", source)
-        self.assertNotIn("sumopod-ai-api-key", source)
+        # No provider key file is named or copied into the bundle.
+        self.assertNotRegex(source, r"api-key\b|agent\.json")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,18 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const MAX_AI_BUFFER_BYTES = 256 * 1024;
 const EDITOR_VIEWS = ["graph", "yaml", "logs", "repl", "config"];
 
+// Studio's own undo/redo keys: Cmd+Z / Cmd+Shift+Z on macOS; Ctrl+Z,
+// Ctrl+Shift+Z and Ctrl+Y elsewhere (the browser's native Ctrl+Y would
+// bypass Studio's history).
+function editorHistoryKey(event, mac) {
+  const shortcut = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!shortcut || event.altKey || event.isComposing) return null;
+  const key = String(event.key || "").toLowerCase();
+  if (key === "z") return event.shiftKey ? "redo" : "undo";
+  if (key === "y" && !mac && !event.shiftKey) return "redo";
+  return null;
+}
+
 function createEditorGroupState() {
   return {
     activeGroup: "left",
@@ -78,6 +90,44 @@ function editorMerge(model) {
   return model;
 }
 
+function editorSnapshot(editor) {
+  return { value: editor.value, start: editor.selectionStart, end: editor.selectionEnd };
+}
+
+function createEditorHistory(editor) {
+  return { current: editorSnapshot(editor), before: null, undo: [], redo: [], typingAt: null };
+}
+
+function recordEditorEdit(history, editor, event) {
+  const next = editorSnapshot(editor);
+  const previous = history.before || history.current;
+  history.before = null;
+  if (next.value === previous.value) return;
+  const typing = event.inputType === "insertText" && !event.isComposing
+    && event.data && !event.data.includes("\n") && previous.start === previous.end;
+  const continuesTyping = typing && history.typingAt !== null
+    && event.timeStamp - history.typingAt <= 750 && previous.start === history.current.end;
+  if (!continuesTyping) {
+    history.undo.push(previous);
+    if (history.undo.length > 50) history.undo.shift();
+  }
+  history.redo.length = 0;
+  history.current = next;
+  history.typingAt = typing ? event.timeStamp : null;
+}
+
+function restoreEditorEdit(history, editor, redo) {
+  const target = (redo ? history.redo : history.undo).pop();
+  history.typingAt = null;
+  history.before = null;
+  if (!target) return false;
+  (redo ? history.undo : history.redo).push(editorSnapshot(editor));
+  editor.value = target.value;
+  editor.setSelectionRange(target.start, target.end);
+  history.current = target;
+  return true;
+}
+
 function createEditorFlowState() {
   return { kind: "plain", phase: "saved", approval: null, validationMessage: null, request: 0, busy: false };
 }
@@ -141,6 +191,54 @@ function captureDraftContext(editorGroups, selectedFile) {
 // Editor diagnostics. Ranges are LSP-style 0-based {line, character}; severity 1 error, 2 warning, 3 info.
 function diagnosticsResponseCurrent(response, current) {
   return Boolean(response && current && response.path === current.path && response.version === current.version);
+}
+
+function completionResponseCurrent(response, current) {
+  return Boolean(response && current && response.path === current.path && response.version === current.version);
+}
+
+function completionTrigger(content, offset, manual = false) {
+  if (manual) return "manual";
+  const before = String(content).slice(0, Math.max(0, offset));
+  if (/\.$/.test(before)) return "dot";
+  if (/\bref\s*\(\s*['"]$/i.test(before)) return "ref";
+  if (/\b(?:FROM|JOIN)\s+$/i.test(before)) return "table";
+  const word = before.match(/[A-Za-z_][A-Za-z0-9_]*$/)?.[0] || "";
+  return word.length === 2 ? "word" : null;
+}
+
+function filterCompletionItems(items, query) {
+  const needle = String(query || "").toLocaleLowerCase();
+  return (Array.isArray(items) ? items : [])
+    .filter(item => item && typeof item.label === "string" && (!needle
+      || item.label.toLocaleLowerCase().startsWith(needle)
+      || String(item.insertText || "").toLocaleLowerCase().startsWith(needle)))
+    .sort((left, right) => String(left.sortText || left.label).localeCompare(String(right.sortText || right.label)));
+}
+
+function completionCacheUpdate(cache, content, caret) {
+  if (!cache || !Number.isInteger(caret) || caret < cache.start) return null;
+  const prefix = cache.content.slice(0, cache.start), suffix = cache.content.slice(cache.end);
+  const currentEnd = content.length - suffix.length;
+  if (currentEnd < caret || content.slice(0, cache.start) !== prefix || content.slice(currentEnd) !== suffix) return null;
+  const query = content.slice(cache.start, caret);
+  const allowed = cache.context === "column" ? /^[A-Za-z0-9_$]*$/ : /^[A-Za-z0-9_.$-]*$/;
+  return allowed.test(query) && allowed.test(content.slice(cache.start, currentEnd))
+    ? { query, currentEnd, currentCaret: caret } : null;
+}
+
+function completionKeyAction(event, open) {
+  if (event?.isComposing) return null;
+  const key = event?.key || "";
+  if (!open) {
+    if ((event?.ctrlKey && key === " ") || ((event?.metaKey || event?.ctrlKey) && key.toLowerCase() === "i")) return "request";
+    return null;
+  }
+  if (key === "ArrowDown") return "next";
+  if (key === "ArrowUp") return "previous";
+  if (key === "Enter" || key === "Tab") return "accept";
+  if (key === "Escape") return "close";
+  return null;
 }
 
 // Next diagnostics state for a lint response, or null when the response is stale. An
@@ -257,10 +355,102 @@ function diagnosticSummary(diagnostics) {
   return counts.map((count, index) => count ? `${count} ${["error", "warning", "info"][index]}${count === 1 || index === 2 ? "" : "s"}` : "").filter(Boolean).join(" · ");
 }
 
+// Hover symbols of a lint reply: symbols are [startLine, startChar, endLine, endChar, targetIndex]
+// into shared targets. An unavailable reply has none; a stale reply never replaces them.
+function nextSymbolState(response, current) {
+  if (!diagnosticsResponseCurrent(response, current) || response.unavailable) return { path: current?.path || null, version: null, targets: [], symbols: [] };
+  return { path: current.path, version: current.version, targets: Array.isArray(response.targets) ? response.targets : [], symbols: Array.isArray(response.symbols) ? response.symbols : [] };
+}
+
+// Target of the narrowest symbol containing the position, only from a reply for this exact buffer
+// version. A symbol's end counts (caret right after a word), but one the position is inside wins.
+function symbolAt(symbolState, current, position) {
+  if (!symbolState || !current || symbolState.path !== current.path || symbolState.version !== current.version || !position) return null;
+  let best = null;
+  for (const symbol of symbolState.symbols || []) {
+    if (!Array.isArray(symbol) || symbol.length < 5 || !symbolState.targets[symbol[4]]) continue;
+    const start = { line: symbol[0], character: symbol[1] }, end = { line: symbol[2], character: symbol[3] };
+    if (comparePositions(start, position) > 0 || comparePositions(position, end) > 0) continue;
+    const rank = [comparePositions(position, end) === 0 ? 1 : 0, (end.line - start.line) * 1e6 + end.character - start.character];
+    if (!best || rank[0] < best.rank[0] || (rank[0] === best.rank[0] && rank[1] < best.rank[1])) best = { rank, target: symbolState.targets[symbol[4]] };
+  }
+  return best ? best.target : null;
+}
+
+function symbolHoverText(target) {
+  if (!target || !target.name) return "";
+  const origins = { declared: "declared", inferred: "from SQL", last_run: "from last run" };
+  const list = values => (Array.isArray(values) ? values : []).join(" or ");
+  if (target.kind === "column") {
+    if (target.origin === "ambiguous") return `${target.name}: ambiguous: ${list(target.candidates)}`;
+    const unknown = Array.isArray(target.unknown) ? target.unknown : [];
+    if (target.origin === "unresolved" && unknown.length) {
+      const known = (target.candidates || []).filter(label => !unknown.includes(label));
+      return `${target.name}: ${known.length ? `in ${list(known)}, but ` : "not resolved: "}columns of ${unknown.join(", ")} are unknown`;
+    }
+    // A declared column the last run lacks still has its declared definition (as the diagnostic says).
+    if (target.origin === "unresolved" && target.path && target.owner) return `${target.name}: declared but not in the last run output of ${target.owner}`;
+    if (target.origin === "unresolved") return `${target.name}: not found${target.candidates?.length ? ` in ${list(target.candidates)}` : ""}`;
+    const owner = target.owner ? `${target.owner} (${origins[target.origin] || "columns unknown"})` : "";
+    const also = Array.isArray(target.also) && target.also.length ? `also ${target.also.join(", ")}` : "";
+    return `${target.name}: ${[target.type, owner, also, target.last_run_type && `last run: ${target.last_run_type}`].filter(Boolean).join(" · ")}`;
+  }
+  const columns = Number.isInteger(target.columns) ? `${target.columns} column${target.columns === 1 ? "" : "s"}${origins[target.origin] ? ` (${origins[target.origin]})` : ""}` : "";
+  if (target.kind === "node") return [`node ${target.name}`, target.file, columns].filter(Boolean).join(" · ");
+  if (target.kind === "input") return [`${target.name} → ${target.node}`, target.file].filter(Boolean).join(" · ");
+  if (target.kind === "cte") return [`CTE ${target.name}`, columns].filter(Boolean).join(" · ");
+  if (target.kind === "alias") return target.of ? `alias ${target.name} → ${target.of}` : `alias ${target.name}`;
+  return target.name;
+}
+
+// Go to definition from a position, with the same version gating as hover: {path, range} (a target's
+// range is in this buffer unless it names another file in `path`), {reason} for a symbol without one,
+// or null when there is no symbol.
+function definitionFor(symbolState, current, position) {
+  const target = symbolAt(symbolState, current, position);
+  if (!target) return null;
+  const start = target.range?.start, end = target.range?.end;
+  const valid = [start?.line, start?.character, end?.line, end?.character].every(value => Number.isInteger(value) && value >= 0);
+  if (!valid || (target.path !== undefined && (typeof target.path !== "string" || !target.path))) {
+    return { reason: target.reason || `No definition for ${target.name || "this symbol"}` };
+  }
+  return { path: target.path || current.path, range: { start, end } };
+}
+
+function isMacPlatform(nav) {
+  return /Mac|iPhone|iPad/i.test(nav?.userAgentData?.platform || nav?.platform || "");
+}
+
+// F12 goes to the definition; back is Ctrl+- on macOS and Alt+Left elsewhere (Ctrl+- zooms out there).
+function navigationKey(event, mac) {
+  const { key, shiftKey, ctrlKey, altKey, metaKey } = event;
+  if (key === "F12" && !shiftKey && !ctrlKey && !altKey && !metaKey) return "definition";
+  if (mac ? key === "-" && ctrlKey && !altKey && !metaKey : key === "ArrowLeft" && altKey && !ctrlKey && !metaKey && !shiftKey) return "back";
+  return null;
+}
+
+// Cmd+click on macOS (Ctrl+click opens the context menu there), Ctrl+click elsewhere.
+function isDefinitionClick(event, mac) {
+  return event.button === 0 && !event.altKey && !event.shiftKey && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+}
+
+// One step back: a jump remembers where it left from (path, selection, scroll); going back
+// restores it once, with the selection clamped to the buffer as it is now.
+function backSelection(back, length) {
+  const clamp = value => Math.min(Math.max(Number.isInteger(value) ? value : 0, 0), length);
+  const start = clamp(back.start), end = clamp(back.end);
+  return { start: Math.min(start, end), end: Math.max(start, end) };
+}
+
 const state = {
   project: null,
   files: [],
   graph: { nodes: [], edges: [] },
+  graphError: null,
+  graphLoading: true,
+  graphRefreshQueued: false,
+  graphRefreshFollowUp: null,
+  graphRefreshResolve: null,
   selectedFile: null,
   selectedNode: null,
   originalContent: "",
@@ -271,8 +461,9 @@ const state = {
   selectedLogJobId: null,
   jobTimer: null,
   graphQuery: "",
-  agent: { mode: "owned", configured: false, healthy: false, ready: false, project_verified: false, busy: false, cancelled: false, cancelPending: false, request: 0, sessionId: `studio-${Date.now()}`, activeTurnId: null, eventSeq: -1, seenEvents: new Set(), completedTurns: new Set(), pollTimer: null, readinessGeneration: 0, readinessTimer: null },
+  agent: { mode: "owned", configured: false, healthy: false, ready: false, project_verified: false, busy: false, cancelled: false, cancelPending: false, request: 0, sessionId: `studio-${Date.now()}`, activeTurnId: null, eventSeq: -1, seenEvents: new Set(), completedTurns: new Set(), pollTimer: null, readinessGeneration: 0, readinessTimer: null, setupSubmitting: false },
   fileRequest: 0,
+  openingFile: false,
   selectionRequest: 0,
   drafts: [],
   draftErrors: [],
@@ -284,7 +475,6 @@ const state = {
   agentProjectAcknowledged: false,
   projects: { current: null, recent: [], can_switch: false },
   workspaces: { current: null, entries: [], managed: false, can_switch: false, loading: true, editingId: null, forgetId: null, formSnapshot: null, openPending: null, confirmTarget: null, savePending: false, forgetPending: null, unloadAuthorized: false },
-  sqlDraftContext: null,
   draftOptions: [],
   handledDraftJobs: new Set(),
   draftJobContexts: new Map(),
@@ -293,9 +483,12 @@ const state = {
   graphPositions: {},
   environment: { contentHash: null, entries: [], loaded: false, dirty: false },
   editorFlow: createEditorFlowState(),
+  editorHistory: null,
   editorPrepareGeneration: { value: 0 },
   editorValidation: null,
-  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true },
+  diagnostics: { path: null, version: 0, items: [], unavailable: null, contentHash: null, controller: null, timer: null, supported: true, symbols: null, hoverTimer: null, hoverPosition: null, hoverPoint: null, pendingDefinition: null },
+  completion: { supported: true, controller: null, timer: null, request: 0, open: false, items: [], filtered: [], selected: 0, cache: null },
+  definitionBack: null,
 };
 
 const icons = {
@@ -367,6 +560,83 @@ function normalizeAgentStatus(status = {}) {
     ready: status.ready === true,
   };
 }
+// Configuration presets. Studio has no default provider: the user picks one
+// and nothing is probed until they save. "custom" is any OpenAI-compatible
+// endpoint. Keys stay in files the backend reads.
+const AGENT_PROVIDER_PRESETS = {
+  openai: { label: "OpenAI", provider: "openai", model: "gpt-4o", base_url: "", key_path: "~/.config/seeknal-studio/openai-api-key" },
+  anthropic: { label: "Anthropic", provider: "anthropic", model: "claude-sonnet-4-6", base_url: "", key_path: "~/.config/seeknal-studio/anthropic-api-key" },
+  google: { label: "Google Gemini", provider: "google", model: "gemini-2.5-flash", base_url: "", key_path: "~/.config/seeknal-studio/gemini-api-key" },
+  ollama: { label: "Ollama (local)", provider: "ollama", model: "llama3.1", base_url: "http://localhost:11434/v1", key_path: "" },
+  custom: { label: "Custom OpenAI-compatible", provider: "openai", model: "", base_url: "", key_path: "~/.config/seeknal-studio/custom-api-key" },
+};
+const AGENT_PROVIDER_HELP = {
+  "": "Choose a provider to enable the agent. Studio probes nothing until you save.",
+  openai: "api.openai.com. Leave the base URL empty, or set an OpenAI proxy.",
+  anthropic: "Anthropic Messages API. The base URL is optional (for a proxy).",
+  google: "Gemini API key (GOOGLE_API_KEY). Gemini takes no base URL.",
+  ollama: "A local Ollama server; no key. The model must support tool calling.",
+  custom: "Any OpenAI-compatible /v1 endpoint (vLLM, LM Studio, LiteLLM, a company gateway…). https is required unless the host is this machine.",
+};
+
+function agentPresetFor(config = {}) {
+  const baseUrl = String(config.base_url || "").replace(/\/+$/, "");
+  if (config.provider === "openai") return baseUrl && baseUrl !== "https://api.openai.com/v1" ? "custom" : "openai";
+  return Object.hasOwn(AGENT_PROVIDER_PRESETS, config.provider) ? config.provider : "";
+}
+
+function agentProviderLabel(config = {}) {
+  if (!config.provider) return "No provider";
+  if (config.provider === "openai" && typeof config.base_url !== "string") return "OpenAI-compatible";
+  return AGENT_PROVIDER_PRESETS[agentPresetFor(config)]?.label || config.provider;
+}
+
+function renderAgentProviderFields(preset = $("#agent-preset").value) {
+  $("#agent-key-field").hidden = preset === "ollama";
+  $("#agent-base-url-field").hidden = preset === "google";
+  $("#agent-base-url").placeholder = preset === "ollama" ? "http://localhost:11434/v1" : preset === "custom" ? "https://host/v1 (required)" : "Optional";
+  $("#agent-provider-help").textContent = preset
+    ? `${AGENT_PROVIDER_HELP[preset] || ""} The key file holds only the key, owner-only (chmod 600); Studio reads it in the backend.`
+    : AGENT_PROVIDER_HELP[""];
+}
+
+function applyAgentPreset(preset) {
+  const values = AGENT_PROVIDER_PRESETS[preset];
+  if (!values) return;
+  $("#agent-preset").value = preset;
+  $("#agent-model").value = values.model;
+  $("#agent-base-url").value = values.base_url;
+  $("#agent-key-path").value = values.key_path;
+  state.agent.formDirty = true;
+  renderAgentProviderFields(preset);
+}
+
+// Fill the form from the saved settings unless the user is editing it.
+function syncAgentForm(force = false) {
+  if (state.agent.formDirty && !force) return;
+  // A status without the saved base URL (an older backend, or a failure
+  // reported before settings load) cannot tell a custom endpoint from OpenAI:
+  // keep the form as it is rather than point the key at another endpoint.
+  if (!state.agent.provider || !state.agent.model || typeof state.agent.base_url !== "string") return;
+  const preset = agentPresetFor(state.agent);
+  $("#agent-preset").value = preset;
+  $("#agent-model").value = state.agent.model;
+  $("#agent-base-url").value = state.agent.base_url || "";
+  if (preset !== "ollama" && state.agent.api_key_file) $("#agent-key-path").value = state.agent.api_key_file;
+  renderAgentProviderFields(preset);
+}
+
+function agentConfigPayload() {
+  const preset = $("#agent-preset").value;
+  const provider = AGENT_PROVIDER_PRESETS[preset]?.provider || "";
+  return {
+    provider,
+    model: $("#agent-model").value.trim(),
+    base_url: preset === "google" ? "" : $("#agent-base-url").value.trim(),
+    key_path: provider === "ollama" ? "" : $("#agent-key-path").value.trim(),
+  };
+}
+
 function agentIsReady() {
   return Boolean(
     state.agent.configured
@@ -401,6 +671,12 @@ async function pollAgentReadiness(generation, attempt) {
     const status = normalizeAgentStatus(await api("/api/agent/status"));
     if (generation !== state.agent.readinessGeneration) return;
     state.agent = { ...state.agent, ...status };
+    if (status.state === "configuring") state.agent.restoreSeen = true;
+    // A restore that has finished shows its own state; a status that was ready
+    // all along (the backend rejected the input) keeps the "not saved" note.
+    const finished = agentIsReady() || state.agent.state === "failed";
+    if (finished && state.agent.restoreSeen) state.agent.setupError = null;
+    if (finished) state.agent.restoreSeen = false;
     renderAgentStatus();
     if (agentIsReady()) {
       setStatus("Project-bound draft agent ready", "success");
@@ -410,6 +686,7 @@ async function pollAgentReadiness(generation, attempt) {
       setStatus(state.agent.error || "Agent startup failed", "error");
       return;
     }
+    if (state.agent.state === "not_configured") return;
   } catch {
     if (generation !== state.agent.readinessGeneration) return;
   }
@@ -418,12 +695,16 @@ async function pollAgentReadiness(generation, attempt) {
 
 async function initialize() {
   try {
+    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
     const [project, graph, jobs, agent] = await Promise.all([
-      api("/api/state"), api("/api/graph"), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
+      api("/api/state"), api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
     ]);
     state.project = project;
     state.files = Array.isArray(project.files) ? project.files : [];
-    state.graph = normalizeGraph(graph);
+    state.graphLoading = false;
+    if (state.graphRefreshQueued) setTimeout(runQueuedGraphRefresh, 0);
+    state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
+    state.graph = normalizeGraph(state.graphError ? {} : graph);
     state.jobs = Array.isArray(jobs.jobs) ? jobs.jobs : Array.isArray(jobs) ? jobs : [];
     state.activeJob = state.jobs.find(job => job.status === "running") || state.jobs.find(job => job.status === "queued") || state.jobs.find(job => !isTerminal(job)) || null;
     state.agent = { ...state.agent, ...normalizeAgentStatus(agent) };
@@ -446,19 +727,72 @@ async function initialize() {
     else if (state.files[0]) await openFile(state.files[0].path, { guard: false });
     renderEditorGroups();
     setStatus("Seeknal Studio ready", "success");
-    if (state.agent.mode === "owned" && !agentIsReady() && state.agent.state !== "failed") startAgentReadinessWatch();
+    if (state.agent.mode === "owned" && !agentIsReady() && !["failed", "not_configured"].includes(state.agent.state)) startAgentReadinessWatch();
   } catch (error) {
     showError(new Error(`Studio could not start: ${error.message}`), true);
   }
 }
 
 function normalizeGraph(graph) {
+  const issues = Array.isArray(graph?.advisory?.issues) ? graph.advisory.issues
+    .filter(issue => issue && typeof issue.reason === "string" && issue.reason.trim())
+    .map(issue => ({
+      path: typeof issue.path === "string" && issue.path ? issue.path.slice(0, 500) : null,
+      reason: issue.reason.trim().slice(0, 500),
+    })) : [];
   return {
     fresh: graph.fresh !== false && graph.freshness !== "stale",
     freshness: graph.freshness || (graph.fresh === false ? "stale" : "current"),
     nodes: Array.isArray(graph.nodes) ? graph.nodes.map(node => ({ ...node, id: String(node.id || `${node.kind}.${node.name}`) })) : [],
     edges: Array.isArray(graph.edges) ? graph.edges.map(edge => ({ source: String(edge.source), target: String(edge.target) })) : [],
+    advisory: { complete: graph?.advisory?.complete !== false && issues.length === 0, issues },
   };
+}
+
+function graphAdvisorySummary(graph) {
+  if (graph?.advisory?.complete !== false) return "";
+  const count = graph.advisory.issues.length;
+  return count ? `graph incomplete · ${count} definition${count === 1 ? "" : "s"} skipped` : "graph incomplete";
+}
+
+function graphStatusText(graph, { dirty = false, query = "", matches = 0, visible = 0 } = {}) {
+  const advisory = graphAdvisorySummary(graph);
+  let status;
+  if (String(query).trim()) status = matches ? `${matches} match${matches === 1 ? "" : "es"} · ${visible} in context` : "no matches · reset search";
+  else if (dirty) status = "saved graph · buffer modified";
+  else if (graph?.fresh === false) status = "graph stale · validate or run";
+  else status = advisory || "graph current";
+  return advisory && status !== advisory ? `${status} · ${advisory}` : status;
+}
+
+function graphEmptyText(graph, query = "") {
+  if (String(query).trim()) return `No pipeline nodes match “${String(query).trim()}”. Reset search to restore the graph.`;
+  const count = graph?.advisory?.complete === false ? graph.advisory.issues.length : 0;
+  if (count) return `The graph is incomplete because ${count} pipeline definition${count === 1 ? " was" : "s were"} skipped.`;
+  return graph?.advisory?.complete === false ? "The graph is incomplete because some pipeline definitions could not be inspected." : "No pipeline nodes found in this project.";
+}
+
+function matchingGraphNodeIds(query) {
+  const exact = state.graph.nodes.find(node => node.id.toLowerCase() === query);
+  return new Set(exact ? [exact.id] : state.graph.nodes
+    .filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(query))
+    .map(node => node.id));
+}
+
+function renderGraphStatus({ query = state.graphQuery, matches = null, visible = null } = {}) {
+  const normalized = String(query || "").trim().toLowerCase();
+  if (normalized && (matches === null || visible === null)) {
+    const matched = matchingGraphNodeIds(normalized);
+    const context = new Set(matched);
+    for (const edge of state.graph.edges) if (matched.has(edge.source) || matched.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
+    matches = matched.size;
+    visible = state.graph.nodes.filter(node => context.has(node.id)).length;
+  }
+  const status = $("#graph-state");
+  const incomplete = state.graph.advisory?.complete === false;
+  status.textContent = graphStatusText(state.graph, { dirty: state.dirty, query: normalized, matches: matches || 0, visible: visible || 0 });
+  status.classList.toggle("stale", state.dirty || state.graph.fresh === false || incomplete || Boolean(normalized && !matches));
+  status.title = incomplete ? state.graph.advisory.issues.slice(0, 10).map(issue => [issue.path, issue.reason].filter(Boolean).join(": ")).join("\n") : "";
 }
 
 function renderProject() {
@@ -646,29 +980,35 @@ function resetGraphLayout() {
 }
 
 function renderGraph() {
+  renderAgentComposer();
   const nodesRoot = $("#graph-nodes");
   nodesRoot.replaceChildren();
   $("#node-count").textContent = `${state.graph.nodes.length} nodes`;
   $("#edge-count").textContent = `${state.graph.edges.length} dependencies`;
-  const graphStale = state.dirty || state.graph.fresh === false;
-  $("#graph-state").textContent = state.dirty ? "saved graph · buffer modified" : graphStale ? "graph stale · validate or run" : "graph current";
-  $("#graph-state").classList.toggle("stale", graphStale);
   const query = state.graphQuery.trim().toLowerCase();
   let visibleNodes = state.graph.nodes;
   let visibleEdges = state.graph.edges;
+  let matchCount = 0;
   if (query) {
-    const matches = new Set(state.graph.nodes.filter(node => `${node.id} ${nodeName(node)} ${node.kind}`.toLowerCase().includes(query)).map(node => node.id));
+    const matches = matchingGraphNodeIds(query);
+    matchCount = matches.size;
     const context = new Set(matches);
     for (const edge of state.graph.edges) if (matches.has(edge.source) || matches.has(edge.target)) { context.add(edge.source); context.add(edge.target); }
     visibleNodes = state.graph.nodes.filter(node => context.has(node.id));
     visibleEdges = state.graph.edges.filter(edge => context.has(edge.source) && context.has(edge.target));
-    $("#graph-state").textContent = matches.size ? `${matches.size} match${matches.size === 1 ? "" : "es"} · ${visibleNodes.length} in context` : "no matches · reset search";
-    $("#graph-state").classList.toggle("stale", matches.size === 0);
+  }
+  renderGraphStatus({ query, matches: matchCount, visible: visibleNodes.length });
+  if (!state.graph.nodes.length && (state.graphError || state.graphLoading)) {
+    $("#graph-state").textContent = state.graphLoading ? "syncing" : "graph unavailable";
+    $("#graph-state").classList.toggle("stale", !state.graphLoading);
+    renderGraphUnavailable(nodesRoot);
+    $("#graph-edges").replaceChildren();
+    return;
   }
   if (!visibleNodes.length) {
     const empty = document.createElement("div");
     empty.className = "graph-empty";
-    empty.textContent = query ? `No pipeline nodes match “${state.graphQuery.trim()}”. Reset search to restore the graph.` : "No pipeline nodes found in this project.";
+    empty.textContent = graphEmptyText(state.graph, state.graphQuery);
     nodesRoot.append(empty);
     $("#graph-edges").replaceChildren();
     return;
@@ -695,7 +1035,7 @@ function renderGraph() {
     $(".row-count", button).textContent = Number.isFinite(rowCount) ? `${rowCount.toLocaleString()} rows` : "Not executed";
     const status = String(node.status || "unknown").toLowerCase();
     const statusEl = $(".node-state", button);
-    if (status === "stale" || node.stale || state.graph.fresh === false) {
+    if (status === "stale" || node.stale || (state.graph.fresh === false && node.fresh !== true)) {
       statusEl.classList.add("stale");
       statusEl.textContent = "!";
     } else if (!(status === "success" || status === "succeeded" || Number.isFinite(rowCount))) {
@@ -732,7 +1072,10 @@ function renderGraph() {
       button.addEventListener("pointermove", move); button.addEventListener("pointerup", up);
     });
     button.addEventListener("click", event => { if (!dragged) selectNode(node.id); else event.preventDefault(); });
-    button.addEventListener("dblclick", () => { const groupId = state.editorGroups.activeGroup; selectNode(node.id).then(() => setMainView("yaml", groupId)); });
+    button.addEventListener("dblclick", async () => {
+      const groupId = state.editorGroups.activeGroup;
+      if (await selectNode(node.id) && nodePath(node)) setMainView("yaml", groupId);
+    });
     button.addEventListener("keydown", event => {
       const delta = event.shiftKey ? 5 : 1;
       const next = { ...state.graphPositions[node.id] };
@@ -795,9 +1138,13 @@ function canSwitchProject() {
 async function openFile(path, { guard = true } = {}) {
   if (path === state.selectedFile) return;
   if (guard && !canLeaveBuffer()) return;
+  state.completion.controller?.abort();
+  closeCompletion({ clearCache: true });
   nextRequestGeneration(state.editorPrepareGeneration);
+  const request = ++state.fileRequest;
+  state.openingFile = true;
+  renderAgentComposer();
   try {
-    const request = ++state.fileRequest;
     setStatus(`Opening ${path}…`);
     const payload = await api(`/api/file?path=${encodeURIComponent(path)}`);
     if (request !== state.fileRequest) return;
@@ -808,6 +1155,7 @@ async function openFile(path, { guard = true } = {}) {
     const editor = $("#code-editor");
     editor.disabled = false;
     editor.value = state.originalContent;
+    state.editorHistory = createEditorHistory(editor);
     if (!isDraftPath(state.selectedFile)) { state.currentDraft = null; state.currentDiff = null; }
     resetEditorFlow(state.selectedFile);
     $("#editor-title").textContent = fileName(state.selectedFile);
@@ -824,22 +1172,45 @@ async function openFile(path, { guard = true } = {}) {
     }
     setStatus(`Opened ${state.selectedFile}`);
   } catch (error) { showError(error); }
+  finally {
+    if (request === state.fileRequest) {
+      state.openingFile = false;
+      renderAgentComposer();
+    }
+  }
 }
 
 async function selectNode(id, { guard = true } = {}) {
   const selection = ++state.selectionRequest;
   const node = state.graph.nodes.find(item => item.id === id);
-  if (!node) return;
+  if (!node) return false;
   const path = nodePath(node);
   if (path && path !== state.selectedFile) {
-    if (guard && !canLeaveBuffer()) return;
+    if (guard && !canLeaveBuffer()) return false;
     await openFile(path, { guard: false });
   }
-  if (selection !== state.selectionRequest) return;
-  state.selectedNode = id;
+  if (selection !== state.selectionRequest || (path && state.selectedFile !== path)) return false;
+  selectGraphNode(node);
+  return true;
+}
+
+function selectGraphNode(node) {
+  state.selectedNode = node.id;
   $("#pipeline-title").textContent = nodeName(node).replaceAll("_", " ");
   $("#pipeline-breadcrumb").textContent = `${state.project?.project || "project"} / ${displayKind(node.kind)} / ${nodeName(node)}`;
   renderGraph();
+}
+
+function focusAgentNode(id) {
+  const node = state.graph.nodes.find(item => item.id === id);
+  if (!node) return setStatus("This node is no longer in the graph", "error");
+  state.selectionRequest += 1;
+  state.graphQuery = id;
+  $("#graph-search").value = id;
+  $("#global-search").value = id;
+  setMainView("graph", state.editorGroups.owners.graph || state.editorGroups.activeGroup);
+  selectGraphNode(node);
+  requestAnimationFrame(() => $(`.graph-node[data-node-id="${CSS.escape(id)}"]`)?.focus());
 }
 
 function updateLineNumbers() {
@@ -925,13 +1296,13 @@ function scheduleDiagnostics(delay = 350) {
   lint.controller?.abort();
   clearTimeout(lint.timer);
   lint.timer = setTimeout(requestDiagnostics, delay);
-  if (lint.path !== state.selectedFile) { renderEditorProblems(); updateDiagnosticStatus(); }
+  if (lint.path !== state.selectedFile) { clearEditorHover(); renderEditorProblems(); updateDiagnosticStatus(); }
 }
 
 async function requestDiagnostics() {
   const lint = state.diagnostics;
   const path = state.selectedFile;
-  if (!lint.supported || !path || !diagnosticsEligible(path)) { setDiagnostics({ path, items: [], unavailable: null }); return; }
+  if (!lint.supported || !path || !diagnosticsEligible(path)) { lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); dropPendingDefinition(); return; }
   const version = lint.version;
   const controller = new AbortController();
   lint.controller = controller;
@@ -942,13 +1313,18 @@ async function requestDiagnostics() {
     // Diagnostics are advisory. A server without the route (older remote Studio) turns them
     // off until the workspace reloads; any other failure is shown like "unavailable".
     if (error.name === "AbortError") return;
-    if (error.status === 404) { lint.supported = false; setDiagnostics({ path, items: [], unavailable: null }); return; }
+    if (error.status === 404) { lint.supported = false; lint.symbols = null; setDiagnostics({ path, items: [], unavailable: null }); dropPendingDefinition(); return; }
     response = { path, version, unavailable: error.message || "request failed" };
   } finally {
     if (lint.controller === controller) lint.controller = null;
   }
-  const next = nextDiagnosticsState(lint, response, { path: state.selectedFile, version: lint.version });
-  if (next) setDiagnostics(next);
+  const current = { path: state.selectedFile, version: lint.version };
+  const next = nextDiagnosticsState(lint, response, current);
+  if (next) { lint.symbols = nextSymbolState(response, current); setDiagnostics(next); resumePendingDefinition(); }
+}
+
+function currentSymbol(position) {
+  return symbolAt(state.diagnostics.symbols, { path: state.selectedFile, version: state.diagnostics.version }, position);
 }
 
 function setDiagnostics({ path, items, unavailable, contentHash = null, stale = false }) {
@@ -961,6 +1337,7 @@ function setDiagnostics({ path, items, unavailable, contentHash = null, stale = 
   updateLineNumbers();
   renderEditorProblems();
   updateDiagnosticStatus();
+  refreshEditorHover();
 }
 
 function renderEditorProblems() {
@@ -986,20 +1363,138 @@ function renderEditorProblems() {
 }
 
 function revealDiagnostic(item) {
+  revealPosition(item.range.start);
+}
+
+function revealPosition(position) {
   const editor = $("#code-editor");
-  const offset = positionToOffset(editor.value, item.range.start);
+  const offset = positionToOffset(editor.value, position);
   editor.focus({ preventScroll: true });
   editor.setSelectionRange(offset, offset);
   const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 21;
-  editor.scrollTop = Math.max(0, item.range.start.line * lineHeight - editor.clientHeight / 3);
+  editor.scrollTop = Math.max(0, position.line * lineHeight - editor.clientHeight / 3);
   updateDiagnosticStatus();
+}
+
+// What go to definition, back and Cmd/Ctrl+click act on; the Node checks pass a stub.
+function definitionContext() {
+  const editor = $("#code-editor");
+  return {
+    lint: state.diagnostics, nav: state, editor, mac: isMacPlatform(navigator),
+    selectedFile: () => state.selectedFile,
+    eligible: path => state.diagnostics.supported && diagnosticsEligible(path),
+    openFile, reveal: revealPosition, setStatus, status: () => $("#status-message").textContent, updateStatus: updateDiagnosticStatus,
+    requestLint: () => { clearTimeout(state.diagnostics.timer); requestDiagnostics(); },
+    later: callback => setTimeout(callback, 0),
+    pointer: event => pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor)),
+  };
+}
+
+function symbolsCurrent(lint, path) {
+  return Boolean(lint.symbols && lint.symbols.path === path && lint.symbols.version === lint.version);
+}
+
+const LOOKING_UP = "Looking up the definition…";
+
+// Go to the definition of the symbol at the position, from a lint reply for this exact buffer only.
+// While that reply is pending, an immediate lint is asked for and the jump is made from its reply if
+// the caret has not moved meanwhile (wait: false is that second try, which never waits again).
+async function goToDefinition(position, { wait = true, pointer = false } = {}, ctx = definitionContext()) {
+  const { lint, editor } = ctx, path = ctx.selectedFile();
+  if (!path) return;
+  if (!symbolsCurrent(lint, path)) {
+    if (!wait || !ctx.eligible(path)) { ctx.setStatus("Go to definition is not available for this file"); return; }
+    const pending = { path, version: lint.version, position, caret: editor.selectionStart };
+    lint.pendingDefinition = pending;
+    // A click moves the caret after this handler; compare against where it lands.
+    if (pointer) ctx.later(() => { pending.caret = editor.selectionStart; });
+    if (!lint.controller) ctx.requestLint();
+    ctx.setStatus(LOOKING_UP);
+    return;
+  }
+  const found = definitionFor(lint.symbols, { path, version: lint.version }, position);
+  if (!found || found.reason) { ctx.setStatus(found ? found.reason : "No definition at the cursor"); return; }
+  const origin = { path, start: editor.selectionStart, end: editor.selectionEnd, scrollTop: editor.scrollTop, scrollLeft: editor.scrollLeft };
+  if (found.path !== path) {
+    try {
+      await ctx.openFile(found.path);  // asks first when the buffer has unsaved changes
+    } catch (error) {
+      ctx.setStatus(`Could not open ${found.path}: ${error.message || error}`); return;
+    }
+    if (ctx.selectedFile() !== found.path) return;  // cancelled or failed: stay put
+  }
+  ctx.nav.definitionBack = origin;
+  ctx.reveal(found.range.start);
+}
+
+function resumePendingDefinition(ctx = definitionContext()) {
+  const { lint } = ctx, pending = lint.pendingDefinition;
+  lint.pendingDefinition = null;
+  if (!pending) return;
+  if (pending.path !== ctx.selectedFile() || pending.version !== lint.version || ctx.editor.selectionStart !== pending.caret) {
+    if (ctx.status() === LOOKING_UP) ctx.setStatus("");  // only our own message; a newer one stays
+    return;
+  }
+  goToDefinition(pending.position, { wait: false }, ctx);
+}
+
+// A lint that ends without a reply for this buffer (unsupported file, older server) ends the wait too.
+function dropPendingDefinition(ctx = definitionContext()) {
+  if (!ctx.lint.pendingDefinition) return;
+  ctx.lint.pendingDefinition = null;
+  if (ctx.status() === LOOKING_UP) ctx.setStatus("Go to definition is not available for this file");
+}
+
+async function goBackFromDefinition(ctx = definitionContext()) {
+  const back = ctx.nav.definitionBack;
+  if (!back) { ctx.setStatus("No earlier position to go back to"); return; }
+  if (back.path !== ctx.selectedFile()) {
+    try {
+      await ctx.openFile(back.path);
+    } catch (error) {
+      ctx.setStatus(`Could not open ${back.path}: ${error.message || error}`); return;
+    }
+    if (ctx.selectedFile() !== back.path) return;  // cancelled or failed: the back position is kept
+  }
+  ctx.nav.definitionBack = null;
+  const { editor } = ctx;
+  const { start, end } = backSelection(back, editor.value.length);
+  editor.focus({ preventScroll: true });
+  editor.setSelectionRange(start, end);
+  editor.scrollTop = back.scrollTop || 0;
+  editor.scrollLeft = back.scrollLeft || 0;
+  ctx.updateStatus();
+}
+
+// Cmd/Ctrl+click: only a click on a symbol with a definition is taken over; any other click keeps
+// placing the caret and selecting as usual. While a lint is pending, only a point that had a symbol
+// in the previous reply waits for the new one.
+function definitionClick(event, ctx = definitionContext()) {
+  if (!isDefinitionClick(event, ctx.mac)) return;
+  const { lint } = ctx, path = ctx.selectedFile();
+  const position = ctx.pointer(event);
+  if (!symbolsCurrent(lint, path)) {
+    const previous = lint.symbols && lint.symbols.path === path ? symbolAt(lint.symbols, { path, version: lint.symbols.version }, position) : null;
+    if (previous) goToDefinition(position, { pointer: true }, ctx);
+    return;
+  }
+  const found = definitionFor(lint.symbols, { path, version: lint.version }, position);
+  if (!found) return;
+  if (found.reason) { ctx.setStatus(found.reason); return; }
+  event.preventDefault();
+  goToDefinition(position, {}, ctx);
 }
 
 function updateDiagnosticStatus() {
   const editor = $("#code-editor");
   const status = $("#diagnostic-status");
-  const item = diagnosticAt(currentDiagnostics(), offsetToPosition(editor.value, editor.selectionStart));
+  const position = offsetToPosition(editor.value, editor.selectionStart);
+  const item = diagnosticAt(currentDiagnostics(), position);
   const text = item ? `${capitalize(severityName(item.severity))}: ${item.message}` : "";
+  // The symbol under the caret goes to a separate element that is not a live region, so it is never announced.
+  const symbol = $("#symbol-status");
+  const symbolText = item ? "" : symbolHoverText(currentSymbol(position));
+  if (symbol.textContent !== symbolText) { symbol.textContent = symbolText; symbol.hidden = !symbolText; }
   // Only touch the polite live region when the message changes, so caret moves stay quiet.
   if (status.textContent === text) return;
   status.hidden = !item;
@@ -1025,18 +1520,234 @@ function editorMetrics(editor) {
   };
 }
 
+function completionEligible(path = "") {
+  return /\.ya?ml$/i.test(path) && isPipelinePath(path);
+}
+
+function completionOffsets(content, replace) {
+  const start = replace?.start, end = replace?.end;
+  if (![start?.line, start?.character, end?.line, end?.character].every(value => Number.isInteger(value) && value >= 0)) return null;
+  if (comparePositions(start, end) > 0) return null;
+  const startOffset = positionToOffset(content, start), endOffset = positionToOffset(content, end);
+  if (comparePositions(offsetToPosition(content, startOffset), start) !== 0 || comparePositions(offsetToPosition(content, endOffset), end) !== 0) return null;
+  return { start: startOffset, end: endOffset };
+}
+
+function closeCompletion({ clearCache = false } = {}) {
+  const completion = state.completion;
+  clearTimeout(completion.timer);
+  completion.timer = null;
+  if (completion.controller) {
+    completion.controller.abort();
+    completion.controller = null;
+    completion.request += 1;
+  }
+  completion.open = false;
+  completion.filtered = [];
+  completion.selected = 0;
+  if (clearCache) completion.cache = null;
+  const popup = $("#completion-popup"), editor = $("#code-editor");
+  if (popup) { popup.hidden = true; popup.replaceChildren(); }
+  editor?.removeAttribute("aria-activedescendant");
+}
+
+function renderCompletionPopup() {
+  const completion = state.completion, popup = $("#completion-popup"), editor = $("#code-editor");
+  if (!popup || !editor || !completion.filtered.length || !completion.cache) { closeCompletion(); return; }
+  completion.selected = Math.max(0, Math.min(completion.selected, completion.filtered.length - 1));
+  popup.replaceChildren();
+  completion.filtered.forEach((item, index) => {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.id = `completion-option-${index}`;
+    option.className = "completion-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(index === completion.selected));
+    option.tabIndex = -1;
+    option.dataset.index = String(index);
+    option.dataset.label = item.label;
+    const label = document.createElement("span"), detail = document.createElement("small");
+    label.textContent = item.label;
+    detail.textContent = [item.kind, item.detail].filter(Boolean).join(" · ");
+    option.append(label, detail);
+    option.addEventListener("mousedown", event => { event.preventDefault(); acceptCompletion(index); });
+    popup.append(option);
+  });
+  popup.hidden = false;
+  const position = offsetToPosition(editor.value, editor.selectionStart), metrics = editorMetrics(editor), wrap = editor.parentElement.getBoundingClientRect();
+  const caretLeft = metrics.left - wrap.left + position.character * metrics.charWidth;
+  const caretTop = metrics.top - wrap.top + position.line * metrics.lineHeight;
+  const below = caretTop + metrics.lineHeight, above = caretTop - popup.offsetHeight;
+  const top = below + popup.offsetHeight <= wrap.height || above < 0 ? below : above;
+  popup.style.left = `${Math.max(0, Math.min(caretLeft, wrap.width - popup.offsetWidth))}px`;
+  popup.style.top = `${Math.max(0, Math.min(top, wrap.height - popup.offsetHeight))}px`;
+  completion.open = true;
+  editor.setAttribute("aria-activedescendant", `completion-option-${completion.selected}`);
+  popup.children[completion.selected]?.scrollIntoView({ block: "nearest" });
+}
+
+function updateCompletionFromCache() {
+  const completion = state.completion, cache = completion.cache, editor = $("#code-editor");
+  if (!cache || !editor || cache.path !== state.selectedFile || editor.selectionStart !== editor.selectionEnd) return false;
+  const content = editor.value, caret = editor.selectionStart;
+  const update = completionCacheUpdate(cache, content, caret);
+  if (!update) return false;
+  cache.currentEnd = update.currentEnd;
+  cache.currentCaret = update.currentCaret;
+  cache.version = state.diagnostics.version;
+  completion.filtered = filterCompletionItems(cache.items, update.query);
+  completion.selected = 0;
+  if (completion.filtered.length) renderCompletionPopup();
+  else closeCompletion();
+  return true;
+}
+
+async function requestCompletion({ manual = false } = {}) {
+  const completion = state.completion, editor = $("#code-editor"), path = state.selectedFile;
+  if (!completion.supported || !path || !completionEligible(path) || editor.disabled || editor.selectionStart !== editor.selectionEnd) { closeCompletion({ clearCache: true }); return; }
+  const content = editor.value, caret = editor.selectionStart, version = state.diagnostics.version;
+  const position = offsetToPosition(content, caret);
+  closeCompletion({ clearCache: true });
+  const request = ++completion.request;
+  const controller = new AbortController();
+  completion.controller = controller;
+  let response;
+  try {
+    response = await api("/api/completion", { method: "POST", body: { path, content, version, position }, signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    if (request !== completion.request) return;
+    if (error.status === 404) completion.supported = false;
+    closeCompletion({ clearCache: true });
+    return;
+  } finally {
+    if (completion.controller === controller) completion.controller = null;
+  }
+  const current = { path: state.selectedFile, version: state.diagnostics.version };
+  if (request !== completion.request || !completionResponseCurrent(response, current)
+      || editor.value !== content || editor.selectionStart !== caret || editor.selectionEnd !== caret) return;
+  if (response.unavailable) { closeCompletion({ clearCache: true }); return; }
+  const offsets = completionOffsets(content, response.replace);
+  if (!offsets || caret < offsets.start || caret > offsets.end) { closeCompletion({ clearCache: true }); return; }
+  const items = (Array.isArray(response.items) ? response.items : []).slice(0, 200);
+  completion.cache = { path, version, content, start: offsets.start, end: offsets.end, currentEnd: offsets.end, currentCaret: caret, items, context: response.context || null };
+  completion.filtered = filterCompletionItems(items, content.slice(offsets.start, caret));
+  completion.selected = 0;
+  if (completion.filtered.length) renderCompletionPopup();
+  else closeCompletion();
+}
+
+function scheduleCompletion({ manual = false, delay = manual ? 0 : 80 } = {}) {
+  const completion = state.completion;
+  clearTimeout(completion.timer);
+  if (manual) completion.controller?.abort();
+  completion.timer = setTimeout(() => { completion.timer = null; requestCompletion({ manual }); }, delay);
+}
+
+function updateCompletionAfterInput() {
+  const editor = $("#code-editor"), trigger = completionTrigger(editor.value, editor.selectionStart);
+  if (updateCompletionFromCache()) return;
+  const word = editor.value.slice(0, editor.selectionStart).match(/[A-Za-z_][A-Za-z0-9_]*$/)?.[0] || "";
+  if (trigger || (state.completion.controller && word.length >= 2)) scheduleCompletion();
+  else closeCompletion({ clearCache: true });
+}
+
+function moveCompletionSelection(delta) {
+  const completion = state.completion;
+  if (!completion.open || !completion.filtered.length) return;
+  completion.selected = (completion.selected + delta + completion.filtered.length) % completion.filtered.length;
+  renderCompletionPopup();
+}
+
+function acceptCompletion(index = state.completion.selected) {
+  const completion = state.completion, cache = completion.cache, editor = $("#code-editor"), item = completion.filtered[index];
+  if (!completion.open || !cache || !item || cache.path !== state.selectedFile || cache.version !== state.diagnostics.version) return false;
+  const start = cache.start, end = cache.currentEnd, caret = cache.currentCaret;
+  const current = editor.value;
+  if (start < 0 || end < start || end > current.length || editor.selectionStart !== caret || editor.selectionEnd !== caret
+      || current.slice(0, start) !== cache.content.slice(0, cache.start)
+      || current.slice(end) !== cache.content.slice(cache.end)) {
+    closeCompletion({ clearCache: true });
+    return false;
+  }
+  const text = String(item.insertText ?? item.label);
+  closeCompletion({ clearCache: true });
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  let inserted = false;
+  try { inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, text); } catch (_error) { inserted = false; }
+  if (!inserted) {
+    state.editorHistory.before = editorSnapshot(editor);
+    editor.setRangeText(text, start, end, "end");
+    editor.dispatchEvent(new Event("input", { bubbles: true, inputType: "insertReplacementText", data: text }));
+  }
+  return true;
+}
+
+function handleCompletionKey(event) {
+  const action = completionKeyAction(event, state.completion.open);
+  if (!action) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (action === "request") scheduleCompletion({ manual: true });
+  else if (action === "next") moveCompletionSelection(1);
+  else if (action === "previous") moveCompletionSelection(-1);
+  else if (action === "accept") acceptCompletion();
+  else closeCompletion();
+  return true;
+}
+
+// Diagnostics show at once; symbol info is added below once the pointer rests 300 ms on one character.
 function showDiagnosticTooltip(event) {
-  const tooltip = $("#diagnostic-tooltip");
-  const items = currentDiagnostics();
   const editor = event.currentTarget;
-  const item = items.length ? diagnosticAt(items, pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor))) : null;
-  if (!item) { tooltip.hidden = true; return; }
+  const position = pointerPosition({ x: event.clientX, y: event.clientY }, editorMetrics(editor));
+  const lint = state.diagnostics;
+  if (lint.hoverPosition && comparePositions(lint.hoverPosition, position) === 0) return;
+  lint.hoverPosition = position;
+  lint.hoverPoint = { x: event.clientX, y: event.clientY };
+  clearTimeout(lint.hoverTimer);
+  renderEditorTooltip(editor, lint.hoverPoint, diagnosticAt(currentDiagnostics(), position), null);
+  lint.hoverTimer = setTimeout(() => { lint.hoverTimer = null; refreshEditorHover(); }, 300);
+}
+
+// Re-renders a rested pointer hover from the current diagnostics and symbols (e.g. after a new lint reply).
+function refreshEditorHover() {
+  const lint = state.diagnostics;
+  if (!lint.hoverPosition || lint.hoverTimer) return;
+  renderEditorTooltip($("#code-editor"), lint.hoverPoint, diagnosticAt(currentDiagnostics(), lint.hoverPosition), currentSymbol(lint.hoverPosition));
+}
+
+function clearEditorHover() {
+  clearTimeout(state.diagnostics.hoverTimer);
+  Object.assign(state.diagnostics, { hoverTimer: null, hoverPosition: null, hoverPoint: null });
+  $("#diagnostic-tooltip").hidden = true;
+}
+
+function renderEditorTooltip(editor, point, item, target) {
+  const tooltip = $("#diagnostic-tooltip");
+  const text = [item?.message, symbolHoverText(target)].filter(Boolean).join("\n");
+  if (!text) { tooltip.hidden = true; return; }
   const wrap = editor.parentElement.getBoundingClientRect();
-  tooltip.textContent = item.message;
-  tooltip.className = `diagnostic-tooltip diag-${severityName(item.severity)}`;
-  tooltip.style.left = `${Math.min(event.clientX - wrap.left + 12, Math.max(0, wrap.width - 380))}px`;
-  tooltip.style.top = `${event.clientY - wrap.top + 18}px`;
+  tooltip.textContent = text;
+  tooltip.className = item ? `diagnostic-tooltip diag-${severityName(item.severity)}` : "diagnostic-tooltip";
+  tooltip.style.left = `${Math.min(point.x - wrap.left + 12, Math.max(0, wrap.width - 380))}px`;
+  tooltip.style.top = `${point.y - wrap.top + 18}px`;
   tooltip.hidden = false;
+}
+
+// Shift+F12: the hover for the caret, shown there and written once to the polite live region.
+function showCaretHover() {
+  const editor = $("#code-editor");
+  const position = offsetToPosition(editor.value, editor.selectionStart);
+  const item = diagnosticAt(currentDiagnostics(), position);
+  const target = currentSymbol(position);
+  const metrics = editorMetrics(editor);
+  clearEditorHover();
+  renderEditorTooltip(editor, { x: metrics.left + position.character * metrics.charWidth, y: metrics.top + position.line * metrics.lineHeight + metrics.lineHeight / 2 }, item, target);
+  const text = [item && `${capitalize(severityName(item.severity))}: ${item.message}`, symbolHoverText(target)].filter(Boolean).join(". ") || "No information at the cursor";
+  const announcer = $("#editor-announcer");
+  announcer.textContent = "";
+  setTimeout(() => { announcer.textContent = text; }, 50);
 }
 
 function markDirty() {
@@ -1048,9 +1759,7 @@ function markDirty() {
   }
   $("#save-status").textContent = state.editorFlow.kind === "draft" ? "Draft · not applied" : state.dirty ? "Unsaved" : "Saved · Active";
   syncFileSelection();
-  $("#graph-state").textContent = state.dirty ? "saved graph · buffer modified" : "graph current";
-  if (!state.dirty && state.graph.fresh === false) $("#graph-state").textContent = "graph stale · validate or run";
-  $("#graph-state").classList.toggle("stale", state.dirty || state.graph.fresh === false);
+  renderGraphStatus();
   if (state.currentDiff?.path === state.selectedFile) $("#draft-review-status").textContent = state.dirty ? "Draft buffer modified · Dry run will prepare this buffer" : `${state.currentDiff.path} → ${state.currentDiff.destination || "project"}`;
   if (state.repl.result) markReplStale("Editor buffer changed");
   updateEditorActions();
@@ -1089,13 +1798,66 @@ async function saveCurrentFile() {
 }
 
 async function refreshGraph() {
+  // A save or finished job during a refresh must still be reflected: queue
+  // one follow-up refresh, and let every queued caller await that follow-up.
+  if (state.graphLoading) {
+    state.graphRefreshQueued = true;
+    state.graphRefreshFollowUp ||= new Promise(resolve => { state.graphRefreshResolve = resolve; });
+    return state.graphRefreshFollowUp;
+  }
+  state.graphLoading = true;
+  state.graphRefreshQueued = false;
+  if (state.graphError) { state.graphError = null; renderGraph(); }
   try {
     $("#graph-state").textContent = "syncing";
     state.graph = normalizeGraph(await api("/api/graph"));
+    state.graphError = null;
     renderGraph();
     if (state.selectedFile) scheduleDiagnostics(0);
     setStatus("Pipeline graph refreshed", "success");
-  } catch (error) { showError(error); }
+  } catch (error) {
+    state.graphError = error.message || "Pipeline graph request failed";
+    showError(error);
+  } finally {
+    state.graphLoading = false;
+    renderGraph();
+    runQueuedGraphRefresh();
+  }
+}
+
+function runQueuedGraphRefresh() {
+  if (!state.graphRefreshQueued) return;
+  state.graphRefreshQueued = false;
+  const resolve = state.graphRefreshResolve;
+  state.graphRefreshFollowUp = null;
+  state.graphRefreshResolve = null;
+  // refreshGraph reports its own errors and never rejects.
+  void refreshGraph().then(resolve, resolve);
+}
+
+function renderGraphUnavailable(root) {
+  const panel = document.createElement("div");
+  panel.className = "graph-empty graph-error";
+  if (state.graphLoading) {
+    panel.textContent = "Loading pipeline graph…";
+    root.append(panel);
+    return;
+  }
+  panel.setAttribute("role", "alert");
+  const message = document.createElement("p");
+  message.textContent = `Pipeline graph unavailable: ${state.graphError}`;
+  panel.append(message);
+  if (/timed out/i.test(state.graphError)) {
+    const hint = document.createElement("p");
+    hint.textContent = "On a fresh install, rerun runtime_setup.py so Seeknal is precompiled, then retry.";
+    panel.append(hint);
+  }
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", () => { void refreshGraph(); });
+  panel.append(retry);
+  root.append(panel);
 }
 
 async function refreshWorkspaceState() {
@@ -1161,6 +1923,10 @@ async function pollJob(id) {
           : "Draft validation failed; inspect run logs";
         state.editorValidation = null;
         updateEditorActions();
+        if (validation.closeAfterSave && exactEditor && state.editorFlow.phase === "passed") {
+          await applyPreparedEditor({ closeAfterSave: true });
+          return;
+        }
       }
       if (job.action === "apply-draft" && isSuccess(job)) {
         const applied = state.pendingDraftApply;
@@ -1173,6 +1939,7 @@ async function pollJob(id) {
           setMainView("yaml", applied.groupId);
           $("#save-status").textContent = "Saved · Active";
           setStatus(`Saved validated changes to ${applied.destination}`, "success");
+          if (applied.closeAfterSave && state.selectedFile === applied.destination && !state.dirty) closeEditorView("yaml");
         } else if (applied && state.selectedFile === applied.sourcePath) {
           const editor = $("#code-editor");
           const rebased = rebaseEditorAfterApply(applied, editor.value);
@@ -1277,6 +2044,88 @@ async function cancelActiveJob() {
 
 function capitalize(value) { return String(value).charAt(0).toUpperCase() + String(value).slice(1); }
 
+function editorAgentContext() {
+  const path = state.selectedFile;
+  const content = $("#code-editor").value;
+  if (state.openingFile || !isViewVisible("yaml") || !path || !/^(?:seeknal\/|\.seeknal\/drafts\/).+\.(?:ya?ml|py)$/.test(path)) return null;
+  if (new TextEncoder().encode(content).length > MAX_AI_BUFFER_BYTES) return null;
+  return { path, content };
+}
+
+function editorAgentUnavailableReason() {
+  const path = state.selectedFile;
+  if (!path || !/^(?:seeknal\/|\.seeknal\/drafts\/).+\.(?:ya?ml|py)$/.test(path)) return null;
+  if (new TextEncoder().encode($("#code-editor").value).length > MAX_AI_BUFFER_BYTES) {
+    return `${fileName(path)} exceeds the 256 KB limit for sharing with the agent`;
+  }
+  return null;
+}
+
+function composerAgentContext(mode = $("#agent-mode").value) {
+  const editor = mode === "edit" ? editorAgentContext() : null;
+  if (mode === "edit" && !editor) return null;
+  const nodes = editor ? state.graph.nodes.filter(node => nodePath(node) === editor.path) : state.graph.nodes;
+  const node = nodes.find(item => item.id === state.selectedNode) || (editor ? nodes[0] : null);
+  return { mode, ...(node ? { node_id: node.id } : {}), ...(editor ? { editor } : {}) };
+}
+
+function submitAgentComposer(event) {
+  event.preventDefault();
+  const input = $("#agent-input");
+  const question = input.value.trim();
+  if (!question || $("#agent-send").disabled) return;
+  // An external gateway cannot attest this project, so it receives the question only.
+  const external = state.agent.mode === "external";
+  const context = external ? null : composerAgentContext();
+  if (!external && !context) {
+    const message = editorAgentUnavailableReason() || "Open a pipeline file to use Edit tab";
+    $("#agent-hint").textContent = message;
+    setStatus(message, "error");
+    return;
+  }
+  input.value = "";
+  void askAgent(question, context ? { context } : {});
+}
+
+function renderAgentComposer() {
+  const external = state.agent.mode === "external";
+  const mode = external ? "ask" : $("#agent-mode").value;
+  const editing = mode === "edit";
+  const editor = editorAgentContext();
+  const node = state.graph.nodes.find(item => item.id === state.selectedNode);
+  const tooLarge = editing && !editor ? editorAgentUnavailableReason() : null;
+  const scope = external ? "External gateway · question only" : editing
+    ? (editor ? `${fileName(editor.path)} · ${state.dirty ? "unsaved buffer" : "current buffer"}` : tooLarge ? "Buffer over 256 KB" : "Open a pipeline file ≤ 256 KB")
+    : (node ? node.id : "Entire project");
+  const context = $("#agent-context");
+  context.textContent = scope;
+  context.title = (editing && editor?.path) || scope;
+  const input = $("#agent-input");
+  input.placeholder = {
+    ask: "Which node outputs customer_id?",
+    build: "Describe the pipeline you want to build…",
+    edit: "Describe the change to this file…",
+  }[mode];
+  if (!input.disabled) $("#agent-hint").textContent = external
+    ? "External gateway · project identity unverified"
+    : editing
+      ? (tooLarge || (editor ? "Sending shares the current buffer with the model" : "Open a pipeline YAML or Python file"))
+      : (mode === "build" ? "Creates reviewable draft files" : "Search saved pipeline definitions and schemas");
+  $("#agent-send").disabled = input.disabled || (editing && !editor);
+  $("#agent-mode").hidden = external;
+  $("#agent-mode").disabled = state.agent.busy || external;
+  $("#editor-code-assist").disabled = external || !editor || !agentIsReady() || state.agent.busy;
+}
+
+function openEditorCodeAssist() {
+  if (state.agent.mode === "external" || !editorAgentContext() || !agentIsReady() || state.agent.busy) return;
+  if ($(".workspace").classList.contains("editor-focused")) $("#editor-focus").click();
+  $("#agent-panel").classList.add("open");
+  $("#agent-mode").value = "edit";
+  renderAgentComposer();
+  $("#agent-input").focus();
+}
+
 function renderAgentStatus() {
   const configured = Boolean(state.agent.configured);
   const identityMatches = Boolean(
@@ -1287,7 +2136,7 @@ function renderAgentStatus() {
   );
   const draftOnly = state.agent.capabilities?.draft_only === true;
   const ready = agentIsReady();
-  const checking = agentIsConfiguring();
+  const checking = state.agent.setupSubmitting || agentIsConfiguring();
   const badge = $("#agent-badge");
   badge.classList.toggle("connected", ready);
   badge.classList.toggle("checking", checking);
@@ -1301,17 +2150,18 @@ function renderAgentStatus() {
   const send = $("#agent-send");
   input.disabled = !ready || state.agent.busy;
   send.disabled = !ready || state.agent.busy;
-  let hintText = "Start the project-bound agent in Settings";
+  const notConfigured = state.agent.state === "not_configured";
+  let hintText = notConfigured ? "Choose an AI provider in Configuration" : "Start the project-bound agent in Settings";
   if (state.agent.cancelPending) hintText = "Requesting cancellation…";
-  else if (ready) hintText = `${state.agent.model || "Model ready"} · drafts only`;
-  else if (checking) hintText = "Verifying provider, tool calling, and project identity…";
+  else if (ready) hintText = `${agentProviderLabel(state.agent)} · ${state.agent.model || "model"} · drafts only`;
+  else if (checking) hintText = state.agent.message || "Verifying provider, tool calling, and project identity…";
   else if (configured) hintText = state.agent.error || "Verifying model and project identity…";
   $("#agent-hint").textContent = hintText;
   $("#agent-cancel").hidden = !state.agent.busy;
   $("#agent-cancel").disabled = state.agent.cancelPending;
   $("#agent-send").hidden = state.agent.busy;
-  let settingsText = "Not configured";
-  if (ready) settingsText = `${state.agent.provider || "provider"} / ${state.agent.model || "model"} ready`;
+  let settingsText = notConfigured ? "Not configured · choose an AI provider" : "Not configured";
+  if (ready) settingsText = `${agentProviderLabel(state.agent)} / ${state.agent.model || "model"} ready`;
   else if (checking) settingsText = `${state.agent.model || "Agent"} is starting`;
   else if (configured) settingsText = `Configured, not ready${state.agent.error ? `: ${state.agent.error}` : ""}`;
   $("#settings-agent").textContent = settingsText;
@@ -1319,19 +2169,18 @@ function renderAgentStatus() {
   $("#settings-agent-authority").textContent = draftOnly ? "Inspect and draft only; apply/run denied" : "Unsafe or unavailable";
   let configStatus = state.agent.error || "Credentials stay in the backend and never enter page state.";
   if (ready) configStatus = `Verified ${state.agent.model}; project identity and draft-only policy are active.`;
-  else if (checking) configStatus = "Agent startup is running in the background…";
+  else if (checking) configStatus = state.agent.message || "Agent startup is running in the background…";
+  if (state.agent.setupError) configStatus = `Settings not saved: ${state.agent.setupError} · ${configStatus}`;
   $("#agent-config-status").textContent = configStatus;
-  $("#agent-session-label").textContent = ready ? `${state.agent.model} · draft only` : "Draft-only pipeline copilot";
-  let configureText = "Start and verify agent";
-  if (ready) configureText = "Reverify agent";
-  else if (configured) configureText = "Retry verification";
-  $("#agent-configure").textContent = configureText;
+  $("#agent-session-label").textContent = ready ? `${agentProviderLabel(state.agent)} · ${state.agent.model} · draft only` : "Draft-only pipeline copilot";
+  $("#agent-configure").textContent = "Save & verify";
   $("#agent-configure").disabled = state.agent.busy || checking;
-  $("#agent-provider").value = state.agent.provider || "openai";
-  $("#agent-model").value = state.agent.model || "deepseek-v4.1-flash:netra";
-  let introText = "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
+  syncAgentForm();
+  let introText = notConfigured
+    ? "Choose an AI provider (OpenAI, Anthropic, Google Gemini, Ollama, or a custom OpenAI-compatible endpoint) in Configuration → Owned local agent. The agent uses your own key and is bound to this project with draft-only authority."
+    : "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
   if (ready) {
-    introText = "This verified local agent can inspect the selected project and create drafts. You validate, apply, and run every change.";
+    introText = "Find pipeline tables and columns, build new drafts, or suggest a change to the open code tab.";
   } else if (checking) {
     introText = "Starting the owned agent and verifying the selected project, model, and draft-only tool surface…";
   } else if (configured) {
@@ -1341,6 +2190,7 @@ function renderAgentStatus() {
   if (introCopy) introCopy.textContent = introText;
   const intro = $(".agent-intro");
   if (intro) {
+    $("#agent-open-settings").hidden = ready || checking;
     let facts = $(".workspace-facts", intro);
     if (!facts) { facts = document.createElement("div"); facts.className = "workspace-facts"; intro.append(facts); }
     facts.replaceChildren();
@@ -1355,6 +2205,7 @@ function renderAgentStatus() {
       strong.textContent = label; copy.append(strong, document.createTextNode(detail)); row.append(mark, copy); facts.append(row);
     }
   }
+  renderAgentComposer();
 }
 
 function appendAgentMessage(role, text, className = "") {
@@ -1493,18 +2344,92 @@ function renderAgentAnswer(turnId, text) {
   message.scrollIntoView({ block: "nearest" });
 }
 
-function renderAgentTurnStatus(turnId, status, draftCount = null) {
+function renderAgentTurnStatus(turnId, status) {
   let card = $$(".turn-status[data-turn-id]", $("#agent-feed")).find(item => item.dataset.turnId === turnId);
   if (!card) {
     card = document.createElement("div"); card.className = "turn-status"; card.dataset.turnId = turnId;
     const copy = document.createElement("span"); copy.className = "turn-status-copy";
-    const review = document.createElement("button"); review.type = "button"; review.className = "turn-review-button"; review.addEventListener("click", openDraftReview);
-    card.append(copy, review); $("#agent-feed").append(card);
+    card.append(copy); $("#agent-feed").append(card);
   }
   $(".turn-status-copy", card).textContent = status;
-  const review = $(".turn-review-button", card);
-  review.hidden = !(draftCount > 0);
-  review.textContent = draftCount > 0 ? `Review ${draftCount} draft${draftCount === 1 ? "" : "s"}` : "Review drafts";
+}
+
+function editorSuggestionIsCurrent(snapshot) {
+  return snapshot
+    && snapshot.projectPath === state.project?.project_path
+    && snapshot.fileRequest === state.fileRequest
+    && snapshot.path === state.selectedFile
+    && !state.openingFile
+    && Boolean(state.editorGroups.owners.yaml)
+    && snapshot.content === $("#code-editor").value
+    && !state.editorFlow.busy
+    && state.editorFlow.phase !== "applying";
+}
+
+function reviewAgentSuggestion(snapshot, content) {
+  const dialog = $("#editor-agent-dialog");
+  if (!editorSuggestionIsCurrent(snapshot)) {
+    setStatus("The editor changed. Request a new suggestion for the current buffer.", "error");
+    return;
+  }
+  state.editorAgentReview = { snapshot, content };
+  $("#editor-agent-path").textContent = snapshot.path;
+  $("#editor-agent-before").textContent = snapshot.content;
+  $("#editor-agent-after").textContent = content;
+  dialog.showModal();
+}
+
+function insertAgentSuggestion() {
+  const proposal = state.editorAgentReview;
+  $("#editor-agent-dialog").close();
+  if (!proposal || !editorSuggestionIsCurrent(proposal.snapshot)) {
+    setStatus("The editor changed. Request a new suggestion for the current buffer.", "error");
+    return;
+  }
+  setMainView("yaml", state.editorGroups.owners.yaml);
+  const editor = $("#code-editor");
+  state.editorHistory.before = editorSnapshot(editor);
+  editor.setRangeText(proposal.content, 0, editor.value.length, "preserve");
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  editor.focus();
+  setStatus("Suggestion inserted into the editor", "success");
+}
+
+function renderAgentResults(session, snapshot, draftPaths) {
+  const actions = document.createElement("div");
+  actions.className = "agent-result-actions";
+  const addAction = (label, action, title) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener("click", action);
+    actions.append(button);
+  };
+  const nodeIds = Array.isArray(session.node_ids) ? new Set(session.node_ids) : [];
+  for (const id of nodeIds) {
+    if (state.graph.nodes.some(node => node.id === id)) {
+      addAction(`Focus ${id}`, () => focusAgentNode(id), "Focus this node and its neighbors in the graph");
+    }
+  }
+  for (const path of draftPaths) {
+    addAction(`Open ${fileName(path)}`, async () => {
+      const draft = state.drafts.find(item => item.path === path);
+      const invalid = state.draftErrors.find(item => item.path === path);
+      if (draft) await selectDraft(draft);
+      else if (invalid) await openDraftError(invalid);
+      else setStatus("This draft is no longer available", "error");
+    }, path);
+  }
+  const proposal = session.editor_proposal;
+  if (snapshot && proposal?.path === snapshot.path && typeof proposal.content === "string"
+    && proposal.content !== snapshot.content && new TextEncoder().encode(proposal.content).length <= 300_000) {
+    addAction("Review code suggestion", () => reviewAgentSuggestion(snapshot, proposal.content), snapshot.path);
+  }
+  if (actions.childElementCount) {
+    $("#agent-feed").append(actions);
+    actions.scrollIntoView({ block: "nearest" });
+  }
 }
 
 // Seeknal's ask_user tool pauses the turn; the answer goes back through
@@ -1589,6 +2514,7 @@ function appendAgentEvents(events, turnId = state.agent.activeTurnId || "unknown
       continue;
     }
     const row = document.createElement("div"); row.className = "event-row";
+    if (kind === "draft_written") { row.classList.add("tool"); row.textContent = `Draft written · ${String(event.data?.path || "")}`; list.append(row); continue; }
     if (kind === "tool_call" || kind === "tool_result") row.classList.add("tool");
     if (kind === "error") row.classList.add("error");
     if (kind === "tool_result" && text.length > 180) {
@@ -1690,25 +2616,31 @@ async function finishAgentSession(session) {
   const unanswered = session.status === "cancelled" ? "The turn was cancelled before you answered" : "The turn ended before you answered";
   for (const card of $$(".agent-question:not(.answered):not(.expired)", $("#agent-feed"))) closeAgentQuestion(card.dataset.questionId, "", "expired", unanswered);
   forgetAgentTurn();
+  const turnContext = state.agent.turnContext?.turnId === turnId ? state.agent.turnContext : null;
+  state.agent.turnContext = null;
   state.agent.busy = false;
   state.agent.cancelPending = false;
   state.agent.activeTurnId = null;
   if (session.status === "succeeded") {
     state.agent.cancelled = false;
     if (session.answer) renderAgentAnswer(turnId, session.answer);
-    setStatus("Agent finished; review any generated drafts", "success");
-    renderAgentTurnStatus(turnId, "Turn complete · refreshing draft state");
-    await refreshWorkspaceState();
-    renderAgentTurnStatus(turnId, state.drafts.length ? "Turn complete · draft ready for explicit review" : "Turn complete · no new draft reported", state.drafts.length);
-    if (state.sqlDraftContext) {
-      const created = state.drafts.find(draft => !state.sqlDraftContext.before.has(draft.path));
-      const requestedContext = state.sqlDraftContext;
-      state.sqlDraftContext = null;
+    const draftPaths = Array.isArray(session.draft_paths) ? [...new Set(session.draft_paths)] : [];
+    if (draftPaths.length || turnContext?.sqlDraft) await loadDrafts();
+    const availableDrafts = draftPaths.filter(path => [...state.drafts, ...state.draftErrors].some(draft => draft.path === path));
+    let status = "Turn complete";
+    if (availableDrafts.length) status = "Turn complete · drafts ready for review";
+    else if (session.editor_proposal && !turnContext?.editorSnapshot) status = "Editor context expired · request a new suggestion";
+    else if (!turnContext?.mode && !session.node_ids?.length) status = "Turn complete · no new draft reported";
+    renderAgentTurnStatus(turnId, status);
+    renderAgentResults(session, turnContext?.editorSnapshot, availableDrafts);
+    setStatus("Agent finished", "success");
+    if (turnContext?.sqlDraft) {
+      const requestedContext = turnContext.sqlDraft;
+      const created = state.drafts.find(draft => availableDrafts.includes(draft.path) && !requestedContext.before.has(draft.path));
       if (created) {
         state.draftSnapshots.set(created.path, { path: requestedContext.path, content: requestedContext.content });
-        await openDraftReview();
         await selectDraft(created);
-      } else appendAgentMessage("agent", "The turn completed without a matching new draft. No source file was changed.");
+      } else appendAgentMessage("agent", "The turn completed without a matching new draft.");
     }
   } else if (session.status === "cancelled") {
     state.agent.cancelled = true;
@@ -1717,9 +2649,15 @@ async function finishAgentSession(session) {
   } else {
     state.agent.cancelled = false;
     appendAgentMessage("agent", session.error || "Agent turn failed.", "error");
-    renderAgentTurnStatus(turnId, "Turn failed");
+    // Drafts written before the failure stay on disk; offer them for review.
+    const draftPaths = Array.isArray(session.draft_paths) ? [...new Set(session.draft_paths)] : [];
+    if (draftPaths.length) await loadDrafts();
+    const availableDrafts = draftPaths.filter(path => [...state.drafts, ...state.draftErrors].some(draft => draft.path === path));
+    renderAgentTurnStatus(turnId, availableDrafts.length ? "Turn failed · drafts written before the failure are ready for review" : "Turn failed");
+    if (availableDrafts.length) renderAgentResults({ draft_paths: availableDrafts }, null, availableDrafts);
     setStatus("Agent request failed", "error");
   }
+  if (session.status !== "succeeded" && (turnContext?.mode === "build" || turnContext?.sqlDraft)) await loadDrafts();
   renderAgentStatus();
 }
 
@@ -1762,13 +2700,14 @@ async function pollAgentSession(request, sessionId, turnId, failures = 0) {
     renderAgentTurnStatus(turnId, "Connection lost");
     state.agent.busy = false;
     state.agent.activeTurnId = null;
+    state.agent.turnContext = null;
     appendAgentMessage("agent", error.message, "error");
     setStatus("Agent session polling failed", "error");
     renderAgentStatus();
   }
 }
 
-async function askAgent(question) {
+async function askAgent(question, { context, sqlDraft } = {}) {
   if (state.agent.resuming) await state.agent.resuming;
   if (!agentIsReady() || state.agent.busy) return;
   if (state.agent.mode === "external" && !state.agentProjectAcknowledged) {
@@ -1778,13 +2717,17 @@ async function askAgent(question) {
   }
   const request = ++state.agent.request;
   const turnId = createAgentTurnId();
+  state.agent.turnContext = {
+    turnId, sqlDraft, mode: context?.mode,
+    editorSnapshot: context?.editor ? { ...context.editor, projectPath: state.project.project_path, fileRequest: state.fileRequest } : null,
+  };
   state.agent.activeTurnId = turnId;
   rememberAgentTurn(state.agent.sessionId, turnId);
   state.agent.busy = true; state.agent.cancelled = false; state.agent.cancelPending = false; state.agent.eventSeq = -1; state.agent.seenEvents = new Set(); renderAgentStatus(); appendAgentMessage("user", question); renderAgentTurnStatus(turnId, "Agent working…");
   setStatus("Agent is working…");
   try {
     const payload = requireAgentTurn(
-      await api("/api/agent/ask", { method: "POST", body: { question, session_id: state.agent.sessionId, turn_id: turnId } }),
+      await api("/api/agent/ask", { method: "POST", body: { question, session_id: state.agent.sessionId, turn_id: turnId, ...(context ? { context } : {}) } }),
       turnId,
     );
     if (request !== state.agent.request || state.agent.cancelled) return;
@@ -1819,6 +2762,7 @@ async function askAgent(question) {
     state.agent.busy = false;
     state.agent.cancelPending = false;
     state.agent.activeTurnId = null;
+    state.agent.turnContext = null;
     appendAgentMessage("agent", error.message, "error");
     setStatus("Agent request failed or acceptance is unknown", "error");
     renderAgentStatus();
@@ -1865,34 +2809,47 @@ async function cancelAgent() {
 
 async function configureAgent() {
   const button = $("#agent-configure");
+  if (button.disabled) return;
   clearTimeout(state.agent.readinessTimer);
   state.agent.readinessGeneration += 1;
+  state.agent.setupSubmitting = true;
   button.disabled = true;
   $("#agent-config-status").textContent = "Starting the owned runtime and probing the configured model…";
   setStatus("Verifying agent provider and project identity…");
   try {
-    const status = await api("/api/agent/config", {
-      method: "POST",
-      body: {
-        provider: "openai",
-        model: "deepseek-v4.1-flash:netra",
-        base_url: "https://ai.sumopod.com/v1",
-        key_path: $("#agent-key-path").value.trim(),
-      },
-    });
-    state.agent = { ...state.agent, ...normalizeAgentStatus(status) };
-    renderAgentStatus();
+    const body = agentConfigPayload();
+    if (!body.provider) throw new Error("Choose an AI provider");
+    if (!body.model) throw new Error("Enter the model name");
+    if (body.provider !== "ollama" && !body.key_path) throw new Error("Enter the path of the API key file");
+    if ($("#agent-preset").value === "custom" && !body.base_url) throw new Error("Enter the endpoint's base URL");
+    const status = await api("/api/agent/config", { method: "POST", body });
+    state.agent = { ...state.agent, ...normalizeAgentStatus(status), formDirty: false, setupError: null };
     if (agentIsReady()) setStatus("Project-bound draft agent ready", "success");
     else if (agentIsConfiguring()) {
       setStatus("Agent startup continues in the background");
       startAgentReadinessWatch();
     } else throw new Error(state.agent.error || "Agent readiness, project identity, or draft-only policy verification failed");
   } catch (error) {
-    state.agent = { ...state.agent, ready: false, healthy: false, error: error.message };
-    renderAgentStatus();
-    setStatus("Agent setup failed", "error");
+    if (error.payload?.error_code === "agent_saved_not_ready") {
+      // Verified and saved, then not ready: the new settings are in force.
+      // Read them back so the form shows them, not the previous provider.
+      let saved = {};
+      try { saved = normalizeAgentStatus(await api("/api/agent/status")); } catch { /* keep the error below */ }
+      state.agent = { ...state.agent, ...saved, formDirty: false, setupError: null, ready: false, state: "failed", error: error.message };
+      setStatus(error.message, "error");
+    } else {
+      // The backend kept or is restoring the previous settings, and may have
+      // stopped their worker while trying the new ones: stop trusting the last
+      // ready status (no asks meanwhile) and re-read the real one.
+      state.agent = { ...state.agent, setupError: error.message, ready: false, state: "configuring", restoreSeen: false };
+      setStatus(`Agent settings not saved: ${error.message}`, "error");
+      state.agent.setupSubmitting = false;
+      renderAgentStatus();
+      startAgentReadinessWatch();
+    }
   } finally {
-    button.disabled = false;
+    state.agent.setupSubmitting = false;
+    renderAgentStatus();
   }
 }
 
@@ -2016,7 +2973,7 @@ async function prepareEditorSnapshot() {
   return { ...prepared, buffer };
 }
 
-async function dryRunEditor() {
+async function dryRunEditor({ closeAfterSave = false } = {}) {
   const flow = state.editorFlow;
   if (!state.selectedFile || !["active", "draft"].includes(flow.kind) || flow.busy || (state.activeJob && !isTerminal(state.activeJob))) return;
   flow.busy = true;
@@ -2030,7 +2987,7 @@ async function dryRunEditor() {
     const job = await startJob("validate-draft", null, { path: prepared.path, content_hash: prepared.contentHash });
     if (!job) { invalidateEditorApproval("failed"); return; }
     state.draftValidationJobId = job.id;
-    state.editorValidation = { jobId: job.id, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, preparedPath: prepared.path, contentHash: prepared.contentHash, buffer: prepared.buffer };
+    state.editorValidation = { closeAfterSave, jobId: job.id, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, preparedPath: prepared.path, contentHash: prepared.contentHash, buffer: prepared.buffer };
     setStatus(`Dry run started for ${fileName(prepared.path)}`);
   } catch (error) {
     invalidateEditorApproval("failed");
@@ -2041,7 +2998,7 @@ async function dryRunEditor() {
   }
 }
 
-async function applyPreparedEditor() {
+async function applyPreparedEditor({ closeAfterSave = false } = {}) {
   const flow = state.editorFlow;
   const approval = flow.approval;
   const bufferAtApply = $("#code-editor").value;
@@ -2050,7 +3007,7 @@ async function applyPreparedEditor() {
     return;
   }
   state.editorFlow = editorFlowTransition(flow, "apply-start");
-  state.pendingDraftApply = { preparedPath: approval.path, contentHash: approval.contentHash, destination: approval.destination, destinationHash: approval.destinationHash, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, bufferAtApply };
+  state.pendingDraftApply = { closeAfterSave, preparedPath: approval.path, contentHash: approval.contentHash, destination: approval.destination, destinationHash: approval.destinationHash, sourcePath: state.selectedFile, groupId: state.editorGroups.owners.yaml || state.editorGroups.activeGroup, bufferAtApply };
   updateEditorActions();
   const job = await startJob("apply-draft", null, { path: approval.path, content_hash: approval.contentHash, destination_hash: approval.destinationHash, confirmed: true }, { snapshotAuthorized: true });
   if (!job) {
@@ -2070,7 +3027,8 @@ async function runEditorFlowAction() {
 function currentTransformContext() {
   const path = state.selectedFile || "";
   const content = $("#code-editor").value;
-  const node = state.graph.nodes.find(item => item.id === state.selectedNode || nodePath(item) === path);
+  const nodes = state.graph.nodes.filter(item => nodePath(item) === path);
+  const node = nodes.find(item => item.id === state.selectedNode) || nodes[0];
   const eligible = /\.ya?ml$/i.test(path) && (node?.kind === "transform" || /^\s*kind\s*:\s*transform\s*$/im.test(content));
   const inputIds = state.graph.edges.filter(edge => edge.target === node?.id).map(edge => edge.source);
   const inputs = inputIds.map(id => state.graph.nodes.find(item => item.id === id)).filter(Boolean).map(item => ({ id: item.id, name: nodeName(item), kind: item.kind }));
@@ -2258,10 +3216,12 @@ async function sendSqlDraftRequest() {
     `Context metadata: ${boundedContext}`,
     `Full current editor buffer (${context.size} bytes):\n---BEGIN YAML---\n${context.content}\n---END YAML---`,
   ].join("\n\n");
-  state.sqlDraftContext = { before: new Set(state.drafts.map(draft => draft.path)), path: context.path, content: context.content };
+  const sqlDraft = { before: new Set(state.drafts.map(draft => draft.path)), path: context.path, content: context.content };
   $("#sql-ai-dialog").close();
   $("#sql-ai-request").value = "";
-  await askAgent(prompt);
+  // Drafting needs Build tools; an external gateway receives the prompt only.
+  const agentContext = state.agent.mode === "external" ? null : { mode: "build", ...(context.node ? { node_id: context.node.id } : {}) };
+  await askAgent(prompt, { sqlDraft, ...(agentContext ? { context: agentContext } : {}) });
 }
 
 function closeMenus() {
@@ -2789,6 +3749,7 @@ function renderEditorGroups() {
   }
   const yamlVisible = Object.values(model.groups).some(group => group.active === "yaml");
   $(".workspace").classList.toggle("has-yaml", yamlVisible);
+  renderAgentComposer();
   requestAnimationFrame(renderEdges);
 }
 
@@ -2808,10 +3769,66 @@ function setMainView(view, groupId = state.editorGroups.activeGroup) {
 }
 
 function closeEditorView(view) {
-  if (view === "yaml" && state.dirty) { setStatus("Save the modified YAML before closing its tab", "error"); $("#code-editor").focus(); return false; }
+  if (view === "yaml" && state.editorFlow.phase === "applying") return false;
+  if (view === "yaml" && state.dirty) {
+    const dialog = $("#editor-close-dialog");
+    if (dialog.open) return false;
+    const name = fileName(state.selectedFile);
+    const action = editorFlowAction(state.editorFlow, true).action;
+    $("#editor-close-detail").textContent = state.editorFlow.kind === "active"
+      ? `Save changes to ${name}? Pipeline changes must pass a dry run before saving.`
+      : `Save changes to ${name}?`;
+    $("#editor-close-save").disabled = !action || Boolean(state.activeJob && !isTerminal(state.activeJob));
+    setMainView("yaml", state.editorGroups.owners.yaml);
+    dialog.returnValue = "";
+    dialog.showModal();
+    return false;
+  }
   const closed = editorClose(state.editorGroups, view, { dirty: state.dirty });
   if (closed) { renderEditorGroups(); activateEditorView(state.editorGroups.groups[state.editorGroups.activeGroup].active); }
   return closed;
+}
+
+async function finishEditorClose() {
+  const choice = $("#editor-close-dialog").returnValue;
+  const editor = $("#code-editor");
+  if (choice === "discard") {
+    nextRequestGeneration(state.editorPrepareGeneration);
+    editor.value = state.originalContent;
+    state.editorHistory = createEditorHistory(editor);
+    resetEditorFlow();
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    closeEditorView("yaml");
+    return;
+  }
+  editor.focus();
+  if (choice !== "save") return;
+  const path = state.selectedFile;
+  const action = editorFlowAction(state.editorFlow, state.dirty).action;
+  if (state.editorFlow.kind === "draft") {
+    const flow = state.editorFlow;
+    flow.busy = true;
+    updateEditorActions();
+    try {
+      if (await prepareEditorSnapshot()) {
+        resetEditorFlow();
+        markDirty();
+      }
+    } catch (error) { showError(error); }
+    finally {
+      flow.busy = false;
+      updateEditorActions();
+    }
+  } else if (action === "dry-run") {
+    await dryRunEditor({ closeAfterSave: true });
+    return;
+  } else if (action === "apply") {
+    await applyPreparedEditor({ closeAfterSave: true });
+    return;
+  } else if (action === "save") {
+    await saveCurrentFile();
+  }
+  if (state.selectedFile === path && !state.dirty) closeEditorView("yaml");
 }
 
 function splitEditorRight() { editorSplit(state.editorGroups); renderEditorGroups(); }
@@ -3072,17 +4089,64 @@ function openRunHistory() {
   setMainView("logs");
 }
 
+function replayEditorEdit(redo) {
+  const editor = $("#code-editor");
+  if (!state.editorHistory || !restoreEditorEdit(state.editorHistory, editor, redo)) return;
+  closeCompletion({ clearCache: true });
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function bindEvents() {
-  $("#code-editor").addEventListener("input", () => { updateLineNumbers(); markDirty(); scheduleDiagnostics(); updateDiagnosticStatus(); });
-  for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, updateDiagnosticStatus);
+  const codeEditor = $("#code-editor");
+  codeEditor.addEventListener("beforeinput", event => {
+    if (!state.editorHistory) return;
+    if (event.inputType === "historyUndo" || event.inputType === "historyRedo") {
+      event.preventDefault();
+      replayEditorEdit(event.inputType === "historyRedo");
+      return;
+    }
+    state.editorHistory.before = editorSnapshot(codeEditor);
+  });
+  codeEditor.addEventListener("input", event => {
+    if (state.editorHistory) recordEditorEdit(state.editorHistory, codeEditor, event);
+    updateLineNumbers(); markDirty(); scheduleDiagnostics();
+    if (event.isComposing) closeCompletion({ clearCache: true });
+    else updateCompletionAfterInput();
+    updateDiagnosticStatus();
+    // The composer shows saved/unsaved state and the agent buffer limit.
+    renderAgentComposer();
+  });
+  for (const type of ["click", "keyup", "select", "focus"]) $("#code-editor").addEventListener(type, event => {
+    updateDiagnosticStatus();
+    if (type === "keyup" && state.completion.open && completionKeyAction(event, true)) return;
+    if (type !== "focus" && (state.completion.open || state.completion.controller) && !updateCompletionFromCache()) closeCompletion({ clearCache: true });
+  });
   $("#code-editor").addEventListener("mousemove", showDiagnosticTooltip);
-  $("#code-editor").addEventListener("mouseleave", () => { $("#diagnostic-tooltip").hidden = true; });
-  $("#code-editor").addEventListener("scroll", event => { $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
-  $("#code-editor").addEventListener("keydown", event => {
+  $("#code-editor").addEventListener("mouseleave", clearEditorHover);
+  $("#code-editor").addEventListener("mousedown", event => definitionClick(event));
+  $("#code-editor").addEventListener("scroll", event => { clearEditorHover(); closeCompletion(); $("#line-numbers").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollTop = event.currentTarget.scrollTop; $("#syntax-layer").scrollLeft = event.currentTarget.scrollLeft; });
+  codeEditor.addEventListener("keydown", event => {
+    const history = editorHistoryKey(event, isMacPlatform(navigator));
+    if (history) {
+      event.preventDefault();
+      replayEditorEdit(history === "redo");
+      return;
+    }
+    if (handleCompletionKey(event)) return;
+    if (event.key === "F12" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); showCaretHover(); return; }
+    const navigation = navigationKey(event, isMacPlatform(navigator));
+    if (navigation) {
+      event.preventDefault(); clearEditorHover();
+      if (navigation === "definition") goToDefinition(offsetToPosition(event.currentTarget.value, event.currentTarget.selectionStart));
+      else goBackFromDefinition();
+      return;
+    }
+    if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) clearEditorHover();
     if (event.key === "Tab") {
       event.preventDefault();
       const editor = event.currentTarget;
       const start = editor.selectionStart, end = editor.selectionEnd;
+      state.editorHistory.before = editorSnapshot(editor);
       editor.setRangeText("  ", start, end, "end");
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     }
@@ -3099,13 +4163,29 @@ function bindEvents() {
   $("#refresh-graph").addEventListener("click", refreshGraph);
   $("#fit-graph").addEventListener("click", fitGraph);
   $("#layout-graph").addEventListener("click", resetGraphLayout);
-  $("#open-selected-editor").addEventListener("click", () => { if (state.selectedFile) setMainView("yaml"); else setStatus("Select a graph node with a YAML file first", "error"); });
+  $("#open-selected-editor").addEventListener("click", async () => {
+    const groupId = state.editorGroups.activeGroup;
+    const node = state.graph.nodes.find(item => item.id === state.selectedNode);
+    if (!node || !nodePath(node)) return setStatus("Select a graph node with a source file first", "error");
+    if (await selectNode(node.id)) setMainView("yaml", groupId);
+  });
   $("#graph-search").addEventListener("input", event => { state.graphQuery = event.target.value; renderGraph(); });
   $("#reset-graph").addEventListener("click", () => { state.graphQuery = ""; $("#graph-search").value = ""; renderGraph(); });
   $("#global-search").addEventListener("input", event => { state.graphQuery = event.target.value; $("#graph-search").value = event.target.value; renderGraph(); });
   $("#agent-toggle").addEventListener("click", () => $("#agent-panel").classList.toggle("open"));
+  $("#agent-mode").addEventListener("change", renderAgentComposer);
+  $("#editor-code-assist").addEventListener("click", openEditorCodeAssist);
+  $("#editor-agent-insert").addEventListener("click", event => { event.preventDefault(); insertAgentSuggestion(); });
+  $("#editor-agent-dialog").addEventListener("close", () => {
+    state.editorAgentReview = null;
+    $("#editor-agent-before").textContent = "";
+    $("#editor-agent-after").textContent = "";
+  });
   $("#agent-cancel").addEventListener("click", cancelAgent);
   $("#agent-configure").addEventListener("click", configureAgent);
+  $("#agent-preset").addEventListener("change", event => applyAgentPreset(event.target.value));
+  for (const id of ["#agent-model", "#agent-base-url", "#agent-key-path"]) $(id).addEventListener("input", () => { state.agent.formDirty = true; });
+  renderAgentProviderFields();
   $("#workspace-menu-trigger").addEventListener("click", event => { event.stopPropagation(); void toggleWorkspaceMenu(); });
   $("#workspace-menu-trigger").addEventListener("keydown", async event => { if (["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); if ($("#workspace-menu").hidden) await toggleWorkspaceMenu(); const items = $$('button:not([disabled])', $("#workspace-menu")); items[event.key === "ArrowUp" ? items.length - 1 : 0]?.focus(); } });
   $("#workspace-menu").addEventListener("keydown", navigateWorkspaceMenu);
@@ -3151,6 +4231,12 @@ function bindEvents() {
   $("#repl-editor").addEventListener("input", () => markReplStale("SQL text changed"));
   const showSettings = () => setMainView("config");
   $("#settings-nav").addEventListener("click", showSettings);
+  $("#menu-view-settings").addEventListener("click", () => { closeMenus(); showSettings(); });
+  $("#agent-open-settings").addEventListener("click", () => {
+    showSettings();
+    $("#agent-key-path").focus();
+  });
+  $("#editor-close-dialog").addEventListener("close", finishEditorClose);
   $("#project-info-button").addEventListener("click", showSettings);
   const setRailActive = button => { for (const item of $$(".rail-button")) item.classList.toggle("active", item === button); };
   $("#files-nav").addEventListener("click", event => { $(".workspace").classList.remove("explorer-collapsed"); setRailActive(event.currentTarget); setMainView("yaml"); });
@@ -3222,9 +4308,7 @@ function bindEvents() {
     const next = Math.max(110, Math.min(main.clientHeight - 150, editor.clientHeight + (event.key === "ArrowDown" ? 16 : -16)));
     main.style.setProperty("--repl-editor-size", `${next}px`); event.currentTarget.setAttribute("aria-valuemax", String(Math.max(110, Math.round(main.clientHeight - 150)))); event.currentTarget.setAttribute("aria-valuenow", String(Math.round(next)));
   });
-  $("#agent-form").addEventListener("submit", event => {
-    event.preventDefault(); const input = $("#agent-input"); const question = input.value.trim(); if (!question) return; input.value = ""; askAgent(question);
-  });
+  $("#agent-form").addEventListener("submit", submitAgentComposer);
   document.addEventListener("keydown", event => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); runEditorFlowAction(); }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "o") { event.preventDefault(); openProjectDialog(); }
@@ -3237,7 +4321,10 @@ function bindEvents() {
       $("#agent-panel").classList.remove("open");
     }
   });
-  document.addEventListener("click", event => { if (!event.target.closest(".menu-group") && !event.target.closest(".split-button") && !event.target.closest(".workspace-switcher")) closeMenus(); });
+  document.addEventListener("click", event => {
+    if (!event.target.closest("#code-editor") && !event.target.closest("#completion-popup")) closeCompletion();
+    if (!event.target.closest(".menu-group") && !event.target.closest(".split-button") && !event.target.closest(".workspace-switcher")) closeMenus();
+  });
   window.addEventListener("beforeunload", guardWorkspaceUnload);
   window.addEventListener("resize", () => requestAnimationFrame(renderEdges));
   if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(renderEdges)).observe($("#graph-canvas"));
@@ -3245,7 +4332,7 @@ function bindEvents() {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary };
+  module.exports = { editorHistoryKey, createEditorHistory, recordEditorEdit, restoreEditorEdit, createEditorGroupState, editorOpen, editorClose, editorSplit, editorMove, editorMoveActive, editorMerge, createEditorFlowState, editorFlowAction, editorFlowTransition, nextRequestGeneration, matchesValidationContext, matchesApplyContext, rebaseEditorAfterApply, rebaseDirtyDraftAfterPrepare, captureDraftContext, diagnosticsResponseCurrent, completionResponseCurrent, completionTrigger, filterCompletionItems, completionCacheUpdate, completionKeyAction, nextDiagnosticsState, diagnosticDecorations, splitDecoratedPieces, diagnosticLineSeverities, diagnosticAt, offsetToPosition, positionToOffset, pointerPosition, diagnosticSummary, nextSymbolState, symbolAt, symbolHoverText, definitionFor, isMacPlatform, navigationKey, isDefinitionClick, backSelection, goToDefinition, resumePendingDefinition, dropPendingDefinition, goBackFromDefinition, definitionClick, normalizeGraph, graphAdvisorySummary, graphStatusText, graphEmptyText };
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

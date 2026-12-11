@@ -19,6 +19,7 @@ from typing import Callable, Optional, Union
 
 import fcntl
 
+from app_paths import INSIDE_BUNDLE, app_bundle_refusal, studio_support_dir
 from remote_workspace import RemoteTarget, probe as probe_remote
 
 SwitchTarget = Union[Path, RemoteTarget]
@@ -34,15 +35,20 @@ def default_config_path() -> Path:
     override = os.environ.get("SEEKNAL_STUDIO_PROJECTS_FILE")
     if override:
         return Path(override).expanduser()
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "Seeknal Studio" / "projects.json"
-    return Path.home() / ".config" / "seeknal-studio" / "projects.json"
+    return studio_support_dir() / "projects.json"
 
 
 def validate_project(value: object) -> Path:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("project path is required")
     candidate = Path(value).expanduser()
+    # Studio writes locks, drafts and outputs into the open project, which
+    # inside an app bundle would break its seal or fail on a read-only image.
+    refusal = app_bundle_refusal(candidate)
+    if refusal == INSIDE_BUNDLE:
+        raise ValueError("project is inside an application bundle; copy it out of the bundle and open the copy")
+    if refusal is not None:
+        raise ValueError(f"project location is refused: {refusal}")
     if candidate.is_symlink() or not candidate.is_dir():
         raise ValueError("project directory does not exist or is unsafe")
     project = candidate.resolve()

@@ -18,14 +18,15 @@ import time
 import uuid
 from typing import Any, Callable
 
-from environment_service import HOST_CONTROL_ENV
+from environment_service import HOST_CONTROL_ENV, default_profile_paths, is_secret_name, profile_references
+from runtime_resolver import selects_python_code
 
 
 MAX_SQL_BYTES = 100_000
 STARTUP_TIMEOUT = 60.0
 QUERY_TIMEOUT = 600.0
 _PROVIDER_SECRET = re.compile(
-    r"(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|MISTRAL|COHERE|TOGETHER|GROQ|SUMOPOD).*?(?:KEY|TOKEN|SECRET)?$",
+    r"(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|MISTRAL|COHERE|TOGETHER|GROQ|OLLAMA|OPENROUTER).*?(?:KEY|TOKEN|SECRET)?$",
     re.IGNORECASE,
 )
 _SECRET_VALUE = re.compile(r"(?i)(password|token|secret|api[_-]?key)=([^\s&;]+)")
@@ -283,19 +284,24 @@ class ReplService:
             supplied = {}
         if not isinstance(supplied, dict):
             raise RuntimeError("REPL environment factory must return a mapping")
+        # Profile-interpolated names (a connection password) stay available.
+        profile_names = profile_references(*default_profile_paths(self.project, self.profile_path))
         for key, value in supplied.items():
             key = str(key)
             if (
                 key.startswith("SEEKNAL_STUDIO_")
                 or key in HOST_CONTROL_ENV
                 or _PROVIDER_SECRET.fullmatch(key)
+                or is_secret_name(key, profile_names)
                 or key in {"SIGNAL_ENV", "SEEKNAL_SIGNAL_ENV"}
-                or key in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}
+                or selects_python_code(key)
             ):
                 continue
             if isinstance(value, str):
                 environment[key] = value
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
         return environment
 
     def execute(self, sql: str) -> dict[str, Any]:

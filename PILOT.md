@@ -9,10 +9,11 @@ customers; the source-only template intentionally contains no target transform.
 
 Provider contract:
 
-- Sumopod OpenAI-compatible API: `https://ai.sumopod.com/v1`
-- Exact model: `deepseek-v4.1-flash:netra`
-- Credential file: `~/sumopod-ai-api-key`, read by the backend only
-- No provider/model fallback is accepted
+- The pilot uses the AI provider configured in Studio (Configuration → Owned
+  local agent); Studio has no built-in provider, so configure one first.
+- The credential file is read by the backend only.
+- The model must pass the tool-call readiness probe; there is no fallback to
+  another provider or model.
 
 ## Open the completed pilot
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -12,27 +13,227 @@ import queue
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import threading
 import tempfile
 import time
+from typing import Any, NotRequired, TypedDict
+from urllib.parse import urlsplit
 import uuid
 
 
-DEFAULT_CONFIG = {
-    "provider": "openai",
-    "model": "deepseek-v4.1-flash:netra",
-    "base_url": "https://ai.sumopod.com/v1",
-    "api_key_file": str(Path("~/sumopod-ai-api-key").expanduser()),
-}
+CONFIG_KEYS = ("provider", "model", "base_url", "api_key_file")
+# Studio ships without an AI provider: until the user saves one, nothing is
+# probed and the agent reports that it is not configured.
+UNCONFIGURED: dict[str, str] = dict.fromkeys(CONFIG_KEYS, "")
+NOT_CONFIGURED_MESSAGE = "No AI provider is configured. Choose one in Configuration → Owned local agent."
+PROVIDERS = ("openai", "anthropic", "google", "ollama")
+OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1"
+MAX_MODEL_LENGTH = 200
+MAX_BASE_URL_LENGTH = 500
+
+
+def _loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_base_url(value: str) -> str:
+    if len(value) > MAX_BASE_URL_LENGTH or not value.isprintable() or any(char.isspace() for char in value):
+        raise ValueError("base URL must be a single printable URL up to 500 characters")
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("base URL must start with http:// or https:// and name a host")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("base URL must not contain credentials, a query, or a fragment")
+    if parts.scheme == "http" and not _loopback_host(parts.hostname):
+        raise ValueError("base URL must use https unless the host is this machine (localhost)")
+    try:
+        parts.port
+    except ValueError as error:
+        raise ValueError("base URL port is invalid") from error
+    return value.rstrip("/")
+
+
+def normalize_agent_config(payload: dict) -> dict[str, str]:
+    """Validate non-secret provider settings; the key file itself is checked separately."""
+    if not isinstance(payload, dict):
+        raise ValueError("agent configuration must be an object")
+    provider = payload.get("provider")
+    if provider not in PROVIDERS:
+        raise ValueError(f"provider must be one of: {', '.join(PROVIDERS)}")
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model is required")
+    model = model.strip()
+    if len(model) > MAX_MODEL_LENGTH or not model.isprintable():
+        raise ValueError("model must be printable text up to 200 characters")
+    base_url = payload.get("base_url") or ""
+    if not isinstance(base_url, str):
+        raise ValueError("base URL must be text")
+    base_url = base_url.strip()
+    if provider == "google" and base_url:
+        raise ValueError("Google Gemini does not take a base URL")
+    if provider == "ollama" and not base_url:
+        base_url = OLLAMA_DEFAULT_BASE_URL
+    if base_url:
+        base_url = _normalize_base_url(base_url)
+    key_file = payload.get("api_key_file") or ""
+    if not isinstance(key_file, str):
+        raise ValueError("API key file must be a path")
+    key_file = key_file.strip()
+    if provider == "ollama":
+        key_file = ""
+    elif not key_file:
+        raise ValueError("API key file is required for this provider")
+    elif "\0" in key_file or len(key_file) > 4096:
+        raise ValueError("API key file path is invalid")
+    return {"provider": provider, "model": model, "base_url": base_url, "api_key_file": key_file}
+
+
+MAX_KEY_FILE_BYTES = 4096
+WORKER_STARTUP_SECONDS = 150
+
+
+def read_key_file(path_value: str) -> tuple[Path, str]:
+    """Read a provider key file after the owner-only file checks.
+
+    The file must hold one short token on one line, so a private key or other
+    secret file (for example ~/.ssh/id_ed25519) is refused. The checks and the
+    read use one descriptor opened without following a final symlink, and at
+    most MAX_KEY_FILE_BYTES + 1 bytes are read. Errors never quote the content.
+    """
+    raw = Path(path_value).expanduser()
+    if raw.is_symlink():
+        raise ValueError("API key file must not be a symlink")
+    path = raw.resolve()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise ValueError("API key file is missing or unsafe") from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("API key file is missing or unsafe")
+        if info.st_mode & 0o077:
+            raise ValueError("API key file permissions must be owner-only (chmod 600)")
+        data = b""
+        while len(data) <= MAX_KEY_FILE_BYTES:
+            chunk = os.read(descriptor, MAX_KEY_FILE_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(descriptor)
+    if len(data) > MAX_KEY_FILE_BYTES:
+        raise ValueError("API key file is larger than 4 KB; it must hold only the key")
+    try:
+        key = data.decode("utf-8").strip()
+    except UnicodeError:
+        raise ValueError("API key file must hold only the key as text") from None
+    if not key:
+        raise ValueError("API key file is empty")
+    if any(char.isspace() for char in key) or not key.isprintable():
+        raise ValueError("API key file must hold only the key, on one line without spaces")
+    return path, key
+
+
+def check_key_file(path_value: str) -> Path:
+    """Return the key file's resolved path after the owner-only file checks."""
+    return read_key_file(path_value)[0]
+
+
+def default_config_path() -> Path:
+    return Path.home() / "Library" / "Application Support" / "Seeknal Studio" / "agent.json"
+
+
+def load_saved_config(config_path: Path) -> tuple[dict[str, str], str | None]:
+    """Return the saved non-secret settings (UNCONFIGURED if none) and any load error."""
+    config = dict(UNCONFIGURED)
+    if not (config_path.exists() or config_path.is_symlink()):
+        return config, None
+    try:
+        if config_path.is_symlink() or not config_path.is_file():
+            raise ValueError("saved agent configuration path is unsafe")
+        if config_path.stat().st_mode & 0o077:
+            raise ValueError("saved agent configuration permissions must be owner-only")
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        # Earlier Studio versions saved exactly these four keys; such a file
+        # (an OpenAI-compatible endpoint with its own base URL) loads unchanged.
+        if not isinstance(loaded, dict) or set(loaded) != set(CONFIG_KEYS):
+            raise ValueError("saved agent configuration schema is invalid")
+        if not all(isinstance(loaded[key], str) for key in CONFIG_KEYS):
+            raise ValueError("saved agent configuration values are invalid")
+        try:
+            return normalize_agent_config(loaded), None
+        except ValueError as error:
+            raise ValueError(f"saved agent configuration is invalid: {error}") from error
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        return config, str(error)
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TURN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _QUESTION_ID = re.compile(r"^[0-9a-f]{32}$")
 _EXPECTED_TOOLS = {
     "read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft",
     "ask_user",
+    "find_pipeline_nodes", "focus_pipeline_node", "propose_editor_edit",
 }
 TURN_ACTIVE_SECONDS = 600
+MAX_EDITOR_CONTEXT_BYTES = 256 * 1024
+MAX_EDITOR_PROPOSAL_BYTES = 300_000
+MAX_AGENT_REQUEST_BYTES = 2_000_000
+
+
+class EditorContext(TypedDict):
+    path: str
+    content: str
+
+
+class AgentContext(TypedDict):
+    mode: str
+    node_id: NotRequired[str]
+    editor: NotRequired[EditorContext]
+
+
+def validate_agent_context(context: object) -> AgentContext | None:
+    if context is None:
+        return None
+    if not isinstance(context, dict) or context.get("mode") not in ("ask", "build", "edit"):
+        raise ValueError("Agent context must specify ask, build, or edit mode")
+    mode = context["mode"]
+    normalized: AgentContext = {"mode": mode}
+    node_id = context.get("node_id")
+    if node_id is not None:
+        if (
+            not isinstance(node_id, str) or not 0 < len(node_id) <= 300
+            or not node_id.isprintable() or any(char in node_id for char in "/\\")
+        ):
+            raise ValueError("Invalid agent node context")
+        normalized["node_id"] = node_id
+    if mode == "edit":
+        editor = context.get("editor")
+        if not isinstance(editor, dict):
+            raise ValueError("Edit mode requires an open pipeline file")
+        path, content = editor.get("path"), editor.get("content")
+        if (
+            not isinstance(path, str) or not path.isprintable() or "\\" in path
+            or not path.startswith(("seeknal/", ".seeknal/drafts/"))
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or Path(path).suffix not in {".yml", ".yaml", ".py"}
+            or not isinstance(content, str) or "\0" in content
+            or len(content.encode()) > MAX_EDITOR_CONTEXT_BYTES
+        ):
+            raise ValueError("Invalid editor context or buffer exceeds the 256 KB limit")
+        normalized["editor"] = {"path": path, "content": content}
+    elif context.get("editor") is not None:
+        raise ValueError("Editor content is accepted only in edit mode")
+    return normalized
 
 
 def _fingerprint(project: Path) -> str:
@@ -44,6 +245,18 @@ def _fingerprint(project: Path) -> str:
         digest.update(path.relative_to(project).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+_DRAFT_PATH = re.compile(r"^\.seeknal/drafts/draft_[A-Za-z_]+_[A-Za-z0-9_]+\.(?:yml|yaml|py)$")
+
+
+def _announced_drafts(turn: dict) -> list[str]:
+    paths = []
+    for event in turn.get("events", []):
+        path = (event.get("data") or {}).get("path") if event.get("type") == "draft_written" else None
+        if isinstance(path, str) and _DRAFT_PATH.fullmatch(path) and path not in paths:
+            paths.append(path)
+    return paths[:16]
 
 
 class AgentRuntime:
@@ -71,9 +284,7 @@ class AgentRuntime:
         self.sdk_version = sdk_version
         self.sdk_module_file = sdk_module_file.resolve() if sdk_module_file else None
         self.execution_lock = execution_lock or threading.Lock()
-        self.config_path = (config_path or (
-            Path.home() / "Library" / "Application Support" / "Seeknal Studio" / "agent.json"
-        )).expanduser()
+        self.config_path = (config_path or default_config_path()).expanduser()
         self._lock = threading.RLock()
         self._startup_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -95,53 +306,14 @@ class AgentRuntime:
         self._last_start_attempt = 0.0
 
     def _load_config(self) -> dict:
-        config = dict(DEFAULT_CONFIG)
-        if self.config_path.exists() or self.config_path.is_symlink():
-            try:
-                if self.config_path.is_symlink() or not self.config_path.is_file():
-                    raise ValueError("saved agent configuration path is unsafe")
-                if self.config_path.stat().st_mode & 0o077:
-                    raise ValueError("saved agent configuration permissions must be owner-only")
-                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if not isinstance(loaded, dict) or set(loaded) != set(DEFAULT_CONFIG):
-                    raise ValueError("saved agent configuration schema is invalid")
-                if not all(isinstance(loaded[key], str) and loaded[key] for key in DEFAULT_CONFIG):
-                    raise ValueError("saved agent configuration values are invalid")
-                if (
-                    loaded["provider"] != DEFAULT_CONFIG["provider"]
-                    or loaded["model"] != DEFAULT_CONFIG["model"]
-                    or loaded["base_url"].rstrip("/") != DEFAULT_CONFIG["base_url"]
-                ):
-                    raise ValueError("saved agent configuration authority is invalid")
-                config.update(loaded)
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-                self._config_load_error = str(error)
-        config["sdk_root"] = str(self.sdk_root)
-        config["expected_seeknal_version"] = "2.14.0"
-        return config
+        config, self._config_load_error = load_saved_config(self.config_path)
+        return self._runtime_config(config)
 
-    def configure(self, payload: dict) -> dict:
-        if not isinstance(payload, dict):
-            raise ValueError("agent configuration must be an object")
-        candidate = dict(self._config)
-        for key in DEFAULT_CONFIG:
-            if key in payload:
-                candidate[key] = payload[key]
-        if candidate["provider"] != "openai":
-            raise ValueError("pilot provider must be openai-compatible")
-        if candidate["model"] != DEFAULT_CONFIG["model"]:
-            raise ValueError(f"pilot model must be {DEFAULT_CONFIG['model']}")
-        if str(candidate["base_url"]).rstrip("/") != DEFAULT_CONFIG["base_url"]:
-            raise ValueError("pilot endpoint must be the verified Sumopod endpoint")
-        key_path = Path(str(candidate["api_key_file"])).expanduser().resolve()
-        if not key_path.is_file() or key_path.is_symlink():
-            raise ValueError("API key file is missing or unsafe")
-        if key_path.stat().st_mode & 0o077:
-            raise ValueError("API key file permissions must be owner-only (chmod 600)")
-        persisted = {key: str(key_path) if key == "api_key_file" else candidate[key] for key in DEFAULT_CONFIG}
+    def _runtime_config(self, settings: dict) -> dict:
+        return {**settings, "sdk_root": str(self.sdk_root), "expected_seeknal_version": "2.14.0"}
+
+    def _persist(self, settings: dict) -> None:
         parent = self.config_path.parent
-        if parent.is_symlink() or self.config_path.is_symlink():
-            raise ValueError("agent configuration path is unsafe")
         parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(prefix=".agent-", dir=parent)
         temporary = Path(temporary_name)
@@ -149,7 +321,7 @@ class AgentRuntime:
             os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 descriptor = -1
-                json.dump(persisted, stream, indent=2)
+                json.dump(settings, stream, indent=2)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.config_path)
@@ -158,32 +330,68 @@ class AgentRuntime:
                 os.close(descriptor)
             temporary.unlink(missing_ok=True)
         os.chmod(self.config_path, 0o600)
+
+    def configure(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("agent configuration must be an object")
+        unknown = set(payload) - set(CONFIG_KEYS)
+        if unknown:
+            raise ValueError(f"unknown agent configuration field: {sorted(unknown)[0]}")
+        # A provider change starts from that provider's own settings, never
+        # from another provider's base URL or key file.
+        if "provider" in payload and payload["provider"] != self._config["provider"]:
+            candidate = {"provider": payload["provider"]}
+        else:
+            candidate = {key: self._config[key] for key in CONFIG_KEYS}
+        candidate.update(payload)
+        persisted = normalize_agent_config(candidate)
+        if persisted["provider"] != "ollama":
+            persisted["api_key_file"] = str(check_key_file(persisted["api_key_file"]))
+        parent = self.config_path.parent
+        if parent.is_symlink() or self.config_path.is_symlink():
+            raise ValueError("agent configuration path is unsafe")
+        # Verify the candidate before saving it: a candidate that fails (a
+        # missing client package, a wrong model) never replaces the settings
+        # that worked. Only a verified candidate is written.
         with self._lock:
-            self._config = {
-                **persisted,
-                "sdk_root": str(self.sdk_root),
-                "expected_seeknal_version": "2.14.0",
-            }
+            previous = self._config
+            previous_load_error = self._config_load_error
+            self._config = self._runtime_config(persisted)
             self._config_load_error = None
             self._error = None
             self._last_start_attempt = 0.0
             self._stop_worker()
+        try:
+            self._start_worker()
+            self._persist(persisted)
+        except Exception as error:
+            with self._lock:
+                self._stop_worker()
+                self._config = previous
+                self._config_load_error = previous_load_error
+                self._error = None
+                self._last_start_attempt = 0.0
+            reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+            raise RuntimeError(f"{reason[-900:]} (the previous agent settings were kept)") from None
         return self.status()
 
     def _child_environment(self) -> dict[str, str]:
         keep = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {key: os.environ[key] for key in keep if key in os.environ}
         environment["PYTHONUNBUFFERED"] = "1"
+        # The worker holds the provider key: no user site-packages, and no
+        # bytecode written next to an app-bundled runtime.
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
         return environment
 
     def _validate_key_file(self) -> None:
-        path = Path(str(self._config.get("api_key_file", ""))).expanduser().resolve()
-        if not path.is_file() or path.is_symlink():
-            raise RuntimeError("configured API key file is missing or unsafe")
-        if path.stat().st_mode & 0o077:
-            raise RuntimeError("API key file permissions must be owner-only (chmod 600)")
-        if not path.read_text(encoding="utf-8").strip():
-            raise RuntimeError("configured API key file is empty")
+        if self._config.get("provider") == "ollama":
+            return
+        try:
+            check_key_file(str(self._config.get("api_key_file", "")))
+        except ValueError as error:
+            raise RuntimeError(f"configured {error}") from error
 
     def _key_file_valid(self) -> bool:
         try:
@@ -192,7 +400,7 @@ class AgentRuntime:
         except (OSError, UnicodeError, RuntimeError):
             return False
 
-    def _start_worker(self, timeout: float = 45) -> None:
+    def _start_worker(self, timeout: float = WORKER_STARTUP_SECONDS) -> None:
         with self._startup_lock:
             try:
                 self._start_worker_serialized(timeout)
@@ -205,6 +413,8 @@ class AgentRuntime:
         with self._lock:
             if self._config_load_error:
                 raise RuntimeError(self._config_load_error)
+            if not self._config.get("provider"):
+                raise RuntimeError(NOT_CONFIGURED_MESSAGE)
             self._validate_key_file()
             if self._process is not None and self._process.poll() is None and self._identity:
                 if self._identity.get("project_fingerprint") == _fingerprint(self.project):
@@ -259,7 +469,10 @@ class AgentRuntime:
             hello = hello_queue.get(timeout=timeout)
         except queue.Empty as error:
             self._stop_worker()
-            raise RuntimeError("agent worker readiness timed out") from error
+            raise RuntimeError(
+                f"the agent worker did not finish its readiness checks within {timeout:.0f} s "
+                "(the model may be too slow to answer the probe)"
+            ) from error
         finally:
             with self._lock:
                 self._pending.pop(hello_key, None)
@@ -392,14 +605,15 @@ class AgentRuntime:
                 identity and identity.get("project_fingerprint") == current_fingerprint
             )
             return {
-                "configured": not self._config_load_error and self._key_file_valid(),
+                "configured": bool(
+                    not self._config_load_error and self._config.get("provider") and self._key_file_valid()
+                ),
                 "ready": bool(project_verified and self._process and self._process.poll() is None),
                 "healthy": bool(self._identity and self._process and self._process.poll() is None),
                 "project_verified": project_verified,
                 "project_path": str(self.project),
                 "project_fingerprint": identity.get("project_fingerprint"),
-                "provider": self._config["provider"],
-                "model": self._config["model"],
+                **self.provider_identity(),
                 "model_verified": bool(identity.get("model_verified")),
                 "tool_calling_verified": bool(identity.get("tool_calling_verified")),
                 "sdk_version": identity.get("sdk_version"),
@@ -410,7 +624,14 @@ class AgentRuntime:
                 **({"error": self._error} if self._error else {}),
             }
 
-    def start(self, question: str, session_id: str, turn_id: str | None = None) -> dict:
+    def provider_identity(self) -> dict[str, str]:
+        """Non-secret provider settings: the key file path, never its content."""
+        with self._lock:
+            return {key: self._config[key] for key in CONFIG_KEYS}
+
+    def start(
+        self, question: str, session_id: str, turn_id: str | None = None, context: AgentContext | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question is required")
         if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
@@ -418,6 +639,7 @@ class AgentRuntime:
         resolved_turn_id = turn_id or uuid.uuid4().hex
         if not isinstance(resolved_turn_id, str) or not _TURN_ID.fullmatch(resolved_turn_id):
             raise ValueError("invalid turn_id")
+        context = validate_agent_context(context)
         key = (session_id, resolved_turn_id)
         with self._lock:
             existing = self._turns.get(key)
@@ -460,7 +682,7 @@ class AgentRuntime:
                 raise RuntimeError("agent worker generation is unavailable")
         threading.Thread(
             target=self._execute_turn,
-            args=(question.strip(), session_id, resolved_turn_id, generation),
+            args=(question.strip(), session_id, resolved_turn_id, generation, context),
             daemon=True,
         ).start()
         created = self.get(session_id, resolved_turn_id)
@@ -469,7 +691,7 @@ class AgentRuntime:
         return created
 
     def _execute_turn(
-        self, question: str, session_id: str, turn_id: str, generation: int,
+        self, question: str, session_id: str, turn_id: str, generation: int, context: AgentContext | None = None,
     ) -> None:
         request_id = uuid.uuid4().hex
         waiter: queue.Queue = queue.Queue(maxsize=1)
@@ -487,6 +709,7 @@ class AgentRuntime:
                     "request_id": request_id,
                     "session_id": session_id,
                     "question": question,
+                    **({"context": context} if context is not None else {}),
                 }, generation=generation)
                 # Time spent waiting for the user to answer ask_user does not
                 # count toward the turn's active-time limit.
@@ -522,10 +745,21 @@ class AgentRuntime:
                         "seq": len(turn["events"]), "type": "answer", "data": {"text": result.get("answer", "")}
                     })
                     turn["answer"] = result.get("answer", "")
+                    for field in ("node_ids", "draft_paths"):
+                        if isinstance(values := result.get(field), list):
+                            turn[field] = [value for value in values[:16] if isinstance(value, str)]
+                    editor = context.get("editor") if context else None
+                    proposal = result.get("editor_proposal")
+                    if editor and isinstance(proposal, dict) and proposal.get("path") == editor["path"]:
+                        content = proposal.get("content")
+                        if isinstance(content, str) and "\0" not in content and len(content.encode()) <= MAX_EDITOR_PROPOSAL_BYTES:
+                            turn["editor_proposal"] = {"path": editor["path"], "content": content}
                     turn["status"] = "succeeded"
                 else:
                     turn["status"] = "failed"
                     turn["error"] = str(response.get("error", "agent turn failed"))[-1000:]
+                    if isinstance(values := response.get("draft_paths"), list):
+                        turn["draft_paths"] = [value for value in values[:16] if isinstance(value, str)]
                     turn["events"].append({
                         "seq": len(turn["events"]), "type": "error", "data": {"message": turn["error"]}
                     })
@@ -536,6 +770,10 @@ class AgentRuntime:
                     turn["status"] = "failed"
                     turn["pending_question"] = None
                     turn["error"] = str(error)[-1000:]
+                    # A timed-out worker cannot report its drafts: use the ones it announced.
+                    written = _announced_drafts(turn)
+                    if written and not turn.get("draft_paths"):
+                        turn["draft_paths"] = written
                     turn["events"].append({
                         "seq": len(turn["events"]), "type": "error", "data": {"message": turn["error"]}
                     })

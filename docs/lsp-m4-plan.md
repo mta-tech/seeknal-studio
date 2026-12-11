@@ -1,6 +1,6 @@
 # Plan: editor intelligence (LSP M4)
 
-Status: approved 2026-10-31, after one independent review round. M4.1 in progress.
+Status: M4.1–M4.4 are implemented and verified for the v1 release scope, including local/native and live SSH acceptance. See `docs/plans/2026-11-12-feat-studio-v1-release-plan.md`. Accessibility testing was deferred by the user on 2026-11-12.
 Builds on M1–M3 (`docs/lsp-diagnostics-plan.md`).
 
 Goal: in a pipeline YAML file, Studio
@@ -103,12 +103,14 @@ It asks again only on a new `.`, a new clause keyword or a new word.
   is also stopped after 10 idle minutes, which `ReplService` does not do, so this is new.
 - Each reply carries the worker's `ru_maxrss`, normalised (bytes on macOS, KB on Linux).
   Past 512 MB the worker is replaced after the current reply.
-- The index is cached in the worker. Each request recomputes the signature (path,
-  mtime_ns, size) from a fresh `os.walk` of `seeknal/` with the same discovery filter as
+- The index is cached in the worker. Each request recomputes the signature (path, device, inode, size,
+  mtime_ns, ctime_ns) from a fresh `os.walk` of `seeknal/` with the same discovery filter as
   `ProjectIndex.__init__` (`studio_lint.py:145-157`), and rebuilds the index when it
   differs, so added and deleted node files are noticed.
 - If the worker cannot start, diagnostics fall back to the per-request process and
   completion replies `unavailable`.
+
+**As built (M4.3 and v1 candidate):** The client retries a request once after an established worker crashes, and uses the per-request diagnostics fallback if a new worker fails at startup. The queue and worker now serve completion-priority requests. Superseded lint replies carry `superseded` and an `unavailable` reason alongside the normal response fields. The worker emits a ready line before requests; only failures before readiness back off for 60 seconds. Readiness uses at most half the request deadline, preserving time for fallback even when startup hangs. Diagnostics use fallback during backoff; completion remains unavailable. Queued requests have a deadline.
 
 **D. Types and origins are per column, and only where known.**
 - Declared: `columns.<name>.dtype`, as written. When a name is declared, the hover shows
@@ -159,9 +161,40 @@ references do not repeat paths:
 ```
 Each symbol is `[startLine, startChar, endLine, endChar, targetIndex]`. An ambiguous or
 unresolved target has `origin` `"ambiguous"` or `"unresolved"`, `candidates`, and no
-`path` or `range`. At most 2,000
+`path` or `range`, except a declared column the last run lacks: it stays `"unresolved"`
+(as its diagnostic, "declared but not in the last run output of …") but has `owner` (the
+declaring node) and the `path` and `range` of its declared key. At most 2,000
 symbols and 500 targets; strings are clipped like diagnostic messages. When capped, a
 `skipped` entry says so.
+
+A target's definition (as built in M4.2) is its `range`: without `path` it is in this
+buffer (CTE and alias declarations, `inputs` entries, CTE / subquery select items); with
+`path` it is in that project file, already in that file's UTF-16 units (a node's `name:`
+value or Python decorator name, a declared column key, an upstream select item). `file`
+stays the node's file for hover. A path too long to send is dropped with its range. A
+target without a definition may carry a short `reason` for the status line:
+```json
+{"kind": "column", "name": "late", "owner": "source.orders", "origin": "last_run",
+ "reason": "known from last run only"}
+{"kind": "column", "name": "customer_id", "origin": "ambiguous",
+ "candidates": ["source.orders", "source.customers"],
+ "reason": "ambiguous: source.orders or source.customers"}
+```
+Other reasons: `selected with * in <node>`, `no exact position in <path>` (e.g. folded
+SQL), `<path> could not be read`, `<node> is not looked up (more than 50 files)` or
+`(lookup budget spent)` (50 ms or 2 MB of upstream reads per lint), each with a
+`definitions` entry in `skipped`. An unknown node whose file the index skipped (matched by
+the file's top-level `kind:` and `name:` lines, or its stem when unnamed) says so,
+e.g. "(seeknal/x.yml was not indexed: nesting deeper than 500 levels)". A declared column the last run lacks still goes to its
+declared key. YAML nested deeper than 500 `[`/`{` levels is never parsed (libyaml is
+quadratic in that depth and crashes the process past about 60,000 levels): the index skips
+such a file like an unreadable one, and as the buffer it gets one `yaml-too-deep` warning.
+Upstream files are composed (not constructed) with the C safe loader when available;
+positions come from `mark.index` over the file as `/api/file` serves it (`\r\n` and a
+lone `\r` become `\n`, a BOM is kept although libyaml's marks skip it), split at `\n`
+only, since YAML also breaks lines at U+0085, U+2028 and U+2029. Only positions are
+cached, per process, least recently used out first, keyed by inode, size, mtime and ctime.
+Buffer diagnostics still use YAML's line marks.
 
 `POST /api/completion` reply:
 ```json
@@ -200,13 +233,15 @@ run; the placeholder only changes the text that is parsed.
     inside SQL.
   - Ctrl+Space opens it anywhere. macOS often binds Ctrl+Space to switching input
     sources, so Cmd/Ctrl+I does the same.
-  - Accepting uses `setRangeText` plus an `input` event, so undo, dirty state and lint
-    scheduling behave as for typing.
+  - Accepting uses the browser's native `insertText` edit transaction so one undo
+    restores the prior word. `setRangeText` plus an `input` event is the fallback
+    on engines without that transaction. Dirty state and lint scheduling follow
+    normal input events. Native-engine undo requires acceptance evidence.
 - **Accessibility**: the textarea keeps its textbox role. It gets `aria-autocomplete="list"`,
   `aria-controls` and `aria-activedescendant` pointing at the selected option; the popup
   is a `role="listbox"` of `role="option"` items. `aria-expanded` is not used, since a
-  textbox does not support it. Whether screen readers announce the popup without
-  `role="combobox"` is checked with VoiceOver in M4.4.
+  textbox does not support it. VoiceOver announcement testing is deferred by the
+  user's 2026-11-12 scope update; no spoken-announcement acceptance is claimed.
 - Everything stays advisory. A 404 from an older remote Studio hides the feature until the
   workspace reloads, as diagnostics already do.
 

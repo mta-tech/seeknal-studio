@@ -84,7 +84,7 @@ const showError = error => setStatus(error.message, 'error');
 let reloaded = 0;
 const loadEnvironment = async () => {{ reloaded += 1; }};
 const renderEnvironment = () => {{ throw new Error('must not render on failure'); }};
-const busy = "Another Studio is running 'run' in this project (fitra on legion, pid 1234, since 10:42). Try again when it finishes.";
+const busy = "Another Studio is running 'run' in this project (user on devbox, pid 1234, since 10:42). Try again when it finishes.";
 const api = async () => {{ const error = new Error(busy); error.status = 409; error.payload = {{error: busy, error_code: 'project_busy'}}; throw error; }};
 {save_environment}
 saveEnvironment({{ preventDefault() {{}} }}).then(() => {{

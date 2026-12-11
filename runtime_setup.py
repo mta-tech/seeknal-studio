@@ -22,6 +22,20 @@ from runtime_resolver import (
 
 VENV = RUNTIME_DIR / "venv"
 LOCK = ROOT / "requirements-runtime.lock.txt"
+# Studio's children run with PYTHONDONTWRITEBYTECODE=1, so bytecode must be
+# written at install time; otherwise every graph request cold-compiles Seeknal.
+# A few vendored files never compile (templates, other Python versions).
+MAX_UNCOMPILED_FRACTION = 0.02
+_BYTECODE_SCRIPT = r"""
+import importlib.util, json, sys
+from pathlib import Path
+total = missing = 0
+for source in Path(sys.argv[1]).rglob("*.py"):
+    total += 1
+    if not Path(importlib.util.cache_from_source(str(source))).is_file():
+        missing += 1
+print(json.dumps({"modules": total, "missing": missing}))
+"""
 
 
 def _uv() -> Path:
@@ -43,7 +57,39 @@ def _run(command: list[str], *, env: dict[str, str]) -> None:
     subprocess.run(command, check=True, cwd=ROOT, env=env)
 
 
-def ensure_runtime(source_python: Path) -> dict[str, str]:
+def bytecode_status(python: Path, site_packages: Path) -> dict[str, object]:
+    """Report whether the runtime's installed modules have bytecode for *python*."""
+    completed = subprocess.run(
+        [str(python), "-I", "-B", "-c", _BYTECODE_SCRIPT, str(site_packages)],
+        check=True, capture_output=True, text=True, timeout=120,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    )
+    counts = json.loads(completed.stdout)
+    compiled = counts["modules"] > 0 and counts["missing"] <= counts["modules"] * MAX_UNCOMPILED_FRACTION
+    return {
+        "bytecode_compiled": compiled,
+        "modules_without_bytecode": counts["missing"],
+        "modules": counts["modules"],
+    }
+
+
+def _report(runtime) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "python": str(runtime.python), "seeknal": str(runtime.seeknal),
+        "sdk_root": str(runtime.sdk_root), "module_file": str(runtime.module_file),
+        "version": runtime.version, "dist_version": runtime.dist_version,
+        "provenance": runtime.provenance,
+    }
+    payload.update(bytecode_status(runtime.python, runtime.sdk_root.parent))
+    if not payload["bytecode_compiled"]:
+        payload["warning"] = (
+            "installed modules lack bytecode, so the first graph request can time out; "
+            "rerun python3 runtime_setup.py --python \"$(uv python find 3.11)\""
+        )
+    return payload
+
+
+def ensure_runtime(source_python: Path) -> dict[str, object]:
     if not source_python.is_absolute() or not source_python.is_file():
         raise RuntimeError(f"source Python must be an existing absolute path: {source_python}")
     uv = _uv()
@@ -63,7 +109,7 @@ def ensure_runtime(source_python: Path) -> dict[str, str]:
     _run(
         [
             str(uv), "pip", "sync", "--python", str(managed_python),
-            "--require-hashes", str(LOCK),
+            "--require-hashes", "--compile-bytecode", str(LOCK),
         ],
         env=env,
     )
@@ -75,16 +121,7 @@ def ensure_runtime(source_python: Path) -> dict[str, str]:
         "provenance": "managed-pypi",
     }
     DEFAULT_CONFIG.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    runtime = resolve_runtime(environ={})
-    return {
-        "python": str(runtime.python),
-        "seeknal": str(runtime.seeknal),
-        "sdk_root": str(runtime.sdk_root),
-        "module_file": str(runtime.module_file),
-        "version": runtime.version,
-        "dist_version": runtime.dist_version,
-        "provenance": runtime.provenance,
-    }
+    return _report(resolve_runtime(environ={}))
 
 
 def main() -> int:
@@ -93,17 +130,11 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     if args.check:
-        runtime = resolve_runtime(environ={})
-        payload = {
-            "python": str(runtime.python), "seeknal": str(runtime.seeknal),
-            "sdk_root": str(runtime.sdk_root), "module_file": str(runtime.module_file),
-            "version": runtime.version, "dist_version": runtime.dist_version,
-            "provenance": runtime.provenance,
-        }
+        payload = _report(resolve_runtime(environ={}))
     else:
         payload = ensure_runtime(args.python.absolute())
     print(json.dumps(payload, indent=2))
-    return 0
+    return 0 if payload["bytecode_compiled"] else 1
 
 
 if __name__ == "__main__":

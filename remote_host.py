@@ -23,21 +23,22 @@ import time
 import urllib.error
 import urllib.request
 
+from runtime_resolver import find_uv
+
 
 HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "seeknal-studio"
 LOCK = HERE / "requirements-runtime.lock.txt"
 SEEKNAL_VERSION = "2.14.0"
+# Written to .complete once the runtime is synced and compiled. A runtime whose
+# marker predates bytecode compilation (just the version) is synced again.
+COMPLETE_MARKER = f"{SEEKNAL_VERSION}\nbytecode=compiled\n"
 PYTHON_VERSION = "3.11"
 TOKEN_HEADER = "X-Seeknal-Studio-Token"
 
 
 def _uv() -> str | None:
-    for candidate in (os.environ.get("UV"), str(Path.home() / ".local" / "bin" / "uv"),
-                      shutil.which("uv"), str(Path.home() / ".cargo" / "bin" / "uv")):
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+    return find_uv()
 
 
 def _seeknal_version(python: Path) -> str | None:
@@ -58,7 +59,9 @@ def ensure_runtime() -> int:
     python = root / "venv" / "bin" / "python"
     with open(root / ".lock", "w") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        if not ((root / ".complete").is_file() and _seeknal_version(python) == SEEKNAL_VERSION):
+        marker = root / ".complete"
+        current = marker.is_file() and marker.read_text(errors="replace") == COMPLETE_MARKER
+        if not (current and _seeknal_version(python) == SEEKNAL_VERSION):
             uv = _uv()
             if uv is None:
                 print("uv is required on the SSH host to build the Seeknal runtime "
@@ -71,12 +74,15 @@ def ensure_runtime() -> int:
             if not python.is_file():
                 subprocess.run([uv, "venv", "--python", PYTHON_VERSION, str(root / "venv")],
                                check=True, env=env, stdout=sys.stderr)
+            # Backends run with PYTHONDONTWRITEBYTECODE=1: compile now, or every
+            # graph request cold-compiles Seeknal and can time out.
             subprocess.run([uv, "pip", "sync", "--python", str(python), "--require-hashes",
-                            str(root / "requirements.lock.txt")], check=True, env=env, stdout=sys.stderr)
+                            "--compile-bytecode", str(root / "requirements.lock.txt")],
+                           check=True, env=env, stdout=sys.stderr)
             if _seeknal_version(python) != SEEKNAL_VERSION:
                 print(f"remote runtime does not provide Seeknal {SEEKNAL_VERSION}", file=sys.stderr)
                 return 4
-            (root / ".complete").write_text(SEEKNAL_VERSION + "\n")
+            (root / ".complete").write_text(COMPLETE_MARKER)
     # Keep the lexical venv path: resolving the symlink would leave the venv.
     print(json.dumps({"python": str(python), "seeknal_version": SEEKNAL_VERSION}))
     return 0
@@ -183,11 +189,23 @@ def serve(project: str, runtime_python: str) -> int:
     port_file = logs / f".port-{stamp}"
     env = {key: value for key, value in os.environ.items()
            if key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}}
+    uv = _uv()
+    if uv is not None:
+        # Non-interactive SSH often omits ~/.local/bin. Python pipeline jobs
+        # need the same uv bootstrap already discovered, without changing the
+        # priority of the user's existing PATH entries.
+        uv_directory = str(Path(uv).parent)
+        path = env.get("PATH", "/usr/bin:/bin")
+        if uv_directory not in path.split(os.pathsep):
+            env["PATH"] = path + os.pathsep + uv_directory
     env.update({
         "SEEKNAL_STUDIO_PORT": "0",
         "SEEKNAL_STUDIO_PORT_FILE": str(port_file),
         "SEEKNAL_STUDIO_PROJECT": project,
         "SEEKNAL_RUNTIME_PYTHON": runtime_python,
+        # The SDK injects this environment's site-packages into uv runners;
+        # their Python ABI must match instead of falling back to the SSH host.
+        "UV_PYTHON": runtime_python,
         "SEEKNAL_STUDIO_ACCESS_TOKEN": token,
         "PYTHONUNBUFFERED": "1",
     })

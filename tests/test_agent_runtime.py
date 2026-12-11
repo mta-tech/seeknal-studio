@@ -16,11 +16,16 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from agent_runtime import AgentRuntime, DEFAULT_CONFIG
+from agent_runtime import AgentRuntime
 from agent_worker import SAFE_TOOL_NAMES, _safe_drafts_root, write_draft
 from runtime_resolver import resolve_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
+# A generic OpenAI-compatible endpoint, as a previously saved custom config.
+EXAMPLE_CONFIG = {
+    "provider": "openai", "model": "example-model",
+    "base_url": "https://llm.example.com/v1", "api_key_file": "~/.config/seeknal-studio/custom-api-key",
+}
 RUNTIME = resolve_runtime()
 
 
@@ -42,10 +47,23 @@ if config.get('identity_mismatch'):
 proof=hmac.new(token.encode(),f"{nonce}\n{project}\n{fingerprint}".encode(),hashlib.sha256).hexdigest()
 if config.get('fail_init'):
  print(json.dumps({'type':'fatal','error':'provider readiness failed'}),flush=True); raise SystemExit(1)
-print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':'openai','model':'deepseek-v4.1-flash:netra','model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user']}}),flush=True)
+tools = ['read_pipeline','search_pipelines','search_project_files','draft_node','write_draft','ask_user',
+         'find_pipeline_nodes','focus_pipeline_node','propose_editor_edit']
+print(json.dumps({'type':'hello','nonce':nonce,'project_path':project,'project_fingerprint':fingerprint,'proof':proof,'provider':config['provider'],'model':config.get('hello_model',config['model']),'model_verified':True,'tool_calling_verified':True,'capabilities':{'draft_only':True,'tools':tools}}),flush=True)
 for line in sys.stdin:
  request=json.loads(line)
  if request['operation']=='ask':
+  if request['question'] in ('edit buffer', 'wrong editor'):
+   context=request['context']
+   assert context['mode']=='edit' and context['editor']['content']=='# unsaved marker'
+   path=context['editor']['path'] if request['question']=='edit buffer' else 'seeknal/wrong.yml'
+   result={'answer':'suggestion ready','node_ids':[context['node_id']],
+           'editor_proposal':{'path':path,'content':'# proposed'}}
+   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':True,'result':result}),flush=True)
+   continue
+  if request['question']=='fail after draft':
+   print(json.dumps({'type':'response','request_id':request['request_id'],'ok':False,'error':'tool_calls_limit exceeded','draft_paths':['.seeknal/drafts/draft_transform_partial.yml',7]}),flush=True)
+   continue
   if request['question']=='block':
    if config.get('descendant_pid_file'):
     child=subprocess.Popen([sys.executable,'-c','import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)'])
@@ -88,7 +106,7 @@ class AgentRuntimeTests(unittest.TestCase):
             self.project, Path(sys.executable), self.worker,
             signal_root=self.root, config_path=self.config,
         )
-        self.runtime._config.update({**DEFAULT_CONFIG, "api_key_file": str(self.key), "signal_root": str(self.root)})
+        self.runtime._config.update({**EXAMPLE_CONFIG, "api_key_file": str(self.key), "signal_root": str(self.root)})
 
     def _reload_runtime(self) -> None:
         self.runtime.close()
@@ -116,6 +134,30 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(1, len([event for event in turn["events"] if event["type"] == "tool_call"]))
         second = self.runtime.ask("another draft", "pilot-1", timeout=5)
         self.assertEqual(1, len([event for event in second["events"] if event["type"] == "tool_call"]))
+
+    def test_editor_turn_returns_only_proposal_bound_to_requested_path(self):
+        path = "seeknal/transforms/example.yml"
+        context = {
+            "mode": "edit", "node_id": "transform.example",
+            "editor": {"path": path, "content": "# unsaved marker"},
+        }
+        for index, question in enumerate(("edit buffer", "wrong editor")):
+            with self.subTest(question=question):
+                turn_id = f"edit-{index}"
+                started = self.runtime.start(question, "editor", turn_id=turn_id, context=context)
+                self.assertNotIn("context", started)
+                deadline = time.monotonic() + 5
+                turn = self.runtime.get("editor", turn_id)
+                while turn["status"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    turn = self.runtime.get("editor", turn_id)
+                self.assertEqual("succeeded", turn["status"])
+                self.assertEqual(["transform.example"], turn["node_ids"])
+                self.assertNotIn("# unsaved marker", json.dumps(turn))
+                if index == 0:
+                    self.assertEqual({"path": path, "content": "# proposed"}, turn["editor_proposal"])
+                else:
+                    self.assertNotIn("editor_proposal", turn)
 
     def test_turn_id_retry_is_idempotent_and_exactly_recoverable(self):
         first = self.runtime.start("make a draft", "stable-session", turn_id="turn-retry-1")
@@ -150,6 +192,12 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertIsNone(failed["answer"])
         self.assertNotEqual(first["answer"], failed["answer"])
         self.assertEqual("turn-failed", self.runtime.get("stable-session")["turn_id"])
+
+    def test_failed_turn_keeps_drafts_written_before_the_failure(self):
+        turn = self.runtime.ask("fail after draft", "partial", timeout=5, turn_id="turn-partial")
+        self.assertEqual("failed", turn["status"])
+        self.assertIn("tool_calls_limit", turn["error"])
+        self.assertEqual([".seeknal/drafts/draft_transform_partial.yml"], turn["draft_paths"])
 
     def test_turn_id_validation(self):
         with self.assertRaisesRegex(ValueError, "invalid turn_id"):
@@ -302,12 +350,26 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(1, self.runtime._generation)
         self.assertEqual(results[0]["identity_nonce"], results[1]["identity_nonce"])
 
-    def test_config_requires_exact_provider_model_and_private_key(self):
-        with self.assertRaisesRegex(ValueError, "model must"):
-            self.runtime.configure({"model": "fallback-model"})
+    def test_config_validates_provider_settings_and_private_key(self):
+        with self.assertRaisesRegex(ValueError, "provider must be one of"):
+            self.runtime.configure({"provider": "mistral"})
+        with self.assertRaisesRegex(ValueError, "model is required"):
+            self.runtime.configure({"model": " "})
+        with self.assertRaisesRegex(ValueError, "unknown agent configuration field"):
+            self.runtime.configure({"api_key": "inline-secret"})
         os.chmod(self.key, 0o644)
         with self.assertRaisesRegex(ValueError, "owner-only"):
-            self.runtime.configure({"api_key_file": str(self.key)})
+            self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
+
+    def test_worker_identity_must_match_the_configured_model(self):
+        configured = self.runtime.configure({"model": "gpt-4o-mini", "api_key_file": str(self.key)})
+        self.assertTrue(configured["ready"], configured)
+        self.assertEqual(("openai", "gpt-4o-mini"), (configured["provider"], configured["model"]))
+        self.runtime.close()
+        self.runtime._config["hello_model"] = EXAMPLE_CONFIG["model"]
+        mismatched = self.runtime.status()
+        self.assertFalse(mismatched["ready"])
+        self.assertIn("identity verification failed", mismatched["error"])
 
     def test_config_rejects_symlink_without_touching_destination(self):
         outside = self.root / "outside-config"
@@ -325,12 +387,12 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertFalse(status["configured"])
         self.assertFalse(status["ready"])
         self.assertIn("Expecting property name", status["error"])
-        recovered = self.runtime.configure({"api_key_file": str(self.key)})
+        recovered = self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
         self.assertTrue(recovered["configured"])
         self.assertTrue(recovered["ready"])
 
     def test_unsafe_saved_config_mode_fails_closed(self):
-        self.config.write_text(json.dumps({**DEFAULT_CONFIG, "api_key_file": str(self.key)}))
+        self.config.write_text(json.dumps({**EXAMPLE_CONFIG, "api_key_file": str(self.key)}))
         os.chmod(self.config, 0o644)
         self._reload_runtime()
         status = self.runtime.status()
@@ -340,7 +402,7 @@ class AgentRuntimeTests(unittest.TestCase):
 
     def test_unknown_saved_config_schema_fails_closed(self):
         self.config.write_text(json.dumps({
-            **DEFAULT_CONFIG, "api_key_file": str(self.key), "unexpected": "unsafe",
+            **EXAMPLE_CONFIG, "api_key_file": str(self.key), "unexpected": "unsafe",
         }))
         os.chmod(self.config, 0o600)
         self._reload_runtime()
@@ -525,11 +587,41 @@ class AgentRuntimeTests(unittest.TestCase):
 
     def test_tool_contract_is_draft_only(self):
         self.assertEqual(
-            {"read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft", "ask_user"},
+            {"read_pipeline", "search_pipelines", "search_project_files", "draft_node", "write_draft", "ask_user",
+             "find_pipeline_nodes", "focus_pipeline_node", "propose_editor_edit"},
             set(SAFE_TOOL_NAMES),
         )
         forbidden = {"apply_draft", "run_pipeline", "execute_python", "execute_uv_script", "write_project_file"}
         self.assertFalse(forbidden.intersection(SAFE_TOOL_NAMES))
+
+    def test_context_tools_are_limited_to_the_requested_mode(self):
+        _ensure_runtime_imports()
+        from agent_worker import _safe_toolset
+
+        read = set(SAFE_TOOL_NAMES) - {"draft_node", "write_draft", "propose_editor_edit"}
+        self.assertEqual(read, set(_safe_toolset("ask").tools))
+        self.assertEqual(read | {"draft_node", "write_draft"}, set(_safe_toolset("build").tools))
+        self.assertEqual(read | {"propose_editor_edit"}, set(_safe_toolset("edit").tools))
+
+    def test_lookup_finds_output_columns_and_links_only_existing_nodes(self):
+        _ensure_runtime_imports()
+        import agent_worker
+
+        project = (ROOT / "demo").resolve()
+        turn = agent_worker.TurnActions(project, {"mode": "ask"})
+        with mock.patch.object(agent_worker, "_turn_actions", turn):
+            table = json.loads(agent_worker.find_pipeline_nodes("source.orders"))["matches"]
+            self.assertEqual(["source.orders"], [match["id"] for match in table])
+            self.assertIn({"name": "customer_id", "origin": "declared"}, table[0]["columns"])
+            column = json.loads(agent_worker.find_pipeline_nodes("customer_ltv.lifetime_value"))["matches"]
+            self.assertEqual(["transform.customer_ltv"], [match["id"] for match in column])
+            self.assertEqual([{"name": "lifetime_value", "origin": "inferred"}], column[0]["columns"])
+            self.assertIn("Unknown", agent_worker.focus_pipeline_node("transform.fabricated"))
+            agent_worker.focus_pipeline_node("transform.customer_ltv")
+            agent_worker.focus_pipeline_node("transform.customer_ltv")
+            self.assertEqual(["transform.customer_ltv"], turn.node_ids)
+            self.assertIn("require edit mode", agent_worker.propose_editor_edit("replacement"))
+            self.assertIsNone(turn.editor_proposal)
 
     def test_real_seeknal_agent_effective_schema_is_exact_allowlist(self):
         script = """
@@ -538,8 +630,14 @@ import json
 from pathlib import Path
 from agent_worker import verify_effective_tools
 project=Path(__import__('sys').argv[1])
-config={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
-print(json.dumps(verify_effective_tools(project,config,'test-only-key')))
+base={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
+providers=[{'provider':'openai','model':'example-model','base_url':'https://llm.example.com/v1'},
+           {'provider':'google','model':'gemini-2.5-flash','base_url':''},
+           {'provider':'anthropic','model':'claude-sonnet-4-6','base_url':''},
+           {'provider':'ollama','model':'llama3.1','base_url':'http://localhost:11434/v1'}]
+surfaces=[verify_effective_tools(project,{**base,**provider},'' if provider['provider']=='ollama' else 'test-only-key') for provider in providers]
+assert all(surface==surfaces[0] for surface in surfaces), surfaces
+print(json.dumps(surfaces[0]))
 """
         environment = {
             key: os.environ[key]
@@ -548,7 +646,7 @@ print(json.dumps(verify_effective_tools(project,config,'test-only-key')))
         }
         result = subprocess.run(
             [str(RUNTIME.python), "-c", script, str(self.project), str(RUNTIME.sdk_root), RUNTIME.dist_version],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=45,
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(0, result.returncode, result.stderr[-1000:])
         self.assertEqual(sorted(SAFE_TOOL_NAMES), json.loads(result.stdout.strip().splitlines()[-1]))

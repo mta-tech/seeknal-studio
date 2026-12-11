@@ -17,6 +17,7 @@ import signal
 import threading
 from urllib.parse import urlparse
 
+from agent_runtime import MAX_AGENT_REQUEST_BYTES
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_service import ProjectService
 from remote_workspace import TOKEN_HEADER, RemoteTarget, unix_request
@@ -103,7 +104,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as error:
             raise ValueError("invalid content length") from error
-        if length < 0 or length > MAX_BODY:
+        limit = MAX_AGENT_REQUEST_BYTES if self.path == "/api/agent/ask" else MAX_BODY
+        if length < 0 or length > limit:
             raise ValueError("request too large")
         return self.rfile.read(length)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import stat
 import subprocess
@@ -18,10 +19,14 @@ import re
 import tempfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer  # noqa: F401 - route tests serve Handler with it
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+import agent_runtime
+from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
+from app_paths import inside_app_bundle
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
 from project_service import ProjectService
@@ -31,11 +36,18 @@ from environment_service import (
     EnvironmentService,
 )
 from repl_service import ReplService
-from agent_worker import _safe_drafts_root
-from runtime_resolver import RuntimeResolutionError, resolve_runtime
+from agent_worker import _safe_drafts_root, redact_secrets
+from engine_bridge import GRAPH_TIMEOUT_SECONDS
+from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 
 ROOT = Path(__file__).resolve().parent
+# Inside an app bundle the launcher always names a project outside it; the
+# bundled demo is a read-only template and is never opened in place.
+if inside_app_bundle(ROOT) and not os.environ.get("SEEKNAL_STUDIO_PROJECT"):
+    raise SystemExit("An app-bundled Studio service needs SEEKNAL_STUDIO_PROJECT; start Studio through the app")
 PROJECT = Path(os.environ.get("SEEKNAL_STUDIO_PROJECT", ROOT / "demo")).resolve()
+if inside_app_bundle(PROJECT):
+    raise SystemExit(f"Refusing to open a project inside an application bundle: {PROJECT}")
 try:
     RUNTIME = resolve_runtime()
     RUNTIME_ERROR = None
@@ -76,15 +88,19 @@ DRAFT_DEPS_LIMIT = 1_000
 DRAFT_OPTIONS_LOCK = threading.Lock()
 DRAFT_OPTIONS_CACHE: dict | None = None
 WORK_ACCEPTANCE_LOCK = threading.RLock()
-# One lint at a time; a request that cannot start within DIAGNOSTICS_WAIT
-# seconds reports "unavailable" instead of queueing behind others.
-DIAGNOSTICS_LOCK = threading.Lock()
-DIAGNOSTICS_WAIT = 1.0
 DIAGNOSTICS_TIMEOUT = 5
+DIAGNOSTICS_WAIT = 1
+DIAGNOSTICS_IDLE_TIMEOUT = 10 * 60
+DIAGNOSTICS_RSS_LIMIT = 512 * 1024 * 1024
+DIAGNOSTICS_STARTUP_BACKOFF = 60
 
 
 class EditorConflictError(RuntimeError):
     """The editor's base content no longer matches the project file."""
+
+
+class WorkerStartupError(OSError):
+    """The lint worker exited before reporting that it was ready."""
 
 
 def file_hash(path: Path) -> str:
@@ -346,7 +362,13 @@ def project_fingerprint() -> str:
     paths.extend((PROJECT / "seeknal").glob("**/*"))
     paths.extend((PROJECT / "data").glob("**/*"))
     for path in sorted(path for path in paths if path.is_file() and not path.is_symlink()):
-        digest.update(path.relative_to(PROJECT).as_posix().encode())
+        relative = path.relative_to(PROJECT)
+        if (
+            relative.parts[0] == "seeknal" and "__pycache__" in relative.parts[:-1]
+            and path.suffix in {".pyc", ".pyo"}
+        ):
+            continue
+        digest.update(relative.as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -376,10 +398,10 @@ STUDIO_STATE = PROJECT / "target" / "studio_state.json"
 PROJECT_LOCK = ProjectLock(PROJECT)
 
 
-def save_successful_fingerprint(value: str) -> None:
+def save_successful_fingerprint(value: str | None, node_fingerprints: dict[str, str] | None = None) -> None:
     STUDIO_STATE.parent.mkdir(parents=True, exist_ok=True)
     temporary = STUDIO_STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"project_fingerprint": value}))
+    temporary.write_text(json.dumps({"project_fingerprint": value, "node_fingerprints": node_fingerprints or {}}))
     os.replace(temporary, STUDIO_STATE)
 
 
@@ -403,10 +425,31 @@ def safe_file(relative: object) -> Path | None:
 
 
 def clean_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
-        environment.pop(name, None)
+    environment = {
+        name: value for name, value in os.environ.items() if not selects_python_code(name)
+    }
     environment["PYTHONUNBUFFERED"] = "1"
+    if RUNTIME is not None and RUNTIME.kind == "bundled" and RUNTIME.tools_dir is not None:
+        # The app's own uv and seeknal shim come first; the user's uv config
+        # is left alone, but uv may never download another interpreter or be
+        # steered into installing into the bundled one.
+        environment["UV_PYTHON"] = str(PYTHON)
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
+        for name in ("UV_SYSTEM_PYTHON", "UV_BREAK_SYSTEM_PACKAGES"):
+            environment.pop(name, None)
+        tools = str(RUNTIME.tools_dir)
+        path = [entry for entry in environment.get("PATH", "/usr/bin:/bin").split(os.pathsep) if entry != tools]
+        environment["PATH"] = os.pathsep.join([tools, *path])
+    elif RUNTIME is not None:
+        environment["UV_PYTHON"] = str(PYTHON)
+        uv = find_uv(environment, RUNTIME)
+        if uv is not None:
+            directory = str(Path(uv).parent)
+            path = environment.get("PATH", "/usr/bin:/bin")
+            if directory not in path.split(os.pathsep):
+                environment["PATH"] = path + os.pathsep + directory
     return environment
 
 
@@ -418,7 +461,7 @@ def bridge(action: str, *arguments: str) -> dict:
             env=clean_environment(),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=GRAPH_TIMEOUT_SECONDS if action == "graph" else 20,
             shell=False,
         )
     except subprocess.TimeoutExpired as error:
@@ -588,39 +631,545 @@ def editor_diagnostics(data: dict) -> dict:
     response = {
         "path": relative, "version": version,
         "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-        "index_rev": None, "diagnostics": [], "skipped": [],
+        "index_rev": None, "diagnostics": [], "skipped": [], "targets": [], "symbols": [],
     }
-    if not DIAGNOSTICS_LOCK.acquire(timeout=DIAGNOSTICS_WAIT):
-        return {**response, "unavailable": "another lint is still running", "elapsed_ms": 0}
-    try:
-        result = subprocess.run(
-            [str(PYTHON), str(BRIDGE), "diagnostics", str(PROJECT)],
-            cwd=PROJECT,
-            env=clean_environment(),
-            input=json.dumps({"path": relative, "content": content}),
-            capture_output=True,
-            text=True,
-            timeout=DIAGNOSTICS_TIMEOUT,
-            shell=False,
+    LINT.configure(python=PYTHON, bridge=BRIDGE, timeout=DIAGNOSTICS_TIMEOUT)
+    value = LINT.diagnostics(relative, content, version=version)
+    if not isinstance(value, dict):
+        value = {"unavailable": "lint failed: no output"}
+    if value.get("superseded"):
+        response["superseded"] = True
+        response["unavailable"] = value.get(
+            "unavailable", "superseded by a newer lint of this file",
         )
-        value = json.loads(result.stdout) if result.returncode == 0 else None
-        if isinstance(value, dict) and isinstance(value.get("diagnostics"), list):
-            response.update(
-                diagnostics=value["diagnostics"],
-                skipped=value.get("skipped") if isinstance(value.get("skipped"), list) else [],
-                index_rev=value.get("index_rev"),
-            )
-        else:
-            detail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
-            response["unavailable"] = f"lint failed: {detail[0][:200]}"
-    except subprocess.TimeoutExpired:
-        response["unavailable"] = f"lint timed out after {DIAGNOSTICS_TIMEOUT} s"
-    except (OSError, ValueError) as error:
-        response["unavailable"] = f"lint failed: {str(error)[:200]}"
-    finally:
-        DIAGNOSTICS_LOCK.release()
+    elif isinstance(value.get("diagnostics"), list):
+        response.update(
+            diagnostics=value["diagnostics"],
+            skipped=value.get("skipped") if isinstance(value.get("skipped"), list) else [],
+            index_rev=value.get("index_rev"),
+            targets=value.get("targets") if isinstance(value.get("targets"), list) else [],
+            symbols=value.get("symbols") if isinstance(value.get("symbols"), list) else [],
+        )
+    else:
+        response["unavailable"] = value.get("unavailable", "lint failed: no output")
     response["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     return response
+
+
+def editor_completion(data: dict[str, object]) -> dict[str, object]:
+    """Complete the exact editor buffer without acquiring an execution lock."""
+    relative, content, version = data.get("path"), data.get("content"), data.get("version")
+    target = safe_file(relative)
+    if target is None or not isinstance(content, str) or target.suffix not in {".yml", ".yaml", ".py"}:
+        raise ValueError("a Seeknal project file is required")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError("version must be an integer")
+    if len(content.encode("utf-8")) > MAX_BODY:
+        raise ValueError("editor content exceeds 300 KB")
+    position = data.get("position")
+    if not isinstance(position, dict) or any(
+        not isinstance(position.get(key), int) or isinstance(position.get(key), bool)
+        or position[key] < 0 for key in ("line", "character")
+    ):
+        raise ValueError("position must contain nonnegative integer line and character")
+    lines = content.split("\n")
+    line, character = position["line"], position["character"]
+    if line >= len(lines) or character > len(lines[line].encode("utf-16-le")) // 2:
+        raise ValueError("position is outside the editor buffer")
+    try:
+        lines[line].encode("utf-16-le")[:character * 2].decode("utf-16-le")
+    except UnicodeDecodeError as error:
+        raise ValueError("position splits a UTF-16 character") from error
+    started = time.monotonic()
+    response = {
+        "path": relative, "version": version,
+        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "context": None, "isIncomplete": False, "replace": {"start": position, "end": position},
+        "items": [],
+    }
+    LINT.configure(python=PYTHON, bridge=BRIDGE, timeout=DIAGNOSTICS_TIMEOUT)
+    value = LINT.request("completion", {"path": relative, "content": content, "position": position}, version=version)
+    if isinstance(value, dict) and isinstance(value.get("items"), list):
+        response.update({key: value[key] for key in ("context", "isIncomplete", "replace", "items") if key in value})
+    else:
+        response["unavailable"] = value.get("unavailable", "completion failed: no output") if isinstance(value, dict) else "completion failed: no output"
+    response["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    return response
+
+
+class LintClient:
+    """Serialize requests to one lazy, project-scoped lint worker."""
+
+    def __init__(
+        self, project: Path, python: Path = PYTHON, bridge: Path = BRIDGE,
+        environment=clean_environment, *, timeout: float = DIAGNOSTICS_TIMEOUT,
+        idle_timeout: float = DIAGNOSTICS_IDLE_TIMEOUT,
+        rss_limit: int = DIAGNOSTICS_RSS_LIMIT,
+        queue_timeout: float = DIAGNOSTICS_WAIT + DIAGNOSTICS_TIMEOUT,
+        startup_backoff: float = DIAGNOSTICS_STARTUP_BACKOFF,
+    ) -> None:
+        self.project = project.resolve()
+        self.python = Path(python)
+        self.bridge = Path(bridge)
+        self.environment = environment
+        self.timeout = timeout
+        self.idle_timeout = idle_timeout
+        self.rss_limit = rss_limit
+        self.queue_timeout = queue_timeout
+        self.startup_backoff = startup_backoff
+        self._condition = threading.Condition()
+        self._queue: list[dict] = []
+        self._process: subprocess.Popen[str] | None = None
+        self._retired_pids: set[int] = set()
+        self._stderr: dict[int, str] = {}
+        self._stderr_done: dict[int, threading.Event] = {}
+        self._intentional_kills: set[int] = set()
+        self._startup_retry_at = 0.0
+        self._closed = False
+        self._dispatcher = self._new_dispatcher()
+
+    def _new_dispatcher(self) -> threading.Thread:
+        dispatcher = threading.Thread(
+            target=self._dispatch, name="seeknal-lint-dispatch", daemon=True,
+        )
+        dispatcher.start()
+        return dispatcher
+
+    @property
+    def worker_pid(self) -> int | None:
+        with self._condition:
+            process = self._process
+            if process is not None and process.poll() is None:
+                return process.pid
+            return next(iter(self._retired_pids), None)
+
+    @property
+    def process(self) -> subprocess.Popen[str] | None:
+        with self._condition:
+            return self._process
+
+    def diagnostics(self, path: str, content: str, *, version: int = 0) -> dict:
+        return self.request("diagnostics", {"path": path, "content": content}, version=version)
+
+    def configure(self, *, python: Path, bridge: Path, timeout: float) -> None:
+        with self._condition:
+            python_path, bridge_path = Path(python), Path(bridge)
+            if python_path != self.python or bridge_path != self.bridge:
+                self.python, self.bridge = python_path, bridge_path
+                self._startup_retry_at = 0.0
+                self._signal_worker_locked()
+            self.timeout = timeout
+
+    def request(self, action: str, payload: dict, *, version: int = 0) -> dict:
+        if not version and isinstance(payload.get("version"), int):
+            version = payload["version"]
+        completed = threading.Event()
+        with self._condition:
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if not self._dispatcher.is_alive():
+                self._dispatcher = self._new_dispatcher()
+            request = {
+                "id": uuid.uuid4().hex, "action": action, "payload": payload,
+                "path": payload.get("path"), "version": version,
+                "completed": completed, "result": None,
+                "deadline": time.monotonic() + self.queue_timeout,
+            }
+            if action in {"diagnostics", "lint"}:
+                if any(
+                    pending["action"] in {"diagnostics", "lint"}
+                    and pending["path"] == request["path"]
+                    and pending["version"] > request["version"]
+                    for pending in self._queue
+                ):
+                    return self._superseded()
+                kept = []
+                for pending in self._queue:
+                    if (
+                        pending["action"] in {"diagnostics", "lint"}
+                        and pending["path"] == request["path"]
+                        and pending["version"] < request["version"]
+                    ):
+                        pending["result"] = self._superseded()
+                        pending["completed"].set()
+                    else:
+                        kept.append(pending)
+                self._queue = kept
+            self._queue.append(request)
+            self._condition.notify()
+        if not completed.wait(self.queue_timeout + self.timeout):
+            with self._condition:
+                if request in self._queue:
+                    self._queue.remove(request)
+                if request["result"] is None:
+                    request["result"] = {"unavailable": "lint request wait timed out"}
+            return request["result"]
+        return request["result"] or {"unavailable": "lint failed: no output"}
+
+    @staticmethod
+    def _superseded() -> dict:
+        return {
+            "superseded": True,
+            "unavailable": "superseded by a newer lint of this file",
+        }
+
+    def _next_request(self) -> dict | None:
+        with self._condition:
+            while not self._closed and not self._queue:
+                self._condition.wait(self.idle_timeout)
+                if not self._queue:
+                    self._retire_worker_locked(graceful=True)
+            if self._closed:
+                return None
+            now = time.monotonic()
+            active = []
+            for pending in self._queue:
+                if pending["deadline"] <= now:
+                    pending["result"] = {"unavailable": "lint request expired in queue"}
+                    pending["completed"].set()
+                else:
+                    active.append(pending)
+            self._queue = active
+            if not self._queue:
+                return {}
+            index = next(
+                (index for index, item in enumerate(self._queue) if item["action"] == "completion"), 0,
+            )
+            return self._queue.pop(index)
+
+    def _dispatch(self) -> None:
+        try:
+            while True:
+                request = None
+                try:
+                    request = self._next_request()
+                    if request is None:
+                        return
+                    if not request:
+                        continue
+                    request["result"] = self._exchange(request)
+                except subprocess.TimeoutExpired:
+                    self._retire_worker(graceful=False)
+                    result = {"unavailable": f"lint timed out after {self.timeout:g} s"}
+                    if request:
+                        request["result"] = result
+                    else:
+                        self._fail_queued(result)
+                except Exception as error:
+                    self._retire_worker(graceful=False)
+                    result = {"unavailable": f"lint failed: {str(error)[:200]}"}
+                    if request:
+                        request["result"] = result
+                    else:
+                        self._fail_queued(result)
+                finally:
+                    if request:
+                        request["completed"].set()
+        finally:
+            self._retire_worker(graceful=False)
+
+    def _fail_queued(self, result: dict) -> None:
+        with self._condition:
+            for pending in self._queue:
+                pending["result"] = dict(result)
+                pending["completed"].set()
+            self._queue.clear()
+
+    def _start_worker(self, deadline: float) -> tuple[subprocess.Popen[str], bool]:
+        with self._condition:
+            if self._closed:
+                raise OSError("lint worker is closed")
+            if self._process is not None and self._process.poll() is None:
+                try:
+                    os.kill(self._process.pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    return self._process, False
+            self._retire_worker_locked(graceful=False)
+            try:
+                self._process = subprocess.Popen(
+                    [str(self.python), str(self.bridge), "lint-worker", str(self.project)],
+                    cwd=self.project, env=self.environment(), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                    shell=False, close_fds=True, start_new_session=False,
+                )
+            except OSError as error:
+                raise WorkerStartupError(str(error)) from error
+            process = self._process
+            assert process.stderr is not None
+            done = self._stderr_done[process.pid] = threading.Event()
+            self._stderr[process.pid] = ""
+            threading.Thread(
+                target=self._drain_stderr, args=(process, done),
+                name="seeknal-lint-stderr", daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._reap_worker, args=(process,),
+                name="seeknal-lint-reaper", daemon=True,
+            ).start()
+        try:
+            # Reserve half the original request budget for diagnostics fallback.
+            # An established worker still gets the full exchange deadline.
+            line = self._read_reply(process, min(deadline, time.monotonic() + self.timeout / 2))
+            ready = json.loads(line) if line else None
+            if not isinstance(ready, dict) or ready.get("ready") is not True:
+                raise OSError(self._worker_error(process))
+        except subprocess.TimeoutExpired as error:
+            intentional = self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if intentional or self._closed:
+                raise OSError("lint worker was stopped by the client") from error
+            raise WorkerStartupError("lint worker readiness timed out") from error
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            intentional = self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if intentional or self._closed:
+                raise OSError("lint worker was stopped by the client") from error
+            raise WorkerStartupError(str(error)) from error
+        return process, True
+
+    def _drain_stderr(self, process: subprocess.Popen[str], done: threading.Event) -> None:
+        assert process.stderr is not None
+        try:
+            for line in process.stderr:
+                with self._condition:
+                    if process.pid in self._stderr:
+                        self._stderr[process.pid] = line.strip()[-200:]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                process.stderr.close()
+            except (OSError, ValueError):
+                pass
+            done.set()
+
+    def _reap_worker(self, process: subprocess.Popen[str]) -> None:
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finally:
+            with self._condition:
+                self._retired_pids.discard(process.pid)
+
+    def _exchange(self, request: dict) -> dict:
+        deadline = time.monotonic() + self.timeout
+        if time.monotonic() < self._startup_retry_at:
+            if request["action"] == "diagnostics":
+                return self._fallback(request["payload"], deadline)
+            return {"unavailable": "lint worker startup is backing off"}
+        for attempt in range(2):
+            result = self._exchange_once(request, deadline=deadline, retry=attempt == 0)
+            if result is not None:
+                return result
+        if request["action"] == "diagnostics":
+            return self._fallback(request["payload"], deadline)
+        return {"unavailable": "completion worker is unavailable"}
+
+    def _exchange_once(self, request: dict, *, deadline: float, retry: bool) -> dict | None:
+        try:
+            process, started = self._start_worker(deadline)
+        except WorkerStartupError as error:
+            self._startup_failed()
+            if request["action"] == "diagnostics":
+                return self._fallback_with_error(request["payload"], str(error), deadline)
+            raise
+        except OSError as error:
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if request["action"] == "diagnostics":
+                return self._fallback(request["payload"], deadline)
+            raise error
+        assert process.stdin is not None and process.stdout is not None
+        message = {"id": request["id"], "action": request["action"], **request["payload"]}
+        try:
+            self._write_request(process, message, deadline)
+            line = self._read_reply(process, deadline)
+            if not line:
+                raise OSError(self._worker_error(process))
+            value = json.loads(line)
+            if not isinstance(value, dict) or value.get("id") != request["id"]:
+                raise ValueError("lint worker returned a mismatched reply")
+        except (BrokenPipeError, OSError, ValueError, json.JSONDecodeError) as error:
+            worker_error = self._worker_error(process)
+            self._was_intentionally_killed(process.pid)
+            self._retire_worker(graceful=False)
+            if self._closed:
+                return {"unavailable": "lint worker is closed"}
+            if not started and retry:
+                return None
+            if request["action"] == "diagnostics":
+                return self._fallback_with_error(request["payload"], worker_error, deadline)
+            raise OSError(str(error)) from error
+        self._startup_retry_at = 0.0
+        rss = value.get("rss_bytes")
+        if isinstance(rss, int) and rss > self.rss_limit:
+            self._retire_worker(graceful=True)
+        if isinstance(value.get("error"), str):
+            return {"unavailable": f"lint failed: {value['error'][:200]}"}
+        return value
+
+    def _startup_failed(self) -> None:
+        self._startup_retry_at = time.monotonic() + self.startup_backoff
+
+    @staticmethod
+    def _wait_fd(descriptor: int, event: int, timeout: float) -> bool:
+        with selectors.DefaultSelector() as selector:
+            selector.register(descriptor, event)
+            return bool(selector.select(timeout))
+
+    @classmethod
+    def _write_request(cls, process: subprocess.Popen[str], message: dict, deadline: float) -> None:
+        assert process.stdin is not None
+        descriptor = process.stdin.fileno()
+        content = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+        offset = 0
+        os.set_blocking(descriptor, False)
+        while offset < len(content):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("lint-worker", 0)
+            if not cls._wait_fd(descriptor, selectors.EVENT_WRITE, remaining):
+                raise subprocess.TimeoutExpired("lint-worker", remaining)
+            try:
+                offset += os.write(descriptor, content[offset:])
+            except BlockingIOError:
+                continue
+
+    @classmethod
+    def _read_reply(cls, process: subprocess.Popen[str], deadline: float) -> str:
+        assert process.stdout is not None
+        descriptor = process.stdout.fileno()
+        os.set_blocking(descriptor, False)
+        content = bytearray()
+        while b"\n" not in content:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("lint-worker", 0)
+            if not cls._wait_fd(descriptor, selectors.EVENT_READ, remaining):
+                raise subprocess.TimeoutExpired("lint-worker", remaining)
+            try:
+                chunk = os.read(descriptor, 64 * 1024)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            content.extend(chunk)
+        return bytes(content).decode()
+
+    def _worker_error(self, process: subprocess.Popen[str]) -> str:
+        done = self._stderr_done.get(process.pid)
+        if done is not None:
+            done.wait(0.1)
+        detail = self._stderr.get(process.pid)
+        suffix = f": {detail}" if detail else ""
+        try:
+            status = process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            status = process.poll()
+        state = f"exited with status {status}" if status is not None else "exited"
+        return f"lint worker {state}{suffix}"
+
+    def _fallback(self, payload: dict, deadline: float | None = None) -> dict:
+        timeout = self.timeout
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired("diagnostics", self.timeout)
+        try:
+            result = subprocess.run(
+                [str(self.python), str(self.bridge), "diagnostics", str(self.project)],
+                cwd=self.project, env=self.environment(), input=json.dumps(payload),
+                capture_output=True, text=True, timeout=timeout, shell=False, close_fds=True,
+            )
+        except subprocess.TimeoutExpired:
+            return {"unavailable": f"lint timed out after {self.timeout:g} s"}
+        if result.returncode == 0:
+            try:
+                value = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                value = None
+            if isinstance(value, dict):
+                return value
+        detail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        return {"unavailable": f"lint failed: {detail[0][:200]}"}
+
+    def _fallback_with_error(
+        self, payload: dict, worker_error: str, deadline: float | None = None,
+    ) -> dict:
+        result = self._fallback(payload, deadline)
+        if "unavailable" in result:
+            result["unavailable"] = f"lint failed: {worker_error}; {result['unavailable']}"[:500]
+        return result
+
+    def _retire_worker(self, *, graceful: bool) -> None:
+        with self._condition:
+            self._retire_worker_locked(graceful=graceful)
+
+    def _retire_worker_locked(self, *, graceful: bool) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        if graceful and process.stdin is not None:
+            try:
+                process.stdin.close()
+            except Exception:
+                pass
+        try:
+            running = process.poll() is None
+        except Exception:
+            running = True
+        if running:
+            self._retired_pids.add(process.pid)
+            try:
+                process.kill()
+            except Exception:
+                pass
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        self._stderr.pop(process.pid, None)
+        self._stderr_done.pop(process.pid, None)
+        self._intentional_kills.discard(process.pid)
+
+    def _signal_worker_locked(self) -> None:
+        process = self._process
+        if process is None:
+            return
+        try:
+            running = process.poll() is None
+        except Exception:
+            running = True
+        if running:
+            self._intentional_kills.add(process.pid)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def _was_intentionally_killed(self, pid: int) -> bool:
+        with self._condition:
+            if pid not in self._intentional_kills:
+                return False
+            self._intentional_kills.discard(pid)
+            return True
+
+    def close(self) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            for request in self._queue:
+                request["result"] = {"unavailable": "lint worker is closed"}
+                request["completed"].set()
+            self._queue.clear()
+            self._condition.notify_all()
+            self._signal_worker_locked()
 
 
 class JobStore:
@@ -631,13 +1180,28 @@ class JobStore:
         self.processes: dict[str, subprocess.Popen] = {}
         self.validated_drafts: set[tuple[str, str]] = set()
         self.last_successful_fingerprint: str | None = None
+        self.node_fingerprints: dict[str, str] = {}
         if STUDIO_STATE.is_file() and not STUDIO_STATE.is_symlink():
             try:
-                saved = json.loads(STUDIO_STATE.read_text()).get("project_fingerprint")
-                if saved == freshness_fingerprint():
-                    self.last_successful_fingerprint = saved
+                saved = json.loads(STUDIO_STATE.read_text())
+                if not isinstance(saved, dict):
+                    saved = {}
+                current = freshness_fingerprint()
+                if saved.get("project_fingerprint") == current:
+                    self.last_successful_fingerprint = current
+                nodes = saved.get("node_fingerprints")
+                if isinstance(nodes, dict):
+                    self.node_fingerprints = {node: value for node, value in nodes.items()
+                                              if isinstance(node, str) and value == current}
             except (json.JSONDecodeError, OSError):
                 pass
+
+    def is_fresh(self, node: str | None = None, fingerprint: str | None = None) -> bool:
+        current = fingerprint or freshness_fingerprint()
+        with self.lock:
+            return self.last_successful_fingerprint == current or (
+                node is not None and self.node_fingerprints.get(node) == current
+            )
 
     def create(
         self, action: str, node: str | None = None, *, path: str | None = None,
@@ -700,6 +1264,7 @@ class JobStore:
                 was_validated = (path, content_hash) in self.validated_drafts
                 if action == "run":
                     self.last_successful_fingerprint = None
+                    self.node_fingerprints.clear()
             start_fingerprint = project_fingerprint()
             if action == "run":
                 STUDIO_STATE.unlink(missing_ok=True)
@@ -763,6 +1328,7 @@ class JobStore:
             else:
                 command = [str(SEEKNAL), *COMMANDS[action]]
             if action == "run" and node:
+                command = [argument for argument in command if argument != "--full"]
                 command.extend(["--nodes", node])
             process: subprocess.Popen[str] | None = None
             try:
@@ -902,8 +1468,19 @@ class JobStore:
                         successful = freshness_fingerprint(end_fingerprint)
                         save_successful_fingerprint(successful)
                         self.last_successful_fingerprint = successful
+                        self.node_fingerprints.clear()
+                    elif (
+                        action == "run" and isinstance(node, str) and effective_returncode == 0
+                        and start_fingerprint == end_fingerprint and not cancelled
+                    ):
+                        # Only this selected output is proven current. Upstream
+                        # reruns can invalidate downstream values without source edits.
+                        successful = freshness_fingerprint(end_fingerprint)
+                        self.node_fingerprints = {node: successful}
+                        save_successful_fingerprint(None, self.node_fingerprints)
                     elif action == "run":
                         self.last_successful_fingerprint = None
+                        self.node_fingerprints.clear()
                     if action == "validate-draft" and effective_returncode == 0 and not cancelled:
                         if current_draft is not None and current_draft["content_hash"] == content_hash:
                             self.validated_drafts.add((path, content_hash))
@@ -988,6 +1565,7 @@ class JobStore:
                 job["finished_at"] = time.time()
                 if job["action"] == "run":
                     self.last_successful_fingerprint = None
+                    self.node_fingerprints.clear()
                     STUDIO_STATE.unlink(missing_ok=True)
                 process = self.processes.get(job_id)
             result = dict(job)
@@ -1015,24 +1593,33 @@ class JobStore:
             self.cancel(job_id)
 
 
+LINT = LintClient(PROJECT)
 JOBS = JobStore()
 
 
-DEFAULT_AGENT_CONFIG = {
-    "provider": "openai",
-    "model": "deepseek-v4.1-flash:netra",
-    "base_url": "https://ai.sumopod.com/v1",
-    "api_key_file": "~/sumopod-ai-api-key",
-}
+
+
+AGENT_VERIFYING_MESSAGE = (
+    "Verifying provider and project identity; a slow or local model can take up to "
+    f"{agent_runtime.WORKER_STARTUP_SECONDS // 60} minutes"
+)
+
+
+AGENT_RESTORING_MESSAGE = "Restoring the previous agent settings"
+
+
+class AgentSettingsSavedNotReady(RuntimeError):
+    """The new settings passed verification and were saved; readiness then lapsed."""
 
 
 def safe_agent_error(error: Exception) -> str:
     """Keep agent diagnostics useful without reflecting credentials."""
-    message = str(error).replace("\n", " ").strip()[-1000:]
-    message = re.sub(
-        r"(?i)(api[_ -]?key|authorization|bearer)(\s*[:=]\s*)\S+",
-        r"\1\2[redacted]", message,
-    )
+    message = str(error).replace("\n", " ").strip()
+    if len(message) > 1000:
+        # Keep the opening (it says what happened, e.g. "settings were saved")
+        # and the end (the underlying cause); drop the middle.
+        message = f"{message[:300]} … {message[-690:]}"
+    message = redact_secrets(message, "[redacted]")
     message = re.sub(
         r"([?&](?:api_?key|token|access_token)=)[^&\s]+",
         r"\1[redacted]", message, flags=re.I,
@@ -1063,13 +1650,44 @@ class AgentService:
         self.start_lock = threading.Lock()
         self.status_lock = threading.Lock()
         self.active_calls = 0
+        self.restoring = False
+        identity = self._provider_identity()
         self.cached_status = {
             "mode": self.mode, "configured": False, "healthy": False,
             "ready": False, "project_verified": False,
-            "provider": DEFAULT_AGENT_CONFIG["provider"],
-            "model": DEFAULT_AGENT_CONFIG["model"],
-            "state": "not_started",
+            **identity,
+            **(self._not_configured() if self._unconfigured() else {"state": "not_started"}),
         }
+
+    def _unconfigured(self) -> bool:
+        """No provider saved (as opposed to a saved file that failed to load)."""
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None:
+            identity = getattr(runtime, "provider_identity", None)
+            if not callable(identity):
+                return False
+            return not identity().get("provider") and not getattr(runtime, "_config_load_error", None)
+        settings, error = agent_runtime.load_saved_config(agent_runtime.default_config_path())
+        return not settings.get("provider") and error is None
+
+    @staticmethod
+    def _not_configured() -> dict[str, str]:
+        return {"state": "not_configured", "message": agent_runtime.NOT_CONFIGURED_MESSAGE}
+
+    def _provider_identity(self, runtime=None) -> dict[str, str]:
+        """Every non-secret setting (provider, model, base URL, key-file path).
+
+        Before a runtime exists this reads the saved settings, so a status that
+        reports a failure still describes the configuration in force and the
+        settings form never falls back to another provider's endpoint.
+        """
+        runtime = runtime or getattr(self, "runtime", None)
+        identity = getattr(runtime, "provider_identity", None)
+        if callable(identity):
+            configured = identity()
+        else:
+            configured, _error = agent_runtime.load_saved_config(agent_runtime.default_config_path())
+        return {key: str(configured.get(key, "")) for key in agent_runtime.CONFIG_KEYS}
 
     def _cache_status(self, status: dict) -> dict:
         sanitized = {"mode": self.mode, **status}
@@ -1091,26 +1709,35 @@ class AgentService:
             execution_lock=JOBS.execution_lock,
         )
 
-    def start_default(self) -> dict:
+    def start_default(self, message: str = AGENT_VERIFYING_MESSAGE) -> dict:
         if self.mode == "external":
             return self.status()
         with self.start_lock:
+            identity = self._provider_identity()
+            if self._unconfigured():
+                # No provider chosen yet: start nothing and probe nobody.
+                self.start_error = agent_runtime.NOT_CONFIGURED_MESSAGE
+                self._cache_status({
+                    "configured": False, "healthy": False, "ready": False,
+                    "project_verified": False, **identity, **self._not_configured(),
+                })
+                return self.status()
             try:
+                if self.runtime is None:
+                    # AgentRuntime loads its private persisted configuration and
+                    # reports an unconfigured provider itself. Do not rewrite
+                    # persisted settings on every app launch.
+                    self.runtime = self._create_runtime()
+                identity = self._provider_identity()
                 self._cache_status({
                     "configured": True,
                     "healthy": False,
                     "ready": False,
                     "project_verified": False,
-                    "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"],
+                    **identity,
                     "state": "configuring",
-                    "message": "Verifying provider and project identity",
+                    "message": message,
                 })
-                if self.runtime is None:
-                    # AgentRuntime loads its private persisted configuration and
-                    # falls back to the same built-in pilot defaults itself.
-                    # Do not rewrite persisted settings on every app launch.
-                    self.runtime = self._create_runtime()
                 status = self.runtime.status()
                 if not status.get("ready") or not status.get("project_verified"):
                     raise RuntimeError(status.get("error") or "Owned agent readiness failed")
@@ -1123,8 +1750,7 @@ class AgentService:
                 self.runtime = None
                 self._cache_status({
                     "configured": False, "healthy": False, "ready": False,
-                    "project_verified": False, "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"], "state": "failed",
+                    "project_verified": False, **identity, "state": "failed",
                     "error": self.start_error,
                 })
         return self.status()
@@ -1162,6 +1788,10 @@ class AgentService:
                 raise RuntimeError("Owned agent returned an invalid status")
             with self.status_lock:
                 previous_state = self.cached_status.get("state")
+                previous_message = self.cached_status.get("message")
+            if not live.get("provider") and self._unconfigured():
+                live.update(self._not_configured())
+                return self._cache_status(live)
             if live.get("ready"):
                 live.update(state="ready")
                 live.pop("message", None)
@@ -1185,7 +1815,8 @@ class AgentService:
             elif previous_state == "configuring" and not live.get("error"):
                 live.update(
                     state="configuring",
-                    message="Verifying provider and project identity",
+                    # Keep "Restoring the previous agent settings" while restoring.
+                    message=previous_message or AGENT_VERIFYING_MESSAGE,
                 )
             else:
                 live.update(state="failed" if live.get("error") else "not_ready")
@@ -1208,30 +1839,63 @@ class AgentService:
             runtime = self.runtime
             try:
                 result = runtime.configure(runtime_payload)
-                if not result.get("ready") or not result.get("project_verified"):
-                    raise RuntimeError(
-                        result.get("error") or "Owned agent configuration did not verify readiness"
-                    )
-                self.start_error = None
-                return self._cache_status({**result, "state": "ready"})
-            except Exception as error:
-                self.start_error = safe_agent_error(error)
-                runtime.close()
-                if self.runtime is runtime:
-                    self.runtime = None
+            except ValueError:
+                # Rejected input (a mistyped key path, an empty model): the
+                # worker was never touched, so the running agent stays as it is.
+                raise
+            except Exception:
+                # The candidate failed verification. The runtime has put the
+                # previous settings back; restart their worker in the
+                # background so they really stay in force.
                 self._cache_status({
-                    "configured": False, "healthy": False, "ready": False,
-                    "project_verified": False, "provider": DEFAULT_AGENT_CONFIG["provider"],
-                    "model": DEFAULT_AGENT_CONFIG["model"], "state": "failed",
+                    "configured": True, "healthy": False, "ready": False,
+                    "project_verified": False, **self._provider_identity(runtime),
+                    "state": "configuring",
+                    "message": AGENT_RESTORING_MESSAGE,
+                })
+                with self.status_lock:
+                    self.restoring = True
+                threading.Thread(target=self._restore, name="seeknal-agent-restore", daemon=True).start()
+                raise
+            if not result.get("ready") or not result.get("project_verified"):
+                # runtime.configure saved the settings only after verifying
+                # them; say so rather than claim they were not saved.
+                self.start_error = safe_agent_error(RuntimeError(
+                    result.get("error") or "Owned agent configuration did not verify readiness"
+                ))
+                self._cache_status({
+                    **result, "ready": False, "state": "failed",
                     "error": self.start_error,
                 })
-                raise
+                raise AgentSettingsSavedNotReady(
+                    f"The new agent settings were saved, but the agent is not ready: {self.start_error}"
+                )
+            self.start_error = None
+            return self._cache_status({**result, "state": "ready"})
 
-    def start(self, question: str, session_id: str, turn_id: str) -> dict:
+    def _restore(self) -> None:
+        try:
+            self.start_default(AGENT_RESTORING_MESSAGE)
+        finally:
+            with self.status_lock:
+                self.restoring = False
+
+    def hold(self) -> None:
+        """Count a call as agent work before it leaves the acceptance lock."""
+        with self.status_lock:
+            self.active_calls += 1
+
+    def release(self) -> None:
+        with self.status_lock:
+            self.active_calls -= 1
+
+    def start(self, question: str, session_id: str, turn_id: str, context: AgentContext | None = None) -> dict[str, Any]:
         with self.status_lock:
             self.active_calls += 1
         try:
             if self.mode == "external":
+                if context is not None:
+                    raise ValueError("Pipeline context requires the owned Studio agent")
                 response = gateway_request(
                     "/ask", {
                         "question": question, "session_id": session_id,
@@ -1248,7 +1912,7 @@ class AgentService:
             status = self.status()
             if not status.get("ready") or not status.get("project_verified"):
                 raise RuntimeError(status.get("error") or "Owned agent readiness check failed")
-            response = self.runtime.start(question, session_id, turn_id=turn_id)
+            response = self.runtime.start(question, session_id, turn_id=turn_id, **({"context": context} if context else {}))
             if response.get("turn_id") != turn_id:
                 raise RuntimeError("Owned agent returned a mismatched turn_id")
             return response
@@ -1258,7 +1922,8 @@ class AgentService:
 
     def busy(self) -> bool:
         with self.status_lock:
-            if self.active_calls:
+            # A background restore after a failed setup counts as agent work.
+            if self.active_calls or self.restoring:
                 return True
         runtime = self.runtime
         if runtime is None:
@@ -1333,7 +1998,7 @@ def active_work() -> list[str]:
     if JOBS.busy():
         active.append("pipeline job")
     if AGENT.busy():
-        active.append("agent turn")
+        active.append("agent settings restore" if getattr(AGENT, "restoring", False) else "agent turn")
     if REPL.status().get("state") == "starting":
         active.append("REPL startup")
     with REPL_QUERY_LOCK:
@@ -1354,6 +2019,7 @@ def environment_runtime() -> dict[str, object]:
     return {
         "seeknal_version": seeknal_version(),
         "python": str(PYTHON),
+        "runtime_kind": RUNTIME.kind if RUNTIME else None,
         "repl_state": repl.get("state"),
     }
 
@@ -1397,7 +2063,7 @@ def gateway_request(path: str, payload: dict | None = None, timeout: int = 30) -
 
 
 class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
-    server_version = "SeeknalStudio/0.1"
+    server_version = "SeeknalStudio/1.0.0"
 
     def trusted(self) -> bool:
         if ACCESS_TOKEN is not None and not hmac.compare_digest(
@@ -1420,7 +2086,9 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as error:
             raise ValueError("invalid content length") from error
-        if length < 0 or length > MAX_BODY:
+        # JSON escaping can expand a bounded editor buffer independently of its UTF-8 size.
+        limit = MAX_AGENT_REQUEST_BYTES if self.path == "/api/agent/ask" else MAX_BODY
+        if length < 0 or length > limit:
             raise ValueError("request too large")
         data = json.loads(self.rfile.read(length) or b"{}")
         if not isinstance(data, dict):
@@ -1472,17 +2140,18 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     })
             elif parsed.path == "/api/graph":
                 result = bridge("graph")
-                fresh = JOBS.last_successful_fingerprint == freshness_fingerprint()
+                fingerprint = freshness_fingerprint()
+                fresh = JOBS.is_fresh(fingerprint=fingerprint)
                 result["fresh"] = fresh
-                if not fresh:
-                    for node in result["nodes"]:
-                        if node["status"] in {"success", "cached"}:
-                            node["status"] = "stale"
+                for node in result["nodes"]:
+                    node["fresh"] = JOBS.is_fresh(node["id"], fingerprint)
+                    if not node["fresh"] and node["status"] in {"success", "cached"}:
+                        node["status"] = "stale"
                 self.send_json(result)
             elif parsed.path == "/api/preview":
                 node = parse_qs(parsed.query).get("node", [""])[0]
                 result = bridge("preview", node)
-                fresh = JOBS.last_successful_fingerprint == freshness_fingerprint()
+                fresh = JOBS.is_fresh(node)
                 result.update(fresh=fresh, freshness="current" if fresh else "stale")
                 if fresh:
                     self.send_json(result)
@@ -1636,6 +2305,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     with WORK_ACCEPTANCE_LOCK:
                         project = PROJECTS.prepare_switch(data.get("path"))
                         PROJECTS.queue_switch(project)
+                        LINT.close()
                 except RuntimeError as error:
                     self.send_json({"error": str(error)}, 409)
                     return
@@ -1658,6 +2328,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     with WORK_ACCEPTANCE_LOCK:
                         project, workspace = PROJECTS.prepare_workspace_switch(data.get("id"), probed)
                         PROJECTS.queue_switch(project)
+                        LINT.close()
                 except RuntimeError as error:
                     self.send_json({"error": str(error)}, 409)
                     return
@@ -1712,6 +2383,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     self.send_json(query, 202)
             elif self.path == "/api/diagnostics":
                 self.send_json(editor_diagnostics(data))
+            elif self.path == "/api/completion":
+                self.send_json(editor_completion(data))
             elif self.path == "/api/repl/extract":
                 self.send_json(extract_editor_sql(data.get("path"), data.get("content")))
             elif self.path == "/api/repl/reload":
@@ -1773,14 +2446,26 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 if (
                     not isinstance(question, str)
                     or not question.strip()
+                    or len(question.encode()) > MAX_BODY
                     or not isinstance(session_id, str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id)
                     or not valid_turn_id(turn_id)
                 ):
                     raise ValueError("question, session_id, and UUID turn_id are required")
                 assert isinstance(turn_id, str)
+                context = validate_agent_context(data.get("context"))
+                # Acceptance is atomic (a project switch sees the agent busy),
+                # but a cold worker start (up to WORKER_STARTUP_SECONDS) must
+                # not hold the lock that runs, saves and draft jobs need.
                 with WORK_ACCEPTANCE_LOCK:
-                    response = AGENT.start(question.strip(), session_id, turn_id)
+                    editor = context.get("editor") if context else None
+                    if editor and safe_file(editor["path"]) is None:
+                        raise ValueError("Editor file is unavailable in this project")
+                    AGENT.hold()
+                try:
+                    response = AGENT.start(question.strip(), session_id, turn_id, **({"context": context} if context else {}))
+                finally:
+                    AGENT.release()
                 if response.get("turn_id") != turn_id:
                     raise RuntimeError("Agent response turn_id does not match the request")
                 self.send_json(response, 202 if AGENT.mode == "owned" else 200)
@@ -1797,7 +2482,15 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 self.send_json(AGENT.answer(session_id, turn_id, data.get("question_id"), data.get("answer")))
             elif self.path == "/api/agent/config":
                 with WORK_ACCEPTANCE_LOCK:
+                    if AGENT.busy():
+                        raise ValueError("Finish or cancel the current agent turn or setup before changing it")
+                    AGENT.hold()
+                try:
                     result = AGENT.configure(data)
+                except OSError as error:
+                    raise RuntimeError(f"Could not configure the local agent: {error.strerror or type(error).__name__}") from error
+                finally:
+                    AGENT.release()
                 self.send_json(result)
             elif self.path == "/api/agent/cancel":
                 session_id = data.get("session_id")
@@ -1815,6 +2508,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             self.send_json({"error": safe_agent_error(error), "error_code": "editor_conflict"}, 409)
         except ProjectBusyError as error:
             self.send_json({"error": str(error), "error_code": "project_busy", "holder": error.holder}, 409)
+        except AgentSettingsSavedNotReady as error:
+            self.send_json({"error": safe_agent_error(error), "error_code": "agent_saved_not_ready"}, 400)
         except (json.JSONDecodeError, ValueError, RuntimeError) as error:
             self.send_json({"error": safe_agent_error(error)}, 400)
 
@@ -1853,6 +2548,7 @@ def main() -> None:
 
     def shutdown(_signum: int, _frame: object) -> None:
         JOBS.cancel_all()
+        LINT.close()
         AGENT.close()
         REPL.close()
         PROJECTS.close()
@@ -1871,6 +2567,7 @@ def main() -> None:
         server.serve_forever()
     finally:
         JOBS.cancel_all()
+        LINT.close()
         AGENT.close()
         REPL.close()
         PROJECTS.close()

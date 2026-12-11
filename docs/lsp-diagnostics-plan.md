@@ -1,6 +1,6 @@
 # Plan: live editor diagnostics (LSP phase 1)
 
-Status: M1–M3 implemented (`f048a32`, `e0d3ede`). M4 not started. Where the build differs
+Status: M1–M3 implemented (`f048a32`, `e0d3ede`). M4 hover, definition and the lint worker are implemented; completion and the declared v1 release acceptance are verified. See `docs/lsp-m4-plan.md`. Where the build differs
 from this plan, see section 7.
 
 Goal: while editing a pipeline file, Studio underlines and lists
@@ -8,7 +8,7 @@ Goal: while editing a pipeline file, Studio underlines and lists
 2. unknown table / node names,
 3. unknown column names.
 
-Completion, hover types and go-to-definition come later (M4).
+Completion, hover types and go-to-definition are specified in the M4 plan.
 
 ## 1. Architecture
 

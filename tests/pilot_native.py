@@ -69,8 +69,9 @@ def main() -> None:
         assert result.returncode == 0 and len(lines) == 4, {"exit": result.returncode, "stdout": lines, "stderr": result.stderr}
         parsed = [json.loads(line) for line in lines]
         status = wait_ready()
+        assert status.get("model"), "pilot_native requires a configured AI provider"
         assert parsed[0]["nodes"] == 3 and parsed[0]["edges"] == 2, parsed
-        assert parsed[1] == {"selected": "transform.customer_value_pilot", "previewRows": 3, "previewFresh": True, "model": "deepseek-v4.1-flash:netra", "projectVerified": True}, parsed[1]
+        assert parsed[1] == {"selected": "transform.customer_value_pilot", "previewRows": 3, "previewFresh": True, "model": status.get("model"), "projectVerified": True}, parsed[1]
         assert parsed[3] == {"status": "succeeded", "exit": 0}, parsed[3]
         receipt.update({
             "provider": status.get("provider"),
