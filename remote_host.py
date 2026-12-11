@@ -30,6 +30,9 @@ HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "seeknal-studio"
 LOCK = HERE / "requirements-runtime.lock.txt"
 SEEKNAL_VERSION = "2.14.0"
+# Written to .complete once the runtime is synced and compiled. A runtime whose
+# marker predates bytecode compilation (just the version) is synced again.
+COMPLETE_MARKER = f"{SEEKNAL_VERSION}\nbytecode=compiled\n"
 PYTHON_VERSION = "3.11"
 TOKEN_HEADER = "X-Seeknal-Studio-Token"
 
@@ -56,7 +59,9 @@ def ensure_runtime() -> int:
     python = root / "venv" / "bin" / "python"
     with open(root / ".lock", "w") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        if not ((root / ".complete").is_file() and _seeknal_version(python) == SEEKNAL_VERSION):
+        marker = root / ".complete"
+        current = marker.is_file() and marker.read_text(errors="replace") == COMPLETE_MARKER
+        if not (current and _seeknal_version(python) == SEEKNAL_VERSION):
             uv = _uv()
             if uv is None:
                 print("uv is required on the SSH host to build the Seeknal runtime "
@@ -77,7 +82,7 @@ def ensure_runtime() -> int:
             if _seeknal_version(python) != SEEKNAL_VERSION:
                 print(f"remote runtime does not provide Seeknal {SEEKNAL_VERSION}", file=sys.stderr)
                 return 4
-            (root / ".complete").write_text(SEEKNAL_VERSION + "\n")
+            (root / ".complete").write_text(COMPLETE_MARKER)
     # Keep the lexical venv path: resolving the symlink would leave the venv.
     print(json.dumps({"python": str(python), "seeknal_version": SEEKNAL_VERSION}))
     return 0
