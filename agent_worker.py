@@ -45,10 +45,14 @@ PROVIDER_LABELS = {
 # The package pydantic-ai imports for each provider's model class.
 PROVIDER_PACKAGES = {"openai": "openai", "anthropic": "anthropic", "google": "google.genai", "ollama": "openai"}
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
-# Worst case: /models (10 s) plus two attempts of two requests each, well
-# inside the supervisor's WORKER_STARTUP_SECONDS (150 s). The second attempt
-# runs only after a fast HTTP 400/422 rejection of tool_choice=required.
+# The probe's clients make no retries of their own (the OpenAI and Anthropic
+# SDKs retry timed-out requests twice by default), each request may take
+# PROBE_TIMEOUT_SECONDS, and the whole probe, including the tool_choice=auto
+# retry after a 400/422, ends at PROBE_DEADLINE_SECONDS. With the 10 s /models
+# check that stays well inside the supervisor's WORKER_STARTUP_SECONDS (150 s).
 PROBE_TIMEOUT_SECONDS = 25
+PROBE_DEADLINE_SECONDS = 60
+MODEL_LIST_TIMEOUT_SECONDS = 10
 PROBE_REQUEST_LIMIT = 2
 # Thinking models spend tokens before the call; 256 was too few for some.
 PROBE_MAX_TOKENS = 1024
@@ -70,11 +74,23 @@ SAFE_TOOL_NAMES = (
 ASK_USER_TIMEOUT_SECONDS = 900
 _DRAFT_NAME = re.compile(r"^draft_[A-Za-z_]+_[A-Za-z0-9_]+\.(?:yml|yaml|py)$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# A credential after an explicit separator ("api_key=…", "API key provided: …",
+# "Authorization: …"). Words after a plain space are left alone, so messages
+# such as "configured API key file is empty" stay readable.
 _SECRET_PATTERN = re.compile(
-    r"(?i)(api[ _-]?key(?:\s+provided)?|authorization|bearer|token)(\s*[:=]\s*|\s+)[^\s,;]+"
+    r"(?i)\b(api[ _-]?key(?:\s+provided)?|x-api-key|authorization|bearer|token)(\s*[:=]\s*)[^\s,;]+"
 )
+# "Bearer <token>", "token <value>" without a separator, only when the value
+# looks like a credential: 16+ token characters including a digit.
+_BEARER_PATTERN = re.compile(r"(?i)\b((?:bearer|token|key)\s+)(?=[^\s,;]*\d)[A-Za-z0-9._~+/=-]{16,}")
 # Provider key shapes quoted on their own (OpenAI/Anthropic "sk-…", Google "AIza…").
 _KEY_SHAPE_PATTERN = re.compile(r"\b(?:sk-[A-Za-z0-9_*.\-]{8,}|AIza[A-Za-z0-9_\-]{20,})")
+
+
+def redact_secrets(text: str, marker: str = "[REDACTED]") -> str:
+    text = _BEARER_PATTERN.sub(lambda match: f"{match.group(1)}{marker}", text)
+    text = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}{match.group(2)}{marker}", text)
+    return _KEY_SHAPE_PATTERN.sub(marker, text)
 
 
 def _emit(payload: dict) -> None:
@@ -83,10 +99,7 @@ def _emit(payload: dict) -> None:
 
 
 def _redact(value: object) -> str:
-    text = str(value)
-    text = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", text)
-    text = _KEY_SHAPE_PATTERN.sub("[REDACTED]", text)
-    return text[-4000:]
+    return redact_secrets(str(value))[-4000:]
 
 
 def project_fingerprint(project: Path) -> str:
@@ -451,7 +464,7 @@ def _check_model_list(config: dict, key: str) -> None:
     """Soft check for OpenAI-compatible endpoints: use /models only where it exists."""
     base_url = (config.get("base_url") or OPENAI_DEFAULT_BASE_URL).rstrip("/")
     try:
-        listing = _request_json(f"{base_url}/models", key, timeout=10)
+        listing = _request_json(f"{base_url}/models", key, timeout=MODEL_LIST_TIMEOUT_SECONDS)
     except ProviderHTTPError as error:
         if error.code in (401, 403):
             raise RuntimeError(f"the provider rejected the API key (HTTP {error.code})") from None
@@ -469,6 +482,16 @@ def _check_model_list(config: dict, key: str) -> None:
         raise RuntimeError(f"model {config['model']} is not offered by the configured endpoint")
 
 
+def _is_timeout(error: BaseException | None) -> bool:
+    """True when *error* or its cause is a request timeout (httpx, OpenAI, Anthropic)."""
+    seen = 0
+    while error is not None and seen < 8:
+        if isinstance(error, TimeoutError) or "timeout" in type(error).__name__.lower():
+            return True
+        error, seen = error.__cause__ or error.__context__, seen + 1
+    return False
+
+
 def _probe_error(config: dict, error: BaseException) -> str:
     from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 
@@ -479,21 +502,61 @@ def _probe_error(config: dict, error: BaseException) -> str:
         return f"model {config['model']} did not complete the required studio_probe tool call"
     if isinstance(error, ImportError):
         return f"the {label} client is not installed in the managed runtime"
+    if _is_timeout(error):
+        return f"model {config['model']} did not answer the readiness probe within {PROBE_TIMEOUT_SECONDS} s"
     # Never echo provider messages or response bodies: they may quote the request.
     host = urlsplit(config.get("base_url") or "").hostname
     where = f" at {host}" if host else ""
     return f"{label} readiness probe failed{where} ({type(error).__name__})"
 
 
+def _probe_model(config: dict, key: str):
+    """The pydantic-ai model Seeknal builds for *config*, with client retries off.
+
+    Seeknal's model string is resolved first so the probe rejects exactly
+    what Seeknal would reject; the model class and endpoint follow it.
+    """
+    from seeknal.ask.agents.providers import get_model_string
+
+    provider, name = config["provider"], config["model"]
+    base_url = config.get("base_url") or None
+    get_model_string(provider=provider, model=name, api_key=key or None)
+    if provider in ("openai", "ollama"):
+        from openai import AsyncOpenAI
+        from pydantic_ai.models.openai import OpenAIChatModel
+
+        client = AsyncOpenAI(api_key=key or "api-key-not-set", base_url=base_url, max_retries=0)
+        if provider == "ollama":
+            from pydantic_ai.providers.ollama import OllamaProvider
+
+            return OpenAIChatModel(name, provider=OllamaProvider(openai_client=client))
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        return OpenAIChatModel(name, provider=OpenAIProvider(openai_client=client))
+    if provider == "anthropic":
+        from anthropic import AsyncAnthropic
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        client = AsyncAnthropic(api_key=key, base_url=base_url, max_retries=0)
+        return AnthropicModel(name, provider=AnthropicProvider(anthropic_client=client))
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    # google-genai does not retry unless retry options are configured.
+    return GoogleModel(name, provider=GoogleProvider(api_key=key))
+
+
 def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
     """Prove the configured model answers with a tool call.
 
-    The probe builds the same pydantic-ai model string Seeknal builds, offers a
-    single ``studio_probe`` output tool (so the model may not answer in text)
-    and requires that tool to be called. ``model`` replaces the provider model
-    in tests.
+    The probe uses the model Seeknal builds (with client retries off), offers
+    a single ``studio_probe`` output tool (so the model may not answer in
+    text) and requires that tool to be called, all within
+    PROBE_DEADLINE_SECONDS. ``model`` replaces the provider model in tests.
     """
     from pydantic_ai import Agent, ToolOutput
+    from pydantic_ai.exceptions import ModelHTTPError
     from pydantic_ai.usage import UsageLimits
 
     provider = config.get("provider")
@@ -513,17 +576,13 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
         _prepare_environment(config, key)
         if provider == "openai":
             _check_model_list(config, key)
-        from seeknal.ask.agents.providers import get_model_string
-
-        model = get_model_string(provider=provider, model=config["model"], api_key=key or None)
+        model = _probe_model(config, key)
     calls: list[bool] = []
 
     def studio_probe(ready: bool) -> str:
         """Confirm that Seeknal Studio can call tools on this model."""
         calls.append(ready)
         return "ready"
-
-    from pydantic_ai.exceptions import ModelHTTPError
 
     attempts = (
         # Only the tool may answer: pydantic-ai sends tool_choice=required.
@@ -533,25 +592,34 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
         # and still require the call.
         [ToolOutput(studio_probe, name="studio_probe"), str],
     )
-    for attempt, output_type in enumerate(attempts):
-        probe = Agent(
-            model,
-            output_type=output_type,
-            instructions="You are a readiness probe. Call the studio_probe tool exactly once with ready=true.",
-        )
-        try:
-            probe.run_sync(
-                "Call studio_probe now.",
-                usage_limits=UsageLimits(request_limit=PROBE_REQUEST_LIMIT),
-                model_settings={"max_tokens": PROBE_MAX_TOKENS, "timeout": PROBE_TIMEOUT_SECONDS},
+
+    async def run_attempts() -> None:
+        for attempt, output_type in enumerate(attempts):
+            probe = Agent(
+                model,
+                output_type=output_type,
+                instructions="You are a readiness probe. Call the studio_probe tool exactly once with ready=true.",
             )
-        except ModelHTTPError as error:
-            if attempt == 0 and error.status_code in (400, 422):
-                continue
-            raise RuntimeError(_probe_error(config, error)) from None
-        except Exception as error:
-            raise RuntimeError(_probe_error(config, error)) from None
-        break
+            try:
+                await probe.run(
+                    "Call studio_probe now.",
+                    usage_limits=UsageLimits(request_limit=PROBE_REQUEST_LIMIT),
+                    model_settings={"max_tokens": PROBE_MAX_TOKENS, "timeout": PROBE_TIMEOUT_SECONDS},
+                )
+            except ModelHTTPError as error:
+                if attempt == 0 and error.status_code in (400, 422):
+                    continue
+                raise
+            return
+
+    try:
+        asyncio.run(asyncio.wait_for(run_attempts(), PROBE_DEADLINE_SECONDS))
+    except TimeoutError:
+        raise RuntimeError(
+            f"model {config['model']} did not answer the readiness probe within {PROBE_DEADLINE_SECONDS} s"
+        ) from None
+    except Exception as error:
+        raise RuntimeError(_probe_error(config, error)) from None
     if not calls:
         raise RuntimeError(f"model {config['model']} did not call the required studio_probe tool")
 

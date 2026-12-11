@@ -36,7 +36,7 @@ from environment_service import (
     EnvironmentService,
 )
 from repl_service import ReplService
-from agent_worker import _safe_drafts_root
+from agent_worker import _safe_drafts_root, redact_secrets
 from engine_bridge import GRAPH_TIMEOUT_SECONDS
 from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 
@@ -1608,11 +1608,7 @@ AGENT_VERIFYING_MESSAGE = (
 def safe_agent_error(error: Exception) -> str:
     """Keep agent diagnostics useful without reflecting credentials."""
     message = str(error).replace("\n", " ").strip()[-1000:]
-    message = re.sub(
-        r"(?i)(api[_ -]?key(?:\s+provided)?|authorization|bearer)(\s*[:=]\s*|\s+)[^\s,;]+",
-        r"\1\2[redacted]", message,
-    )
-    message = re.sub(r"\b(?:sk-[A-Za-z0-9_*.\-]{8,}|AIza[A-Za-z0-9_\-]{20,})", "[redacted]", message)
+    message = redact_secrets(message, "[redacted]")
     message = re.sub(
         r"([?&](?:api_?key|token|access_token)=)[^&\s]+",
         r"\1[redacted]", message, flags=re.I,
@@ -1808,18 +1804,33 @@ class AgentService:
                     )
                 self.start_error = None
                 return self._cache_status({**result, "state": "ready"})
-            except Exception as error:
-                self.start_error = safe_agent_error(error)
-                identity = self._provider_identity(runtime)
-                runtime.close()
-                if self.runtime is runtime:
-                    self.runtime = None
-                self._cache_status({
-                    "configured": False, "healthy": False, "ready": False,
-                    "project_verified": False, **identity, "state": "failed",
-                    "error": self.start_error,
-                })
+            except ValueError:
+                # Rejected input (a mistyped key path, an empty model): the
+                # worker was never touched, so the running agent stays as it is.
                 raise
+            except Exception:
+                # The candidate failed verification. The runtime has put the
+                # previous settings back; restart their worker in the
+                # background so they really stay in force.
+                self._cache_status({
+                    "configured": True, "healthy": False, "ready": False,
+                    "project_verified": False, **self._provider_identity(runtime),
+                    "state": "configuring",
+                    "message": "Restoring the previous agent settings",
+                })
+                threading.Thread(
+                    target=self.start_default, name="seeknal-agent-restore", daemon=True,
+                ).start()
+                raise
+
+    def hold(self) -> None:
+        """Count a call as agent work before it leaves the acceptance lock."""
+        with self.status_lock:
+            self.active_calls += 1
+
+    def release(self) -> None:
+        with self.status_lock:
+            self.active_calls -= 1
 
     def start(self, question: str, session_id: str, turn_id: str, context: AgentContext | None = None) -> dict[str, Any]:
         with self.status_lock:
@@ -2385,11 +2396,18 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     raise ValueError("question, session_id, and UUID turn_id are required")
                 assert isinstance(turn_id, str)
                 context = validate_agent_context(data.get("context"))
+                # Acceptance is atomic (a project switch sees the agent busy),
+                # but a cold worker start (up to WORKER_STARTUP_SECONDS) must
+                # not hold the lock that runs, saves and draft jobs need.
                 with WORK_ACCEPTANCE_LOCK:
                     editor = context.get("editor") if context else None
                     if editor and safe_file(editor["path"]) is None:
                         raise ValueError("Editor file is unavailable in this project")
+                    AGENT.hold()
+                try:
                     response = AGENT.start(question.strip(), session_id, turn_id, **({"context": context} if context else {}))
+                finally:
+                    AGENT.release()
                 if response.get("turn_id") != turn_id:
                     raise RuntimeError("Agent response turn_id does not match the request")
                 self.send_json(response, 202 if AGENT.mode == "owned" else 200)
@@ -2407,11 +2425,14 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             elif self.path == "/api/agent/config":
                 with WORK_ACCEPTANCE_LOCK:
                     if AGENT.busy():
-                        raise ValueError("Finish or cancel the current agent turn before changing its setup")
-                    try:
-                        result = AGENT.configure(data)
-                    except OSError as error:
-                        raise RuntimeError(f"Could not configure the local agent: {error.strerror or type(error).__name__}") from error
+                        raise ValueError("Finish or cancel the current agent turn or setup before changing it")
+                    AGENT.hold()
+                try:
+                    result = AGENT.configure(data)
+                except OSError as error:
+                    raise RuntimeError(f"Could not configure the local agent: {error.strerror or type(error).__name__}") from error
+                finally:
+                    AGENT.release()
                 self.send_json(result)
             elif self.path == "/api/agent/cancel":
                 session_id = data.get("session_id")

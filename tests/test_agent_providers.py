@@ -194,6 +194,29 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
                 self.assertNotIn("b3BlbnNzaC1rZXk", str(raised.exception))
         self.assertEqual(SECRET, agent_runtime.read_key_file(str(self.key))[1])
 
+    def test_key_file_is_checked_and_read_through_one_bounded_descriptor(self):
+        large = self.root / "large-key"
+        large.write_bytes(b"k" * 1_000_000)
+        os.chmod(large, 0o600)
+        requested = []
+        real_read = os.read
+
+        def counting_read(descriptor, size):
+            requested.append(size)
+            return real_read(descriptor, size)
+
+        with mock.patch.object(agent_runtime.os, "read", side_effect=counting_read):
+            with self.assertRaisesRegex(ValueError, "larger than 4 KB"):
+                agent_runtime.read_key_file(str(large))
+        self.assertLessEqual(sum(requested), agent_runtime.MAX_KEY_FILE_BYTES + 1)
+        fifo = self.root / "key-fifo"
+        os.mkfifo(fifo, 0o600)
+        with self.assertRaisesRegex(ValueError, "missing or unsafe"):
+            agent_runtime.read_key_file(str(fifo))  # must not block waiting for a writer
+        with mock.patch.object(agent_runtime.os, "fstat", return_value=os.stat_result((0o100644,) + (0,) * 9)):
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                agent_runtime.read_key_file(str(self.key))
+
     def test_turn_timeout_keeps_drafts_the_worker_announced(self):
         worker = self.worker.read_text().replace("for line in sys.stdin:\n    pass\n", (
             "for line in sys.stdin:\n"
@@ -368,11 +391,72 @@ class ProviderProbeTests(unittest.TestCase):
     def test_probe_worst_case_fits_the_worker_startup_time(self):
         import inspect
 
-        probe = agent_worker.PROBE_TIMEOUT_SECONDS * agent_worker.PROBE_REQUEST_LIMIT * 2
-        model_list = 10
-        self.assertLess(probe + model_list + 30, agent_runtime.WORKER_STARTUP_SECONDS)
+        # The probe is bounded by its deadline, not by requests x timeout x SDK retries.
+        worst = agent_worker.MODEL_LIST_TIMEOUT_SECONDS + agent_worker.PROBE_DEADLINE_SECONDS
+        imports_and_tool_checks = 40
+        self.assertLess(worst + imports_and_tool_checks, agent_runtime.WORKER_STARTUP_SECONDS)
         default = inspect.signature(AgentRuntime._start_worker).parameters["timeout"].default
         self.assertEqual(agent_runtime.WORKER_STARTUP_SECONDS, default)
+
+    def test_probe_stops_at_its_deadline_with_a_specific_message(self):
+        import asyncio
+        import time
+
+        from pydantic_ai.models.function import FunctionModel
+
+        async def hangs(_messages, _info):
+            await asyncio.sleep(30)
+
+        started = time.monotonic()
+        with mock.patch.object(agent_worker, "PROBE_DEADLINE_SECONDS", 0.5):
+            with self.assertRaisesRegex(RuntimeError, r"gpt-4o did not answer the readiness probe within 0.5 s"):
+                agent_worker.verify_provider(self.config, SECRET, model=FunctionModel(hangs))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_hanging_endpoint_gets_one_request_and_a_specific_message(self):
+        posts = []
+        release = threading.Event()
+
+        class Hangs(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404); self.end_headers()
+
+            def do_POST(self):
+                posts.append(self.path)
+                release.wait(10)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hangs)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        config = {"provider": "openai", "model": "slow-local", "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1"}
+        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}), \
+                mock.patch.object(agent_worker, "PROBE_TIMEOUT_SECONDS", 1):
+            with self.assertRaisesRegex(RuntimeError, "slow-local did not answer the readiness probe within 1 s"):
+                agent_worker.verify_provider(config, SECRET)
+        self.assertEqual(["/v1/chat/completions"], posts)
+
+    def test_probe_clients_do_not_retry(self):
+        cases = {
+            "openai": {"provider": "openai", "model": "gpt-4o", "base_url": "https://ai.example/v1"},
+            "anthropic": {"provider": "anthropic", "model": "claude-sonnet-4-6", "base_url": ""},
+            "ollama": {"provider": "ollama", "model": "llama3.1", "base_url": OLLAMA_DEFAULT_BASE_URL},
+        }
+        for name, config in cases.items():
+            with self.subTest(provider=name), mock.patch.dict(os.environ):
+                agent_worker._prepare_environment(config, "" if name == "ollama" else SECRET)
+                model = agent_worker._probe_model(config, "" if name == "ollama" else SECRET)
+                self.assertEqual(config["model"], model.model_name)
+                self.assertEqual(0, model.client.max_retries)
+        with mock.patch.dict(os.environ):
+            google = {"provider": "google", "model": "gemini-2.5-flash", "base_url": ""}
+            agent_worker._prepare_environment(google, SECRET)
+            self.assertEqual("gemini-2.5-flash", agent_worker._probe_model(google, SECRET).model_name)
 
     def test_probe_accepts_the_test_model(self):
         from pydantic_ai.models.test import TestModel
@@ -463,6 +547,24 @@ class ProviderProbeTests(unittest.TestCase):
         self.assertNotIn("AIzaSyA1234567890abcdefghijk", agent_worker._redact("bad AIzaSyA1234567890abcdefghijk"))
         server = load_server(ROOT / "demo")
         self.assertNotIn(SECRET, server.safe_agent_error(RuntimeError(message)))
+        self.assertEqual("Error code: 401 - Incorrect API key provided: [redacted] Get a key at platform.example",
+                         server.safe_agent_error(RuntimeError(message)))
+
+    def test_redaction_leaves_ordinary_errors_readable(self):
+        server = load_server(ROOT / "demo")
+        for message in (
+            "configured API key file is empty",
+            "configured API key file is missing or unsafe",
+            "API key file permissions must be owner-only (chmod 600)",
+            "configured API key file is larger than 4 KB; it must hold only the key",
+            "API key file must hold only the key, on one line without spaces",
+            "authorization failed",
+            "the provider rejected the API key (HTTP 401)",
+            "Bearer authentication is required",
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(message, agent_worker._redact(message))
+                self.assertEqual(message, server.safe_agent_error(RuntimeError(message)))
 
     def test_written_drafts_are_announced_as_they_are_written(self):
         emitted = []

@@ -13,6 +13,7 @@ import queue
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import threading
 import tempfile
@@ -105,22 +106,37 @@ def read_key_file(path_value: str) -> tuple[Path, str]:
     """Read a provider key file after the owner-only file checks.
 
     The file must hold one short token on one line, so a private key or other
-    secret file (for example ~/.ssh/id_ed25519) is refused. Errors never quote
-    the content.
+    secret file (for example ~/.ssh/id_ed25519) is refused. The checks and the
+    read use one descriptor opened without following a final symlink, and at
+    most MAX_KEY_FILE_BYTES + 1 bytes are read. Errors never quote the content.
     """
     raw = Path(path_value).expanduser()
     if raw.is_symlink():
         raise ValueError("API key file must not be a symlink")
     path = raw.resolve()
-    if not path.is_file() or path.is_symlink():
-        raise ValueError("API key file is missing or unsafe")
-    info = path.stat()
-    if info.st_mode & 0o077:
-        raise ValueError("API key file permissions must be owner-only (chmod 600)")
-    if info.st_size > MAX_KEY_FILE_BYTES:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise ValueError("API key file is missing or unsafe") from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("API key file is missing or unsafe")
+        if info.st_mode & 0o077:
+            raise ValueError("API key file permissions must be owner-only (chmod 600)")
+        data = b""
+        while len(data) <= MAX_KEY_FILE_BYTES:
+            chunk = os.read(descriptor, MAX_KEY_FILE_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(descriptor)
+    if len(data) > MAX_KEY_FILE_BYTES:
         raise ValueError("API key file is larger than 4 KB; it must hold only the key")
     try:
-        key = path.read_text(encoding="utf-8").strip()
+        key = data.decode("utf-8").strip()
     except UnicodeError:
         raise ValueError("API key file must hold only the key as text") from None
     if not key:
@@ -453,7 +469,10 @@ class AgentRuntime:
             hello = hello_queue.get(timeout=timeout)
         except queue.Empty as error:
             self._stop_worker()
-            raise RuntimeError("agent worker readiness timed out") from error
+            raise RuntimeError(
+                f"the agent worker did not finish its readiness checks within {timeout:.0f} s "
+                "(the model may be too slow to answer the probe)"
+            ) from error
         finally:
             with self._lock:
                 self._pending.pop(hello_key, None)
