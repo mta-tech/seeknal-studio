@@ -29,6 +29,41 @@ PROVIDER_ENV_EXACT = {
     "IBA_ENGINE_API_KEY",
     "IBA_STORAGE_API_KEY",
 }
+# Any variable named like a credential is a secret for the SQL REPL, whatever
+# service it belongs to (an ACME_API_KEY or a gateway token as much as a model
+# provider key).
+SECRET_NAME_SUFFIXES = ("_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD", "_ACCESS_KEY")
+# Credentials Seeknal itself reads to reach governed or stored data: Atlas
+# (ATLAS_API_TOKEN with ATLAS_API_URL), S3 (AWS_*) and the Iceberg catalog.
+DATA_ACCESS_PREFIXES = ("ATLAS_", "AWS_")
+DATA_ACCESS_EXACT = frozenset({"LAKEKEEPER_TOKEN"})
+_PROFILE_REFERENCE = re.compile(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def profile_references(*paths: Path | None) -> frozenset[str]:
+    """Variables a Seeknal profile interpolates as ${NAME} (connection passwords)."""
+    names: set[str] = set()
+    for path in paths:
+        try:
+            if path is not None and path.is_file() and not path.is_symlink() and path.stat().st_size <= 1_000_000:
+                names.update(_PROFILE_REFERENCE.findall(path.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            continue
+    return frozenset(names)
+
+
+def default_profile_paths(project: Path, profile: Path | None = None) -> tuple[Path | None, ...]:
+    return (profile, project / "profiles.yml", Path.home() / ".seeknal" / "profiles.yml")
+
+
+def is_secret_name(name: str, keep: frozenset[str] = frozenset()) -> bool:
+    """True for a credential-named variable that Seeknal data access does not need."""
+    upper = name.upper()
+    if not upper.endswith(SECRET_NAME_SUFFIXES):
+        return False
+    return not (upper.startswith(DATA_ACCESS_PREFIXES) or upper in DATA_ACCESS_EXACT or name in keep)
+
+
 PYTHON_CONTROL_ENV = {
     "PATH",
     "PYTHONPATH",

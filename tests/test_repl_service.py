@@ -41,6 +41,52 @@ def require_snapshot(value: dict | None) -> dict:
 
 
 @unittest.skipUnless(PYTHON.is_file(), "Seeknal virtualenv is unavailable")
+class CredentialNameTests(unittest.TestCase):
+    """Credential-named variables never reach the SQL REPL, whoever they belong to."""
+
+    ENVIRONMENT = {
+        "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "SEEKNAL_PROJECT": "commerce",
+        "ACME_API_KEY": "acme-secret", "MY_GATEWAY_TOKEN": "gateway-secret", "BILLING_APIKEY": "b",
+        "SERVICE_SECRET": "s", "WAREHOUSE_PASSWORD": "w", "VENDOR_ACCESS_KEY": "v",
+        "ATLAS_API_URL": "https://atlas.example.test", "ATLAS_API_TOKEN": "atlas-session",
+        "AWS_ACCESS_KEY_ID": "AKIA", "AWS_SECRET_ACCESS_KEY": "aws-secret", "LAKEKEEPER_TOKEN": "catalog",
+        "PG_PASSWORD": "profile-password",
+    }
+    STRIPPED = {"ACME_API_KEY", "MY_GATEWAY_TOKEN", "BILLING_APIKEY", "SERVICE_SECRET", "WAREHOUSE_PASSWORD", "VENDOR_ACCESS_KEY"}
+    # Seeknal reads these itself: Atlas governance, S3, the Iceberg catalog,
+    # and a password the project's profile interpolates as ${PG_PASSWORD}.
+    KEPT = {"LANG", "SEEKNAL_PROJECT", "ATLAS_API_URL", "ATLAS_API_TOKEN", "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY", "LAKEKEEPER_TOKEN", "PG_PASSWORD"}
+
+    def project(self, directory: str) -> Path:
+        project = Path(directory) / "project"
+        shutil.copytree(PILOT, project)
+        (project / "profiles.yml").write_text("connections:\n  warehouse:\n    password: ${PG_PASSWORD}\n")
+        return project
+
+    def test_service_child_environment_strips_credential_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            service = ReplService(self.project(directory), PYTHON, ROOT / "repl_worker.py", lambda: dict(self.ENVIRONMENT), threading.Lock())
+            child = service._child_environment()
+        self.assertFalse(self.STRIPPED & set(child), sorted(self.STRIPPED & set(child)))
+        self.assertTrue(self.KEPT <= set(child), sorted(self.KEPT - set(child)))
+        self.assertIn("PATH", child)
+
+    def test_worker_dotenv_and_inherited_environment_strip_credential_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self.project(directory)
+            (project / ".env").write_text("".join(f"{name}={value}\n" for name, value in self.ENVIRONMENT.items() if name != "PATH"))
+            names = set(self.ENVIRONMENT) - {"PATH"}
+            with patch.dict(os.environ, {"MY_GATEWAY_TOKEN": "inherited"}, clear=False):
+                for name in names - {"MY_GATEWAY_TOKEN"}:
+                    os.environ.pop(name, None)
+                _load_project_environment(project)
+                self.assertFalse(self.STRIPPED & set(os.environ))
+                self.assertTrue(self.KEPT <= set(os.environ), sorted(self.KEPT - set(os.environ)))
+                for name in names:
+                    os.environ.pop(name, None)
+
+
 class ReplServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.lock = threading.Lock()
