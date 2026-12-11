@@ -130,3 +130,4 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
 .editor-agent-changes pre{flex:1;min-height:100px;max-height:52vh;margin:0;padding:10px;overflow:auto;border:1px solid var(--line);border-radius:5px;background:#111617;color:var(--text);font:12px/1.5 var(--mono)}
 .editor-agent-changes #editor-agent-after{border-color:#477464}
 @media(max-width:580px){.editor-agent-changes{grid-template-columns:minmax(0,1fr)}.editor-agent-changes pre{max-height:27vh}}
+.graph-error{align-content:center;justify-items:center;gap:10px;padding:24px;text-align:center}.graph-error p{max-width:560px;margin:0;line-height:1.5}.graph-error button{padding:6px 14px;border:1px solid var(--line);border-radius:5px;background:#1b2224;color:var(--text);font:12px var(--mono);cursor:pointer}.graph-error button:hover,.graph-error button:focus-visible{border-color:var(--mint)}

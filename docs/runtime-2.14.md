@@ -14,7 +14,9 @@ python3 runtime_setup.py --check
 
 The bootstrap script itself supports the macOS Python 3.9 interpreter. The interpreter passed with `--python` must satisfy Seeknal's Python 3.11 requirement. Do not invoke `.runtime/runtime_setup.py`; the script lives at the Studio root.
 
-`runtime_setup.py` creates `.runtime/venv`, synchronizes `requirements-runtime.lock.txt` with required hashes, and writes `.runtime/runtime-config.json`. The current lock resolves 152 distributions. The `--check` command is read-only and prints the selected interpreter, CLI, module origin, version, distribution version, and provenance.
+`runtime_setup.py` creates `.runtime/venv`, synchronizes `requirements-runtime.lock.txt` with required hashes, compiles the installed modules to bytecode (`uv pip sync --compile-bytecode`), and writes `.runtime/runtime-config.json`. The current lock resolves 152 distributions. The `--check` command is read-only and prints the selected interpreter, CLI, module origin, version, distribution version, provenance, and whether the installed modules have bytecode (`bytecode_compiled`, `modules_without_bytecode`); it exits 1 with a warning when they do not.
+
+Bytecode matters because Studio runs its children with `PYTHONDONTWRITEBYTECODE=1`. Without precompiled modules every graph request cold-compiles Seeknal (about 50 s measured on a fresh clone, against about 6 s once bytecode exists) and can exceed the graph timeout. A runtime created before this change reports `bytecode_compiled: false`; rerun `python3 runtime_setup.py --python "$PYTHON_311"` to compile it in place. Remote SSH hosts compile their runtime the same way when it is first built.
 
 ## Runtime resolution
 

@@ -69,8 +69,11 @@ def ensure_runtime() -> int:
             if not python.is_file():
                 subprocess.run([uv, "venv", "--python", PYTHON_VERSION, str(root / "venv")],
                                check=True, env=env, stdout=sys.stderr)
+            # Backends run with PYTHONDONTWRITEBYTECODE=1: compile now, or every
+            # graph request cold-compiles Seeknal and can time out.
             subprocess.run([uv, "pip", "sync", "--python", str(python), "--require-hashes",
-                            str(root / "requirements.lock.txt")], check=True, env=env, stdout=sys.stderr)
+                            "--compile-bytecode", str(root / "requirements.lock.txt")],
+                           check=True, env=env, stdout=sys.stderr)
             if _seeknal_version(python) != SEEKNAL_VERSION:
                 print(f"remote runtime does not provide Seeknal {SEEKNAL_VERSION}", file=sys.stderr)
                 return 4

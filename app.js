@@ -434,6 +434,8 @@ const state = {
   project: null,
   files: [],
   graph: { nodes: [], edges: [] },
+  graphError: null,
+  graphLoading: true,
   selectedFile: null,
   selectedNode: null,
   originalContent: "",
@@ -594,12 +596,15 @@ async function pollAgentReadiness(generation, attempt) {
 
 async function initialize() {
   try {
+    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
     const [project, graph, jobs, agent] = await Promise.all([
-      api("/api/state"), api("/api/graph"), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
+      api("/api/state"), api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
     ]);
     state.project = project;
     state.files = Array.isArray(project.files) ? project.files : [];
-    state.graph = normalizeGraph(graph);
+    state.graphLoading = false;
+    state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
+    state.graph = normalizeGraph(state.graphError ? {} : graph);
     state.jobs = Array.isArray(jobs.jobs) ? jobs.jobs : Array.isArray(jobs) ? jobs : [];
     state.activeJob = state.jobs.find(job => job.status === "running") || state.jobs.find(job => job.status === "queued") || state.jobs.find(job => !isTerminal(job)) || null;
     state.agent = { ...state.agent, ...normalizeAgentStatus(agent) };
@@ -893,6 +898,13 @@ function renderGraph() {
     visibleEdges = state.graph.edges.filter(edge => context.has(edge.source) && context.has(edge.target));
   }
   renderGraphStatus({ query, matches: matchCount, visible: visibleNodes.length });
+  if (!state.graph.nodes.length && (state.graphError || state.graphLoading)) {
+    $("#graph-state").textContent = state.graphLoading ? "syncing" : "graph unavailable";
+    $("#graph-state").classList.toggle("stale", !state.graphLoading);
+    renderGraphUnavailable(nodesRoot);
+    $("#graph-edges").replaceChildren();
+    return;
+  }
   if (!visibleNodes.length) {
     const empty = document.createElement("div");
     empty.className = "graph-empty";
@@ -1686,13 +1698,48 @@ async function saveCurrentFile() {
 }
 
 async function refreshGraph() {
+  if (state.graphLoading) return;
+  state.graphLoading = true;
+  if (state.graphError) { state.graphError = null; renderGraph(); }
   try {
     $("#graph-state").textContent = "syncing";
     state.graph = normalizeGraph(await api("/api/graph"));
+    state.graphError = null;
     renderGraph();
     if (state.selectedFile) scheduleDiagnostics(0);
     setStatus("Pipeline graph refreshed", "success");
-  } catch (error) { showError(error); }
+  } catch (error) {
+    state.graphError = error.message || "Pipeline graph request failed";
+    showError(error);
+  } finally {
+    state.graphLoading = false;
+    renderGraph();
+  }
+}
+
+function renderGraphUnavailable(root) {
+  const panel = document.createElement("div");
+  panel.className = "graph-empty graph-error";
+  if (state.graphLoading) {
+    panel.textContent = "Loading pipeline graph…";
+    root.append(panel);
+    return;
+  }
+  panel.setAttribute("role", "alert");
+  const message = document.createElement("p");
+  message.textContent = `Pipeline graph unavailable: ${state.graphError}`;
+  panel.append(message);
+  if (/timed out/i.test(state.graphError)) {
+    const hint = document.createElement("p");
+    hint.textContent = "On a fresh install, rerun runtime_setup.py so Seeknal is precompiled, then retry.";
+    panel.append(hint);
+  }
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", () => { void refreshGraph(); });
+  panel.append(retry);
+  root.append(panel);
 }
 
 async function refreshWorkspaceState() {
