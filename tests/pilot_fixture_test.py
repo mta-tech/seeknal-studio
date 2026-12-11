@@ -48,7 +48,8 @@ class PilotFixtureTests(unittest.TestCase):
     def test_credential_is_not_copied_into_pilot_project(self):
         for path in PILOT.rglob("*"):
             if path.is_file():
-                self.assertNotIn("sumopod-ai-api-key", path.read_text(errors="ignore"))
+                # No key-file path or key-shaped value from any provider.
+                self.assertNotRegex(path.read_text(errors="ignore"), r"api-key\b|\bsk-[A-Za-z0-9_-]{16,}|\bAIza[A-Za-z0-9_-]{20,}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """One-shot real model → draft → review → apply → run acceptance pilot.
 
-This test intentionally makes a real Sumopod request. It never opens the API
+This test intentionally makes a real request to the AI provider configured in
+Studio (it requires one). It never opens the API
 key file itself; the owned Studio worker is the only credential reader.
 """
 
@@ -154,8 +155,7 @@ def main() -> None:
     environment.pop("ATLAS_API_URL", None)
     environment.pop("ATLAS_PORTAL_URL", None)
     receipt: dict[str, object] = {
-        "provider": "Sumopod OpenAI-compatible",
-        "model": "deepseek-v4.1-flash:netra",
+        "provider": "configured in Studio",
         "project": str(PILOT),
         "input": "synthetic local CSV (6 orders, 3 customers)",
         "credential_evidence": "backend-only key file; value not read or recorded by test",
@@ -180,8 +180,9 @@ def main() -> None:
             "owned agent readiness",
         )
         assert status.get("mode") == "owned", status
-        assert status.get("provider") == "openai", status
-        assert status.get("model") == "deepseek-v4.1-flash:netra", status
+        # Whatever provider is configured; the receipt records which one.
+        assert status.get("provider") and status.get("model"), status
+        receipt.update(provider=status["provider"], model=status["model"])
         assert status.get("project_verified") is True, status
         assert Path(status.get("project_path", "")).resolve() == PILOT.resolve(), status
         assert status.get("capabilities", {}).get("draft_only") is True, status

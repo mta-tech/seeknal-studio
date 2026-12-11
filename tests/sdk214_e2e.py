@@ -307,7 +307,7 @@ def run_one_real_agent_turn(base: str, receipt: dict[str, Any]) -> None:
         lambda: api(base, f"/api/agent/sessions/{quote(ask['session_id'])}?turn_id={quote(ask['turn_id'])}", timeout=20)[1],
         lambda value: value.get("status") in TERMINAL, timeout=60, label="real 2.14 agent turn",
     )
-    assert_that(session.get("status") == "succeeded", "real DeepSeek turn failed", session)
+    assert_that(session.get("status") == "succeeded", "real provider turn failed", session)
     tools = [event.get("data", {}).get("name") for event in session.get("events", []) if event.get("type") == "tool_call"]
     allowed = set(status.get("capabilities", {}).get("tools", []))
     assert_that("read_pipeline" in tools and set(tools) <= allowed, "real turn used unexpected safe tools", {"tools": tools, "allowed": sorted(allowed)})
@@ -319,7 +319,7 @@ def run_one_real_agent_turn(base: str, receipt: dict[str, Any]) -> None:
     assert_that(ui["answers"] == 1 and ui["statuses"] == 1 and not ui["overflow"], "real agent UI duplicated or overflowed", ui)
     assert_that(not ui["bodyHasKey"], "credential-like value reached DOM")
     browser(["screenshot", str(EVIDENCE / "sdk214-real-agent-1584x992.png")])
-    record(receipt, "one real DeepSeek turn used verified 2.14 safe tools and deduplicated UI", {
+    record(receipt, "one real provider turn used verified 2.14 safe tools and deduplicated UI", {
         "model": status.get("model"), "sdk_version": status.get("sdk_version"),
         "sdk_module_file": status.get("sdk_module_file"), "tools": tools,
         "event_types": [event.get("type") for event in session.get("events", [])],
@@ -348,7 +348,7 @@ def replay_observed_agent_ui(base: str, receipt: dict[str, Any]) -> None:
           ],answer:terminal?__ANSWER__:null}),{status:200,headers:{'Content-Type':'application/json'}})}
         return original(input,init)};
       Object.assign(studio.state.agent,{mode:'owned',configured:true,healthy:true,ready:true,project_verified:true,
-        project_path:studio.state.project.project_path,capabilities:{draft_only:true},model:'deepseek-v4.1-flash:netra'});
+        project_path:studio.state.project.project_path,capabilities:{draft_only:true},model:'example-model'});
       return true})()'''.replace("__ANSWER__", json.dumps(answer))
     browser_eval(replay_script)
     browser_eval(f"studio.askAgent({json.dumps(AGENT_PROMPT)},{{context:{{mode:'build'}}}})")

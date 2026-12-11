@@ -64,8 +64,8 @@ Python pipeline execution uses the bundled uv: Studio puts `tools/` first on
 PATH, binds uv children to the bundled interpreter and sets
 `UV_PYTHON_DOWNLOADS=never`, so a different system Python cannot silently
 change ABI. The user's uv configuration and normal project governance
-configuration remain intact. The AI pilot still reads its provider key from
-`~/sumopod-ai-api-key` on the host.
+configuration remain intact. The AI agent reads the key file the user configured
+for their provider; the bundle contains none.
 
 ### Pruned runtime files
 

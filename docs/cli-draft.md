@@ -1,6 +1,6 @@
 # Native CLI drafts and agent-panel fixes
 
-Studio now resolves the native CLI from its managed Seeknal 2.14.0 runtime. It does not discover `~/project/mta/signal` by default and does not silently fall back to the editable Seeknal 2.12.0 checkout. An explicit runtime override is supported only when it proves the same 2.14.0 distribution and module origin. See [Seeknal 2.14 managed runtime](runtime-2.14.md).
+Studio now resolves the native CLI from its managed Seeknal 2.14.0 runtime. It does not discover an adjacent Signal checkout by default and does not silently fall back to the editable Seeknal 2.12.0 checkout. An explicit runtime override is supported only when it proves the same 2.14.0 distribution and module origin. See [Seeknal 2.14 managed runtime](runtime-2.14.md).
 
 Select **New draft** in the explorer’s **Drafts** section, or **File → New pipeline node…**, to open the native scaffold form. Choose a node type from the installed Seeknal runtime, enter a name and optional description, and select YAML or a supported Python template. Python dependencies are passed as a single CLI value.
 
@@ -36,6 +36,6 @@ The reported screenshot was reproduced using isolated synthetic UUID/CSV content
 
 The original CLI/draft receipts and screenshots are under `evidence/cli-draft/`. Final managed-runtime acceptance retains the native YAML and Python scaffolds, save, three-row dry-run preview, exact apply, explicit run, persistent REPL, project menu, post-Apply worker rebind, and agent-answer deduplication behavior on Seeknal 2.14.0. The deterministic end-to-end receipt passes 7/7 checks.
 
-One real DeepSeek turn on the managed 2.14.0 runtime is preserved in `evidence/seeknal-2.14/real-agent-turn-observation.json`. Final replay used that observed event shape without another provider request; it does not claim a new full model turn after the final source hash and does not recover the closed earlier chat.
+One real provider turn on the managed 2.14.0 runtime is preserved in `evidence/seeknal-2.14/real-agent-turn-observation.json`. Final replay used that observed event shape without another provider request; it does not claim a new full model turn after the final source hash and does not recover the closed earlier chat.
 
 The app rebuilt for this work was a local, unsigned development application whose bundle copied a managed-runtime configuration pointing to the external `.runtime/venv`; it did not contain a runtime of its own. Native package QA passed 2/2 checks on that build: 12 sources plus the runtime configuration matched the frozen source, the managed 2.14.0 backend launched, and closing the launcher stopped it. See `evidence/seeknal-2.14/package-receipt.json`. Since commit `d99efd3` the builder bundles a relocatable runtime instead; that receipt does not verify it (see [the distribution contract](studio-v1-distribution.md)).

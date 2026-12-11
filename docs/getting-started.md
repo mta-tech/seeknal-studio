@@ -75,11 +75,12 @@ Edits to a pipeline file go through **Dry run changes** and then **Save changes*
 
 Open **Configuration** in the activity rail and find **Owned local agent**.
 
+Studio has no built-in AI provider: the agent stays **Setup required**, and nothing contacts a provider, until you save one. You need your own key (or a local Ollama server).
+
 1. Choose a **Provider** preset:
 
    | Preset | What you need |
    | --- | --- |
-   | Sumopod (MTA), the default | A Sumopod key. Model `deepseek-v4.1-flash:netra`, base URL `https://ai.sumopod.com/v1`. |
    | OpenAI | An OpenAI API key. Leave the base URL empty for api.openai.com. |
    | Anthropic | An Anthropic API key; base URL optional (for a proxy). |
    | Google Gemini | A Gemini API key. No base URL. |
@@ -90,8 +91,9 @@ Open **Configuration** in the activity rail and find **Owned local agent**.
 3. Put the key, and nothing else, in a file only you can read, and enter its path in **API key file**:
 
    ```sh
-   printf '%s' 'paste-your-key-here' > ~/openai-api-key   # or edit the file in an editor
-   chmod 600 ~/openai-api-key
+   mkdir -p ~/.config/seeknal-studio
+   printf '%s' 'paste-your-key-here' > ~/.config/seeknal-studio/openai-api-key   # or use an editor
+   chmod 600 ~/.config/seeknal-studio/openai-api-key
    ```
 
    The file must be a regular file (not a symlink), mode `600`, at most 4 KB, and contain only the key on one line. Studio reads it only in its backend; the key never reaches the browser, status responses, or logs. Prefer an editor over `printf` if your shell history is shared.

@@ -42,7 +42,7 @@ class RuntimeResolverTests(unittest.TestCase):
         self.assertEqual("seeknal", actual.sdk_root.name)
         self.assertEqual("__init__.py", actual.module_file.name)
         self.assertIn("site-packages", actual.module_file.parts)
-        self.assertNotIn("/project/mta/signal/src/", str(actual.module_file))
+        self.assertNotIn("/signal/src/", str(actual.module_file))
 
     def test_default_config_resolves_managed_runtime(self) -> None:
         actual = resolve_runtime(environ={})

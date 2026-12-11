@@ -41,7 +41,8 @@ from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E4
 from remote_workspace import SERVER_FILES, server_bundle  # noqa: E402
 
 
-HOST = os.environ.get("SEEKNAL_STUDIO_V1_SSH_HOST", "fitra@100.73.79.64")
+# The SSH host (user@host or an ~/.ssh/config alias) must be given explicitly.
+HOST = os.environ.get("SEEKNAL_STUDIO_V1_SSH_HOST", "")
 PYTHON = ROOT / ".runtime" / "venv" / "bin" / "python"
 EVIDENCE = ROOT / "evidence" / "studio-v1"
 RECEIPT = EVIDENCE / "ssh-e2e.json"
@@ -1296,6 +1297,7 @@ def half_open(
 
 def main() -> None:
     global BASE
+    assert_that(bool(HOST), "set SEEKNAL_STUDIO_V1_SSH_HOST to the SSH host", HOST)
     assert_that(PYTHON.is_file(), "managed runtime is missing", PYTHON)
     assert_that(shutil.which("agent-browser"), "agent-browser is missing")
     assert_that(

@@ -95,8 +95,8 @@ class RemoteValidationTests(unittest.TestCase):
         for value in ("-oProxyCommand=touch /tmp/x", "user@host;rm -rf ~", "host name", "", "@host", None):
             with self.assertRaises(ValueError, msg=value):
                 validate_host(value)
-        self.assertEqual("fitra@100.73.79.64", validate_host(" fitra@100.73.79.64 "))
-        self.assertEqual("legion", validate_host("legion"))
+        self.assertEqual("user@203.0.113.10", validate_host(" user@203.0.113.10 "))
+        self.assertEqual("devbox", validate_host("devbox"))
 
     def test_port_and_path_validation(self):
         self.assertIsNone(validate_ssh_port(""))
@@ -111,15 +111,15 @@ class RemoteValidationTests(unittest.TestCase):
                 validate_remote_path(value)
 
     def test_ssh_command_ends_options_before_host(self):
-        target = RemoteTarget.checked("fitra@legion", "/srv/demo", "2222")
+        target = RemoteTarget.checked("user@devbox", "/srv/demo", "2222")
         command = ssh_command(target, "echo ok", "-N")
         self.assertIn("BatchMode=yes", command)
         self.assertEqual(["-p", "2222"], command[command.index("-p"):command.index("-p") + 2])
-        self.assertEqual(["-N", "--", "fitra@legion", "echo ok"], command[-4:])
-        self.assertEqual("fitra@legion:2222:/srv/demo", target.location)
+        self.assertEqual(["-N", "--", "user@devbox", "echo ok"], command[-4:])
+        self.assertEqual("user@devbox:2222:/srv/demo", target.location)
 
     def test_descriptor_round_trip_revalidates(self):
-        target = RemoteTarget.checked("legion", "/srv/demo", None, workspace_id="w1", name="Demo")
+        target = RemoteTarget.checked("devbox", "/srv/demo", None, workspace_id="w1", name="Demo")
         self.assertEqual(target, RemoteTarget.from_json(json.loads(json.dumps(target.to_json()))))
         with self.assertRaises(ValueError):
             RemoteTarget.from_json({**target.to_json(), "host": "-oProxyCommand=x"})
@@ -152,7 +152,7 @@ class RemoteRegistryTests(unittest.TestCase):
         self.probes.append(target)
         if "missing" in target.path:
             raise ValueError("remote directory is not a Seeknal project")
-        path = target.path.replace("~", "/home/fitra", 1)
+        path = target.path.replace("~", "/home/user", 1)
         return RemoteTarget(target.host, path, target.ssh_port, target.workspace_id, target.name)
 
     def service(self, *, remote: RemoteTarget | None = None, busy=lambda: []) -> ProjectService:
@@ -164,27 +164,27 @@ class RemoteRegistryTests(unittest.TestCase):
 
     def test_save_canonicalizes_and_rejects_duplicates(self):
         service = self.service()
-        saved = service.save_workspace("Legion", "~/demo", None, "fitra@legion", "")
+        saved = service.save_workspace("Devbox", "~/demo", None, "user@devbox", "")
         self.assertEqual("ssh", saved["kind"])
-        self.assertEqual("/home/fitra/demo", saved["path"])
-        self.assertEqual("fitra@legion:/home/fitra/demo", saved["location"])
+        self.assertEqual("/home/user/demo", saved["path"])
+        self.assertEqual("user@devbox:/home/user/demo", saved["location"])
         self.assertFalse(saved["current"])
         stored = json.loads(self.config.read_text())["workspaces"][0]
         self.assertEqual({"id", "name", "kind", "host", "path"}, set(stored))
         self.assertEqual(0o600, self.config.stat().st_mode & 0o777)
         with self.assertRaisesRegex(ValueError, "already saved"):
-            service.save_workspace("Again", "/home/fitra/demo", None, "fitra@legion")
+            service.save_workspace("Again", "/home/user/demo", None, "user@devbox")
         with self.assertRaisesRegex(ValueError, "already saved"):
-            service.save_workspace("Port 22", "/home/fitra/demo", None, "fitra@legion", "22")
+            service.save_workspace("Port 22", "/home/user/demo", None, "user@devbox", "22")
         with self.assertRaisesRegex(ValueError, "not a Seeknal project"):
-            service.save_workspace("Missing", "/home/fitra/missing", None, "fitra@legion")
+            service.save_workspace("Missing", "/home/user/missing", None, "user@devbox")
         with self.assertRaisesRegex(ValueError, "SSH port requires"):
             service.save_workspace("Local", str(self.current), None, None, "2222")
         self.assertEqual(1, len(json.loads(self.config.read_text())["workspaces"]))
 
     def test_editing_remote_entry_to_local_drops_remote_fields(self):
         service = self.service()
-        saved = service.save_workspace("Legion", "/srv/demo", None, "legion", "2222")
+        saved = service.save_workspace("Devbox", "/srv/demo", None, "devbox", "2222")
         self.assertEqual(2222, saved["ssh_port"])
         service.save_workspace("Now local", str(self.current), saved["id"])
         stored = json.loads(self.config.read_text())["workspaces"][0]
@@ -192,7 +192,7 @@ class RemoteRegistryTests(unittest.TestCase):
 
     def test_open_remote_probes_and_writes_remote_control_without_touching_last(self):
         service = self.service()
-        saved = service.save_workspace("Legion", "/srv/demo", None, "legion")
+        saved = service.save_workspace("Devbox", "/srv/demo", None, "devbox")
         self.probes.clear()
         target, status = service.prepare_workspace_switch(saved["id"])
         assert isinstance(target, RemoteTarget)
@@ -207,13 +207,13 @@ class RemoteRegistryTests(unittest.TestCase):
 
     def test_busy_remote_work_blocks_switch(self):
         service = self.service(busy=lambda: ["pipeline job"])
-        saved = service.save_workspace("Legion", "/srv/demo", None, "legion")
+        saved = service.save_workspace("Devbox", "/srv/demo", None, "devbox")
         with self.assertRaisesRegex(RuntimeError, "pipeline job"):
             service.prepare_workspace_switch(saved["id"])
 
     def test_remote_current_is_reported_and_cannot_reopen(self):
-        saved = self.service().save_workspace("Legion", "/srv/demo", None, "legion")
-        remote = RemoteTarget("legion", "/srv/demo", None, saved["id"], "Legion")
+        saved = self.service().save_workspace("Devbox", "/srv/demo", None, "devbox")
+        remote = RemoteTarget("devbox", "/srv/demo", None, saved["id"], "Devbox")
         service = self.service(remote=remote)
         local = service.save_workspace("Local", str(self.current))
         status = service.workspaces_status()
@@ -229,18 +229,18 @@ class RemoteRegistryTests(unittest.TestCase):
 
     def test_probe_results_are_reused_inside_the_work_lock(self):
         service = self.service()
-        probed = service.probe_workspace_request("legion", "~/demo", "")
+        probed = service.probe_workspace_request("devbox", "~/demo", "")
         self.assertEqual(1, len(self.probes))
-        saved = service.save_workspace("Legion", "~/demo", None, "legion", "", probed)
+        saved = service.save_workspace("Devbox", "~/demo", None, "devbox", "", probed)
         self.assertEqual(1, len(self.probes))
-        self.assertEqual("/home/fitra/demo", saved["path"])
+        self.assertEqual("/home/user/demo", saved["path"])
         ahead = service.probe_workspace(saved["id"])
         self.assertEqual(2, len(self.probes))
         target, _ = service.prepare_workspace_switch(saved["id"], ahead)
         self.assertEqual(2, len(self.probes))
         self.assertEqual(ahead, target)
         assert ahead is not None
-        stale = RemoteTarget(ahead.host, "/home/fitra/old", ahead.ssh_port, ahead.workspace_id, ahead.name)
+        stale = RemoteTarget(ahead.host, "/home/user/old", ahead.ssh_port, ahead.workspace_id, ahead.name)
         target, _ = service.prepare_workspace_switch(saved["id"], stale)
         self.assertEqual(3, len(self.probes))
         self.assertEqual(ahead, target)
@@ -301,7 +301,7 @@ class RemoteLauncherFallbackTests(unittest.TestCase):
                 auth = {TOKEN_HEADER: secret}
                 self.assertEqual(403, request(port, "/api/workspaces")[0])
                 first = wait_for(lambda: request(port, "/api/workspaces", headers=auth)[1])
-                status, saved = request(port, "/api/workspaces", {"name": "Legion", "host": "legion", "path": "/srv/demo"}, auth)
+                status, saved = request(port, "/api/workspaces", {"name": "Devbox", "host": "devbox", "path": "/srv/demo"}, auth)
                 self.assertEqual(200, status, saved)
                 status, opened = request(port, "/api/workspaces/open", {"id": saved["workspace"]["id"]}, auth)
                 self.assertEqual(202, status, opened)
@@ -312,7 +312,7 @@ class RemoteLauncherFallbackTests(unittest.TestCase):
                 ), timeout=60)
                 self.assertEqual("local", after["current"]["kind"])
                 self.assertEqual(str(project.resolve()), after["current"]["path"])
-                self.assertIn("Could not open remote workspace Legion", after["notice"])
+                self.assertIn("Could not open remote workspace Devbox", after["notice"])
                 self.assertIn("simulated remote upload failure", after["notice"])
                 state = request(port, "/api/state", headers=auth)[1]
                 self.assertEqual(after["notice"], state["notice"])
@@ -381,7 +381,7 @@ class GatewayHarness(unittest.TestCase):
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
         self.listener = socket.create_server(("127.0.0.1", 0)) if self.shared_listener else None
         self.port = self.listener.getsockname()[1] if self.listener else free_port()
-        target = RemoteTarget("legion", "/srv/demo", None, "w1", "Legion")
+        target = RemoteTarget("devbox", "/srv/demo", None, "w1", "Devbox")
         env = dict(os.environ)
         env.update(
             SEEKNAL_STUDIO_PORT=str(self.port),
@@ -427,8 +427,8 @@ class RemoteGatewayTests(GatewayHarness):
         status, state = request(self.port, "/api/state")
         self.assertEqual(200, status)
         self.assertEqual("/srv/demo", state["project_path"])
-        self.assertEqual("legion:/srv/demo", state["remote"]["location"])
-        self.assertEqual("legion", state["remote"]["host"])
+        self.assertEqual("devbox:/srv/demo", state["remote"]["location"])
+        self.assertEqual("devbox", state["remote"]["host"])
         self.assertEqual({"host": "127.0.0.1:40123", "token": Upstream.token},
                          {key: Upstream.seen[-1][key] for key in ("host", "token")})
 
@@ -449,7 +449,7 @@ class RemoteGatewayTests(GatewayHarness):
         status, workspaces = request(self.port, "/api/workspaces")
         self.assertEqual(200, status)
         self.assertEqual("ssh", workspaces["current"]["kind"])
-        self.assertEqual("legion", workspaces["current"]["host"])
+        self.assertEqual("devbox", workspaces["current"]["host"])
         self.assertFalse(workspaces["can_switch"])
         self.assertFalse(any(seen["path"] == "/api/workspaces" for seen in Upstream.seen))
 
@@ -504,7 +504,7 @@ class RemoteGatewayBrowserAccessTests(GatewayHarness):
         ))
         self.assertEqual(200, self.raw("/", headers=self.cookie())[0])
         status, state = request(self.port, "/api/state", headers=self.cookie())
-        self.assertEqual((200, "legion"), (status, state["remote"]["host"]))
+        self.assertEqual((200, "devbox"), (status, state["remote"]["host"]))
         status, job = request(self.port, "/api/jobs", {"action": "run"}, headers=self.cookie())
         self.assertEqual(202, status)
         self.assertEqual(2, len(Upstream.seen))
@@ -553,7 +553,7 @@ class GatewayListenerHandoffTests(GatewayHarness):
         self.start_gateway()
         waiting.join(timeout=30)
         self.assertEqual(200, queued["result"][0])
-        self.assertEqual("legion", queued["result"][1]["remote"]["host"])
+        self.assertEqual("devbox", queued["result"][1]["remote"]["host"])
 
 
 class InstallLoaderTests(unittest.TestCase):
@@ -622,7 +622,7 @@ class ProjectLockTests(unittest.TestCase):
             log = open(Path(name) / "service.log", "w+")
             self.addCleanup(log.close)
             session = remote_workspace.RemoteSession(
-                RemoteTarget("fitra@example.invalid", "/srv/project", None, None, None), log=log, socket_dir=Path(name),
+                RemoteTarget("user@example.invalid", "/srv/project", None, None, None), log=log, socket_dir=Path(name),
             )
             self.addCleanup(session._stopping.set)
             with mock.patch.object(remote_workspace, "ssh_command", lambda *_args: [str(PYTHON), "-c", fake_host]):

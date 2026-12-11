@@ -69,13 +69,7 @@ This behavior isolates the synthetic fixture. It does not relax production gover
 
 ## Draft SQL with AI
 
-The current owned agent configuration remains:
-
-| Setting | Value |
-| --- | --- |
-| Provider protocol | OpenAI-compatible Sumopod |
-| Model | `deepseek-v4.1-flash:netra` |
-| Key file | `~/sumopod-ai-api-key` |
+The owned agent uses the provider, model and key file configured in **Configuration → Owned local agent** (see the README's [Owned AI agent](../README.md#owned-ai-agent)); Studio has no built-in provider.
 
 The backend reads the key file. The browser receives readiness and identity metadata, never the key value.
 
@@ -146,7 +140,7 @@ This action fills the REPL editor. It does not run the query, save the YAML, cre
 3. Enter SQL or a supported REPL command.
 4. Select **Run** or press `⌘Enter`/`Ctrl+Enter`.
 
-Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials—including Sumopod and other model API keys or tokens—are removed from the REPL environment.
+Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials—model API keys and tokens—are removed from the REPL environment.
 
 The REPL is a read-only data-inspection surface. It does not expose a shell or pipeline execution control.
 
@@ -183,7 +177,7 @@ The current deliverable remains a local development build. Since commit `d99efd3
 - automatic updates; or
 - an LSP, semantic refactoring engine, or code-intelligence server.
 
-The Sumopod model and backend-private key-file contract are unchanged. The new workflow does not broaden agent authority or production data access.
+The backend-private key-file contract is unchanged. The new workflow does not broaden agent authority or production data access.
 
 ## Verification evidence
 

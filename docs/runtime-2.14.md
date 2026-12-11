@@ -69,7 +69,7 @@ The runtime-specific commands above pass 7 resolver tests and 5 SDK compatibilit
 
 The final deterministic browser acceptance passes 7/7 checks. It verifies the managed PyPI SDK identity, real YAML and Python CLI scaffolds, a three-row dry-run preview, exact apply, explicit run, persistent REPL results, a fresh worker nonce after the Apply fingerprint change, project-switch isolation, and unchanged canonical fixtures. See [`evidence/seeknal-2.14/e2e-receipt.json`](../evidence/seeknal-2.14/e2e-receipt.json).
 
-One real DeepSeek turn was observed on managed Seeknal 2.14.0 before the final rebind delta and preserved in [`real-agent-turn-observation.json`](../evidence/seeknal-2.14/real-agent-turn-observation.json). The final run replayed that observed event shape to verify one answer, one terminal status, and stable scrolling without making another provider request. This proves deterministic UI handling of the real event shape; it does not claim a fresh full model turn after the final source hash.
+One real provider turn was observed on managed Seeknal 2.14.0 before the final rebind delta and preserved in [`real-agent-turn-observation.json`](../evidence/seeknal-2.14/real-agent-turn-observation.json). The final run replayed that observed event shape to verify one answer, one terminal status, and stable scrolling without making another provider request. This proves deterministic UI handling of the real event shape; it does not claim a fresh full model turn after the final source hash.
 
 ## Runtime modes
 

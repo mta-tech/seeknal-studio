@@ -4,7 +4,7 @@ Seeknal Studio is a local desktop workbench for building and running Seeknal pip
 
 The included projects use synthetic local CSV data. Studio does not connect to production data by default.
 
-**New here? Read [Getting started](docs/getting-started.md).** Quickstart on macOS or Linux with `git` and `uv`:
+**New here? Read [Getting started](docs/getting-started.md)** and the [1.0.0 release notes](docs/releases/v1.0.0.md). Quickstart on macOS or Linux with `git` and `uv`:
 
 ```sh
 uv python install 3.11
@@ -54,7 +54,7 @@ Running Studio from this checkout currently expects:
 - the Studio-managed Seeknal 2.14.0 runtime at `.runtime/venv`;
 - for the desktop window only, the source-built Webframe binary at `../webframe-evaluation/bin/webframe` (or `SEEKNAL_WEBFRAME`). Browser mode (`--browser`) does not need it;
 - `uv` plus a Python 3.11 or newer interpreter to create the managed runtime; and
-- for the AI agent, an owner-only key file for the configured provider (by default a Sumopod key in `~/sumopod-ai-api-key`), or a local Ollama server.
+- for the AI agent, your own provider key in an owner-only file, or a local Ollama server. Studio has no built-in provider.
 
 Create or resynchronize the runtime from the hash-locked dependency set, then verify its identity:
 
@@ -68,10 +68,10 @@ python3 runtime_setup.py --check
 
 The legacy `SEEKNAL_SIGNAL` setting is now an explicit override, not the default. `SEEKNAL_RUNTIME_PYTHON`, `SEEKNAL_SIGNAL`, or `SEEKNAL_STUDIO_RUNTIME_CONFIG` may select another runtime only when that interpreter independently proves Seeknal 2.14.0. These overrides apply only when running from the checkout; the packaged app uses its bundled runtime. Studio's jobs, lint worker, editor bridge and REPL inherit only an allowlist of `PYTHON*` variables (such as `PYTHONUNBUFFERED`), so a `PYTHONPATH` or `PYTHONWARNINGS` set in your shell does not reach them. See [docs/runtime-2.14.md](docs/runtime-2.14.md) for setup, provenance, override, test, and local app-bundle boundaries.
 
-Protect the existing key file:
+Protect your provider key file (see [Owned AI agent](#owned-ai-agent)):
 
 ```sh
-chmod 600 ~/sumopod-ai-api-key
+chmod 600 ~/.config/seeknal-studio/openai-api-key
 ```
 
 To open the verified synthetic pilot, double-click **Open Seeknal Pilot.command**, or run:
@@ -131,18 +131,17 @@ Limitations:
 
 Studio starts its own agent worker. You do not need to start a separate Seeknal gateway or export a gateway URL.
 
-Choose the provider in **Configuration → Owned local agent**, then select **Save & verify**:
+Studio ships without an AI provider. Until you choose one in **Configuration → Owned local agent** and select **Save & verify**, the agent shows **Setup required** and Studio contacts no provider. The AI features need your own provider key (or a local Ollama server).
 
-| Preset | Provider | Default model | Base URL | Key file |
+| Preset | Provider | Suggested model | Base URL | Key file (suggested path) |
 | --- | --- | --- | --- | --- |
-| Sumopod (MTA), the default | OpenAI-compatible | `deepseek-v4.1-flash:netra` | `https://ai.sumopod.com/v1` | `~/sumopod-ai-api-key` |
-| OpenAI | OpenAI | `gpt-4o` | empty (api.openai.com) | required |
-| Anthropic | Anthropic | `claude-sonnet-4-6` | optional, for a proxy | required |
-| Google Gemini | Google (`GOOGLE_API_KEY`) | `gemini-2.5-flash` | none | required |
+| OpenAI | OpenAI | `gpt-4o` | empty (api.openai.com) | `~/.config/seeknal-studio/openai-api-key` |
+| Anthropic | Anthropic | `claude-sonnet-4-6` | optional, for a proxy | `~/.config/seeknal-studio/anthropic-api-key` |
+| Google Gemini | Google (`GOOGLE_API_KEY`) | `gemini-2.5-flash` | none | `~/.config/seeknal-studio/gemini-api-key` |
 | Ollama (local) | Ollama | `llama3.1` | `http://localhost:11434/v1` | none |
-| Custom OpenAI-compatible | OpenAI-compatible | you choose | required | required |
+| Custom OpenAI-compatible | OpenAI-compatible (vLLM, LM Studio, LiteLLM, a company gateway) | you choose | required | `~/.config/seeknal-studio/custom-api-key` |
 
-The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), at most 4 KB, and hold the key alone on one line without spaces (so, for example, an SSH private key is refused). Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). An existing Sumopod configuration keeps working unchanged.
+The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), at most 4 KB, and hold the key alone on one line without spaces (so, for example, an SSH private key is refused). Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). A configuration saved by an earlier Studio version (an OpenAI-compatible endpoint with its own base URL) keeps working and appears as **Custom OpenAI-compatible**.
 
 The managed runtime includes the OpenAI, Anthropic and Google clients (OpenAI also serves Ollama and custom endpoints). A runtime created before the `anthropic` package was added to the lock needs `python3 runtime_setup.py --python "$(uv python find 3.11)"` once; until then the **Anthropic** preset fails verification with a message saying so.
 
@@ -196,18 +195,18 @@ The fixed synthetic pilot remains isolated only while its verified authority fil
 In the workspace form, set **Location** to **SSH remote host**, enter the host as `user@host` or an `~/.ssh/config` alias (optional port), and the remote project directory (`/…` or `~/…`). Saving checks the host over SSH and stores the canonical remote path. Opening it works like VS Code Remote-SSH: the whole project-bound backend (pipeline jobs, graph, previews, SQL REPL, agent) runs on the host, next to the data.
 
 - Authentication uses your existing SSH keys and agent with `BatchMode=yes`. Studio never prompts for or stores passwords.
-- First open uploads the Studio backend to `~/.cache/seeknal-studio/server/<content-hash>/` and builds the pinned runtime (`requirements-runtime.lock.txt`, Seeknal 2.14.0, Python 3.11 via `uv`) under `~/.cache/seeknal-studio/runtimes/<lock-hash>/`. This took about 30 s on FK-Legion. Later opens take about 2 s. The host needs `python3` and `uv`.
+- First open uploads the Studio backend to `~/.cache/seeknal-studio/server/<content-hash>/` and builds the pinned runtime (`requirements-runtime.lock.txt`, Seeknal 2.14.0, Python 3.11 via `uv`) under `~/.cache/seeknal-studio/runtimes/<lock-hash>/`. This took about 30 s on our Linux test host. Later opens take about 2 s. The host needs `python3` and `uv`.
 - The remote backend binds an OS-assigned loopback port on the host and accepts only requests carrying a random per-session token. The token is sent over the SSH channel, never on a command line. On this Mac, the SSH forward ends in a Unix socket inside the launcher's private 0700 directory. A local gateway serves the UI, the saved-workspace list, and switching, so you can always switch back to a local project.
 - The session sends a heartbeat every 10 s. If the host stops hearing it for 45 s, for example after the laptop sleeps or changes networks, it stops the backend and its workers. Only one backend at a time can hold a remote project.
 - Closing the window, quitting, or switching away stops the remote backend. After a lost connection the launcher reconnects at most once per 5 minutes. If opening or reconnecting fails, it reopens the last local project and shows the error.
-- Agent provider credentials are read on the host (for example `~/sumopod-ai-api-key` there). Nothing is copied from this Mac.
+- Agent provider settings and the key file are the host's (configure the provider while the remote workspace is open). Nothing is copied from this Mac.
 - Remote workspaces are never used as the startup project, so launching Studio never depends on the network.
 
-Live acceptance: `python tests/remote_ssh_e2e.py` (defaults to `fitra@100.73.79.64` and `~/project/seeknal-studio-remote-demo`; receipt in `evidence/remote-ssh/receipt.json`).
+Live acceptance: `python tests/remote_ssh_e2e.py` (set `SEEKNAL_REMOTE_E2E_HOST` to the SSH host; the remote project defaults to `~/project/seeknal-studio-remote-demo`; receipt in `evidence/remote-ssh/receipt.json`).
 
 ### Several Studios on one project
 
-Studio backends that open the same project directory (two accounts on one SSH host, a local Studio and a remote one over a shared directory, an orphaned backend) exclude each other through `.seeknal/studio.lock`. Pipeline jobs (run, validate, plan, lineage, validate-draft, apply-draft, CLI draft creation), editor saves, editor prepare and draft creation, and `.env` saves take the lock without waiting and hold it only while they run. A queued job holds it from acceptance until it finishes. If another Studio is working, the request fails at once with a message such as `Another Studio is running 'run' in this project (fitra on legion, pid 1234, since 10:42). Try again when it finishes.` The lock is released when the operation ends, fails, times out or is cancelled, and by the OS if the backend dies; a pipeline process the backend started shares the lock, so an orphaned run keeps other Studios out until it exits.
+Studio backends that open the same project directory (two accounts on one SSH host, a local Studio and a remote one over a shared directory, an orphaned backend) exclude each other through `.seeknal/studio.lock`. Pipeline jobs (run, validate, plan, lineage, validate-draft, apply-draft, CLI draft creation), editor saves, editor prepare and draft creation, and `.env` saves take the lock without waiting and hold it only while they run. A queued job holds it from acceptance until it finishes. If another Studio is working, the request fails at once with a message such as `Another Studio is running 'run' in this project (user on devbox, pid 1234, since 10:42). Try again when it finishes.` The lock is released when the operation ends, fails, times out or is cancelled, and by the OS if the backend dies; a pipeline process the backend started shares the lock, so an orphaned run keeps other Studios out until it exits.
 
 - The lock uses `flock`, not POSIX record locks. Those are dropped as soon as the process closes any descriptor for the file, which reading the holder record would do. Anyone who can open the lock file can hold it, so it is never accessible to other accounts outside the group: Studio creates `.seeknal` as 0770 and the lock file as 0660, both narrowed by the umask (umask `002` keeps a group-shared project lockable by every member; `022` gives 0750/0640), and removes "other" permissions from an existing lock file it owns. Write access to a project inherently lets an account block Studio there, for example by holding the lock or replacing files. A lock file another account created read-only still locks, without a holder record. A symlink, hard link, FIFO or other non-regular lock path is refused. The holder record is untrusted: only bounded, printable, well-typed fields are shown.
 - When the lock is held but no record is left (for example by a background process an earlier run left behind, which inherited the lock from its pipeline process, or by an account that cannot write the record), Studio says so; the lock is released when that process exits.
@@ -267,11 +266,11 @@ External gateway health does not attest project identity. Studio labels that mod
 
 The final current-source Seeknal 2.14 gate passed. The deterministic end-to-end receipt records 7/7 checks: managed PyPI identity; replay of the preserved real-turn event shape without another provider request; real YAML and Python CLI scaffolds; a three-row dry-run preview; exact apply; explicit pipeline run; persistent REPL query; a fresh verified worker nonce after Apply; isolated project switching; and unchanged canonical fixtures. The separate native package receipt passes 2/2 checks: all 12 packaged sources plus `.runtime/runtime-config.json` match the frozen source, the packaged backend launches on managed Seeknal 2.14.0, and closing the launcher stops it. See the [2.14 end-to-end receipt](evidence/seeknal-2.14/e2e-receipt.json), [package receipt](evidence/seeknal-2.14/package-receipt.json), and [13-entry bundle manifest](evidence/seeknal-2.14/bundle-manifest.json).
 
-The preserved real-agent observation records one actual DeepSeek turn on managed Seeknal 2.14.0 before the final rebind delta. Final deterministic replay verified that observed event shape and the answer/status deduplication without issuing another user turn; it does not claim a fresh full provider turn after the final source hash. The frozen runtime uses `pydantic-ai-slim==1.107.9` and `pydantic-deep==0.3.31`. [Independent review](evidence/seeknal-2.14/code-review.md) approved the upgrade after 12 focused runtime/compatibility tests and the broader 69-test scoped set; managed-runtime Pyright reported zero errors and warnings, Ruff and compilation passed, and all 152 locked distributions were compatible.
+The preserved real-agent observation records one actual provider turn on managed Seeknal 2.14.0 before the final rebind delta. Final deterministic replay verified that observed event shape and the answer/status deduplication without issuing another user turn; it does not claim a fresh full provider turn after the final source hash. The frozen runtime uses `pydantic-ai-slim==1.107.9` and `pydantic-deep==0.3.31`. [Independent review](evidence/seeknal-2.14/code-review.md) approved the upgrade after 12 focused runtime/compatibility tests and the broader 69-test scoped set; managed-runtime Pyright reported zero errors and warnings, Ruff and compilation passed, and all 152 locked distributions were compatible.
 
 The adjacent dirty Signal checkout and its editable Seeknal 2.12.0 environment were not upgraded or modified. Studio's Pydantic AI 1.107 streaming/native-tool compatibility, managed-interpreter binding, and SDK identity checks live in Studio code rather than changes to Seeknal package source. See [the 2.14 runtime guide](docs/runtime-2.14.md) and [runtime receipt](evidence/seeknal-2.14/runtime-receipt.json).
 
-The current frozen source passed a 14-check end-to-end workflow covering the real Sumopod draft, dirty-buffer review, hash-bound dry run and apply, explicit pipeline run, persistent REPL, SQL-to-REPL provenance, output reload, project switching, cleanup, and unchanged canonical pilot fixtures. See the [IDE workflow receipt](evidence/ide-workflow/receipt.json).
+The current frozen source passed a 14-check end-to-end workflow covering the real model draft, dirty-buffer review, hash-bound dry run and apply, explicit pipeline run, persistent REPL, SQL-to-REPL provenance, output reload, project switching, cleanup, and unchanged canonical pilot fixtures. See the [IDE workflow receipt](evidence/ide-workflow/receipt.json).
 
 The manual dirty-buffer regression separately proves that draft creation and dry run do not write the source, while explicit Apply writes the exact reviewed snapshot. The architecture review additionally confirms that newer editor changes are preserved instead of discarded. See the [manual dirty-buffer receipt](evidence/ide-workflow/manual-dirty-regression.json), [native observation](evidence/ide-workflow/manual-dirty-apply.png), and [architecture review](evidence/ide-workflow/architecture-review.md).
 
@@ -301,9 +300,9 @@ The real provider-backed acceptance command is:
 env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u __PYVENV_LAUNCHER__ .runtime/venv/bin/python tests/pilot_e2e.py
 ```
 
-That command makes a real, billable Sumopod request. It recreates and mutates only `pilot/workspace/` from the source-only template and requires the configured key file.
+That command makes a real, billable request to the configured AI provider (configure one first). It recreates and mutates only `pilot/workspace/` from the source-only template and requires the configured key file.
 
-The frozen-source browser acceptance run succeeded with `deepseek-v4.1-flash:netra`. Its client UUID matched the runtime `turn_id`; it used only draft-safe tools, stopped before apply/run, displayed and validated the real diff, applied the exact reviewed SHA through an explicit action, ran the pipeline explicitly, and matched three output rows and lineage to the independent expected result. The receipt is [evidence/pilot/e2e-real.json](evidence/pilot/e2e-real.json); the earlier completed run remains in [evidence/pilot/e2e-real-first-success.json](evidence/pilot/e2e-real-first-success.json).
+The frozen-source browser acceptance run succeeded with the provider configured at the time. Its client UUID matched the runtime `turn_id`; it used only draft-safe tools, stopped before apply/run, displayed and validated the real diff, applied the exact reviewed SHA through an explicit action, ran the pipeline explicitly, and matched three output rows and lineage to the independent expected result. The receipt is [evidence/pilot/e2e-real.json](evidence/pilot/e2e-real.json); the earlier completed run remains in [evidence/pilot/e2e-real-first-success.json](evidence/pilot/e2e-real-first-success.json).
 
 A metamorphic check then added one synthetic paid order, observed the expected output change, restored the source, and recovered the original output. Native Webframe also loaded the verified project, real three-node graph, and three-row preview. See [evidence/pilot/e2e-metamorphic.json](evidence/pilot/e2e-metamorphic.json) and [evidence/pilot/e2e-native.json](evidence/pilot/e2e-native.json).
 

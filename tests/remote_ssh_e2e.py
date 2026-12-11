@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT))
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
 
 EVIDENCE = ROOT / "evidence" / "remote-ssh"
-HOST = os.environ.get("SEEKNAL_REMOTE_E2E_HOST", "fitra@100.73.79.64")
+# The SSH host (user@host or an ~/.ssh/config alias) must be given explicitly.
+HOST = os.environ.get("SEEKNAL_REMOTE_E2E_HOST", "")
 REMOTE_PATH = os.environ.get("SEEKNAL_REMOTE_E2E_PATH", "~/project/seeknal-studio-remote-demo")
 PORT = int(os.environ.get("SEEKNAL_REMOTE_E2E_PORT", "18871"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -116,6 +117,8 @@ def repl_count(table: str) -> int:
 
 
 def main() -> int:
+    if not HOST:
+        raise SystemExit("Set SEEKNAL_REMOTE_E2E_HOST to the SSH host (user@host or an ~/.ssh/config alias)")
     if EVIDENCE.exists():
         shutil.rmtree(EVIDENCE)
     EVIDENCE.mkdir(parents=True)
@@ -151,7 +154,7 @@ def main() -> int:
         check(status == 400 and "not a Seeknal project" in bad_path.get("error", ""), "non-project remote path rejected", bad_path)
         record("invalid remote registrations rejected", {"host_error": bad_host["error"], "path_error": bad_path["error"]})
 
-        status, saved = api("/api/workspaces", {"name": "Remote commerce (FK-Legion)", "host": HOST, "path": REMOTE_PATH})
+        status, saved = api("/api/workspaces", {"name": "Remote commerce (SSH)", "host": HOST, "path": REMOTE_PATH})
         check(status == 200, "remote workspace saved", saved)
         remote = saved["workspace"]
         check(remote["kind"] == "ssh" and remote["path"].startswith("/") and remote["host"] == HOST, "canonical remote entry", remote)

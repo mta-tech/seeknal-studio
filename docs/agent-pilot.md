@@ -18,28 +18,21 @@ The Studio service owns the worker process and closes it on cancellation or shut
 
 ## Provider configuration
 
-Studio's default is the Sumopod configuration the pilot was verified with:
+Studio has no built-in provider. On a fresh install the agent status is `not_configured`: no worker starts and no provider is contacted until the user saves a configuration. A configuration saved by an earlier version (an OpenAI-compatible endpoint with its own base URL) loads unchanged and is shown as **Custom OpenAI-compatible**.
 
-| Setting | Value |
-| --- | --- |
-| Provider adapter | OpenAI-compatible (`openai`) |
-| Base URL | `https://ai.sumopod.com/v1` |
-| Model | `deepseek-v4.1-flash:netra` |
-| API key file | `~/sumopod-ai-api-key` |
-
-**Configuration → Owned local agent** can select another provider supported by Seeknal 2.14: `openai` (native, or any OpenAI-compatible endpoint through its base URL), `anthropic` (optional base URL for a proxy), `google` (Gemini) and `ollama` (base URL, no key). `POST /api/agent/config` takes `provider`, `model`, `base_url` and `key_path`, and the backend validates them:
+**Configuration → Owned local agent** selects a provider supported by Seeknal 2.14: `openai` (native, or any OpenAI-compatible endpoint through its base URL), `anthropic` (optional base URL for a proxy), `google` (Gemini) and `ollama` (base URL, no key). `POST /api/agent/config` takes `provider`, `model`, `base_url` and `key_path`, and the backend validates them:
 
 - `provider` is one of the four above; `model` is non-empty printable text up to 200 characters;
 - `base_url` is optional, except for Ollama, whose default is `http://localhost:11434/v1`; Gemini takes none. It must be `http(s)`, `https` unless the host is loopback, and free of credentials, query and fragment;
 - the key file is required except for Ollama. It must be a regular, non-symlink file with mode `0600` holding one token (at most 4 KB, no internal whitespace).
 
-Changing the provider starts from that provider's settings, so a base URL or key file from the previous provider is never reused. A new configuration is verified (worker start, probe, handshake) before it is saved. Invalid input (a mistyped key path, an empty model) is rejected before the worker is touched, so a running agent keeps running; if verification fails, the previous settings stay on disk and their worker is restarted in the background. Starting or verifying the worker does not hold the service's work-acceptance lock, so runs, saves and draft jobs are accepted meanwhile. Status responses always carry every non-secret setting, read from the saved file even before the worker starts, so the settings form never mistakes the configured endpoint. The `/models` request refuses redirects so the key is sent only to the configured URL. The readiness probe first lets the model answer only through the tool (`tool_choice` required) and, if the provider rejects that with HTTP 400/422, retries once with `tool_choice` auto; it allows 1024 output tokens and 25 s per request, its clients make no retries (the OpenAI and Anthropic SDKs otherwise retry twice), and the whole probe ends after 60 s with "the model did not answer the readiness probe within … s". Worker startup may take up to 150 s, which the status message mentions for slow local models. A saved configuration that fails these checks stops the agent with an error instead of falling back to the default.
+Changing the provider starts from that provider's settings, so a base URL or key file from the previous provider is never reused. A new configuration is verified (worker start, probe, handshake) before it is saved. Invalid input (a mistyped key path, an empty model) is rejected before the worker is touched, so a running agent keeps running; if verification fails, the previous settings stay on disk and their worker is restarted in the background. Starting or verifying the worker does not hold the service's work-acceptance lock, so runs, saves and draft jobs are accepted meanwhile. Status responses always carry every non-secret setting, read from the saved file even before the worker starts, so the settings form never mistakes the configured endpoint. The `/models` request refuses redirects so the key is sent only to the configured URL. The readiness probe first lets the model answer only through the tool (`tool_choice` required) and, if the provider rejects that with HTTP 400/422, retries once with `tool_choice` auto; it allows 1024 output tokens and 25 s per request, its clients make no retries (the OpenAI and Anthropic SDKs otherwise retry twice), and the whole probe ends after 60 s with "the model did not answer the readiness probe within … s". Worker startup may take up to 150 s, which the status message mentions for slow local models. A saved configuration that fails these checks stops the agent with an error; there is no fallback provider.
 
 The worker reads the key directly. Before each readiness check and turn it removes every provider variable it inherited (`OPENAI_*`, `ANTHROPIC_*`, `OLLAMA_*`, `SEEKNAL_ASK_*`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`) and sets only the selected provider's key and base URL, then calls Seeknal's `create_agent` with the configured provider, model and key. Seeknal reads base URLs from the environment (`SEEKNAL_ASK_OPENAI_BASE_URL`, `SEEKNAL_ASK_ANTHROPIC_BASE_URL`, `SEEKNAL_ASK_OLLAMA_URL`). The browser receives provider, model, base URL, key-file path and readiness metadata, never the key.
 
 The managed runtime lock includes the `anthropic` client (added with its dependency `docstring-parser`). If a runtime lacks a provider's client package, readiness fails with an explicit message and makes no request.
 
-Studio persists non-secret agent settings under the user's application-support directory with owner-only permissions. The macOS bundle contains the default key-file path string, but never copies the key or the user configuration file. For an SSH workspace the backend runs on the host, so the configuration and key file are the host's.
+Studio persists non-secret agent settings under the user's application-support directory with owner-only permissions. The macOS bundle never contains a key, a key-file path or the user configuration file. For an SSH workspace the backend runs on the host, so the configuration and key file are the host's.
 
 ## Readiness and identity
 
@@ -147,9 +140,9 @@ Run the repeatable acceptance from the Studio root:
 python3 tests/pilot_e2e.py
 ```
 
-This command calls the real Sumopod API and may incur usage charges. It does not read the key into the test process or record the key in evidence.
+This command calls the configured AI provider (configure one first) and may incur usage charges. It does not read the key into the test process or record the key in evidence.
 
-The final frozen-source run completed successfully. `evidence/pilot/e2e-real.json` records the current completed workspace; `evidence/pilot/e2e-real-first-success.json` preserves the earlier successful run. The final event record shows project discovery, pipeline reads, draft creation, and draft writes from `deepseek-v4.1-flash:netra`, followed by separate browser actions for validation, apply, run, output inspection, and lineage verification. The client-generated UUID exactly matched the runtime `turn_id`, and the reviewed draft SHA exactly matched the applied target SHA.
+The final frozen-source run completed successfully. `evidence/pilot/e2e-real.json` records the current completed workspace; `evidence/pilot/e2e-real-first-success.json` preserves the earlier successful run. The final event record shows project discovery, pipeline reads, draft creation, and draft writes from the model configured at the time, followed by separate browser actions for validation, apply, run, output inspection, and lineage verification. The client-generated UUID exactly matched the runtime `turn_id`, and the reviewed draft SHA exactly matched the applied target SHA.
 
 Additional completed checks:
 
@@ -180,4 +173,4 @@ Provider readiness proves exact model availability and function calling. It does
 
 Set `SEEKNAL_STUDIO_AGENT_MODE=external` to use the legacy gateway proxy deliberately. External gateway health cannot prove which project it controls, so Studio treats that identity as unverified.
 
-Agent and run history currently lasts only for the active Studio service session. The pilot does not provide production-data integration, a signed or self-contained installer, durable cross-restart sessions/history, token-by-token UI streaming, an LSP, or production deployment. The owned runtime requires network access (or a local Ollama server), an owner-only readable key file for hosted providers, and a successful tool-call probe before it becomes ready. The recorded acceptance evidence covers the Sumopod default only; other providers are verified by the readiness probe, not by the pilot acceptance run.
+Agent and run history currently lasts only for the active Studio service session. The pilot does not provide production-data integration, a signed or self-contained installer, durable cross-restart sessions/history, token-by-token UI streaming, an LSP, or production deployment. The owned runtime requires network access (or a local Ollama server), an owner-only readable key file for hosted providers, and a successful tool-call probe before it becomes ready. The recorded acceptance evidence covers the one OpenAI-compatible endpoint used for the pilot; other providers are verified by the readiness probe, not by the pilot acceptance run.
