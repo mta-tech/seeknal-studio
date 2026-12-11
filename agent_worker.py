@@ -510,8 +510,9 @@ def _probe_error(config: dict, error: BaseException) -> str:
     return f"{label} readiness probe failed{where} ({type(error).__name__})"
 
 
-def _probe_model(config: dict, key: str):
-    """The pydantic-ai model Seeknal builds for *config*, with client retries off.
+def _probe_model(config: dict, key: str) -> tuple[Any, Any]:
+    """The pydantic-ai model Seeknal builds for *config*, with client retries
+    off, and the HTTP client the probe created (to be closed after the probe).
 
     Seeknal's model string is resolved first so the probe rejects exactly
     what Seeknal would reject; the model class and endpoint follow it.
@@ -529,27 +530,30 @@ def _probe_model(config: dict, key: str):
         if provider == "ollama":
             from pydantic_ai.providers.ollama import OllamaProvider
 
-            return OpenAIChatModel(name, provider=OllamaProvider(openai_client=client))
+            return OpenAIChatModel(name, provider=OllamaProvider(openai_client=client)), client
         from pydantic_ai.providers.openai import OpenAIProvider
 
-        return OpenAIChatModel(name, provider=OpenAIProvider(openai_client=client))
+        return OpenAIChatModel(name, provider=OpenAIProvider(openai_client=client)), client
     if provider == "anthropic":
         from anthropic import AsyncAnthropic
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
         client = AsyncAnthropic(api_key=key, base_url=base_url, max_retries=0)
-        return AnthropicModel(name, provider=AnthropicProvider(anthropic_client=client))
+        return AnthropicModel(name, provider=AnthropicProvider(anthropic_client=client)), client
+    import httpx
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
-    # google-genai does not retry unless retry options are configured.
-    return GoogleModel(name, provider=GoogleProvider(api_key=key))
+    # google-genai does not retry unless retry options are configured. The
+    # provider gets an httpx client the probe owns, so closing it is real.
+    http_client = httpx.AsyncClient()
+    return GoogleModel(name, provider=GoogleProvider(api_key=key, http_client=http_client)), http_client
 
 
 async def _close_client(client: Any) -> None:
-    # google-genai keeps its async client under .aio; OpenAI/Anthropic close directly.
-    close = getattr(getattr(client, "aio", None), "aclose", None) or getattr(client, "close", None)
+    # httpx.AsyncClient closes with aclose(); the OpenAI/Anthropic clients with close().
+    close = getattr(client, "aclose", None) or getattr(client, "close", None)
     if close is None:
         return
     try:
@@ -589,8 +593,7 @@ def verify_provider(config: dict, key: str, *, model: Any = None) -> None:
         _prepare_environment(config, key)
         if provider == "openai":
             _check_model_list(config, key)
-        model = _probe_model(config, key)
-        owned_client = getattr(model, "client", None)
+        model, owned_client = _probe_model(config, key)
     else:
         owned_client = None
     calls: list[bool] = []

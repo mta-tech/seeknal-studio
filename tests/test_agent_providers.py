@@ -15,10 +15,15 @@ import unittest
 from unittest import mock
 
 import agent_runtime
-from agent_runtime import AgentRuntime, DEFAULT_CONFIG, OLLAMA_DEFAULT_BASE_URL, normalize_agent_config
+from agent_runtime import AgentRuntime, OLLAMA_DEFAULT_BASE_URL, normalize_agent_config
 from runtime_resolver import resolve_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
+# A generic OpenAI-compatible endpoint, as a previously saved custom config.
+EXAMPLE_CONFIG = {
+    "provider": "openai", "model": "example-model",
+    "base_url": "https://llm.example.com/v1", "api_key_file": "~/.config/seeknal-studio/custom-api-key",
+}
 RUNTIME = resolve_runtime()
 if str(RUNTIME.sdk_root) not in sys.path:
     sys.path.insert(0, str(RUNTIME.sdk_root))
@@ -49,7 +54,7 @@ for line in sys.stdin:
 class ProviderConfigValidationTests(unittest.TestCase):
     def test_valid_settings_for_each_provider(self):
         cases = {
-            "sumopod": dict(DEFAULT_CONFIG),
+            "saved-custom": dict(EXAMPLE_CONFIG),
             "openai": {"provider": "openai", "model": "gpt-4o", "base_url": "", "api_key_file": "~/openai-key"},
             "custom": {"provider": "openai", "model": "qwen2.5-coder", "base_url": "http://127.0.0.1:8000/v1/", "api_key_file": "~/k"},
             "anthropic": {"provider": "anthropic", "model": "claude-sonnet-4-6", "base_url": "", "api_key_file": "~/k"},
@@ -59,7 +64,7 @@ class ProviderConfigValidationTests(unittest.TestCase):
             "ollama-ipv6": {"provider": "ollama", "model": "llama3.1", "base_url": "http://[::1]:11434/v1", "api_key_file": ""},
         }
         normalized = {name: normalize_agent_config(config) for name, config in cases.items()}
-        self.assertEqual(DEFAULT_CONFIG, normalized["sumopod"])
+        self.assertEqual(EXAMPLE_CONFIG, normalized["saved-custom"])
         self.assertEqual("http://127.0.0.1:8000/v1", normalized["custom"]["base_url"])
         self.assertEqual("", normalized["openai"]["base_url"])
         self.assertEqual(OLLAMA_DEFAULT_BASE_URL, normalized["ollama"]["base_url"])
@@ -67,7 +72,7 @@ class ProviderConfigValidationTests(unittest.TestCase):
         self.assertEqual("http://[::1]:11434/v1", normalized["ollama-ipv6"]["base_url"])
 
     def test_invalid_settings_are_rejected(self):
-        base = dict(DEFAULT_CONFIG)
+        base = dict(EXAMPLE_CONFIG)
         cases = [
             ({"provider": "mistral"}, "provider must be one of"),
             ({"provider": None}, "provider must be one of"),
@@ -116,9 +121,10 @@ class ProviderFixture:
 
 
 class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
-    def test_legacy_sumopod_config_loads_unchanged(self):
-        # Exactly what earlier Studio versions wrote for the pilot.
-        legacy = {**DEFAULT_CONFIG, "api_key_file": str(self.key)}
+    def test_previously_saved_custom_endpoint_loads_unchanged(self):
+        # Earlier Studio versions saved exactly these four keys for an
+        # OpenAI-compatible gateway; it now loads as a custom endpoint.
+        legacy = {**EXAMPLE_CONFIG, "api_key_file": str(self.key)}
         self.config.write_text(json.dumps(legacy, indent=2))
         os.chmod(self.config, 0o600)
         self.runtime.close()
@@ -126,11 +132,25 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
         self.assertEqual(legacy, self.runtime.provider_identity())
         status = self.runtime.status()
         self.assertTrue(status["ready"], status)
-        self.assertEqual(("openai", "deepseek-v4.1-flash:netra", "https://ai.sumopod.com/v1"),
+        self.assertEqual(("openai", "example-model", "https://llm.example.com/v1"),
                          (status["provider"], status["model"], status["base_url"]))
 
+    def test_fresh_install_is_not_configured_and_starts_nothing(self):
+        self.assertFalse(self.config.exists())
+        self.assertEqual(dict.fromkeys(agent_runtime.CONFIG_KEYS, ""), self.runtime.provider_identity())
+        with mock.patch.object(agent_runtime.subprocess, "Popen") as popen:
+            status = self.runtime.status()
+        popen.assert_not_called()
+        self.assertFalse(status["configured"])
+        self.assertFalse(status["ready"])
+        self.assertEqual(agent_runtime.NOT_CONFIGURED_MESSAGE, status["error"])
+        with self.assertRaisesRegex(ValueError, "provider must be one of"):
+            self.runtime.configure({"model": "example-model", "api_key_file": str(self.key)})
+        configured = self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
+        self.assertTrue(configured["ready"], configured)
+
     def test_saved_config_with_invalid_provider_settings_fails_closed(self):
-        self.config.write_text(json.dumps({**DEFAULT_CONFIG, "base_url": "http://ai.example/v1"}))
+        self.config.write_text(json.dumps({**EXAMPLE_CONFIG, "base_url": "http://ai.example/v1"}))
         os.chmod(self.config, 0o600)
         self.runtime.close()
         self.runtime = self.make_runtime()
@@ -139,7 +159,7 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
         self.assertIn("saved agent configuration is invalid", status["error"])
 
     def test_switching_provider_drops_the_previous_provider_settings(self):
-        self.runtime.configure({"api_key_file": str(self.key)})
+        self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
         status = self.runtime.configure({"provider": "ollama", "model": "llama3.1"})
         self.assertTrue(status["ready"], status)
         self.assertEqual(
@@ -162,20 +182,20 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
                 self.runtime.configure({"provider": "anthropic", "model": "claude-sonnet-4-6", "api_key_file": str(path)})
 
     def test_failed_verification_keeps_the_previous_settings(self):
-        working = self.runtime.configure({"api_key_file": str(self.key)})
+        working = self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
         self.assertTrue(working["ready"], working)
         saved = self.config.read_text()
         with self.assertRaisesRegex(RuntimeError, "client package.*previous agent settings were kept"):
             self.runtime.configure({"provider": "anthropic", "model": "broken", "api_key_file": str(self.key)})
         self.assertEqual(saved, self.config.read_text())
-        self.assertEqual("deepseek-v4.1-flash:netra", self.runtime.provider_identity()["model"])
+        self.assertEqual("example-model", self.runtime.provider_identity()["model"])
         restored = self.runtime.status()
         self.assertTrue(restored["ready"], restored)
-        self.assertEqual(("openai", "https://ai.sumopod.com/v1"), (restored["provider"], restored["base_url"]))
+        self.assertEqual(("openai", "https://llm.example.com/v1"), (restored["provider"], restored["base_url"]))
 
     def test_first_failed_configuration_writes_nothing(self):
         with self.assertRaises(RuntimeError):
-            self.runtime.configure({"model": "broken", "api_key_file": str(self.key)})
+            self.runtime.configure({**EXAMPLE_CONFIG, "model": "broken", "api_key_file": str(self.key)})
         self.assertFalse(self.config.exists())
 
     def test_key_file_must_hold_one_short_token(self):
@@ -190,7 +210,7 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
                 path.write_text(content)
                 os.chmod(path, 0o600)
                 with self.assertRaisesRegex(ValueError, "only the key|larger than 4 KB") as raised:
-                    self.runtime.configure({"api_key_file": str(path)})
+                    self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(path)})
                 self.assertNotIn("b3BlbnNzaC1rZXk", str(raised.exception))
         self.assertEqual(SECRET, agent_runtime.read_key_file(str(self.key))[1])
 
@@ -228,7 +248,7 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
             "    import time; time.sleep(60)\n"
         ))
         self.worker.write_text(worker)
-        self.runtime.configure({"api_key_file": str(self.key)})
+        self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
         with mock.patch.object(agent_runtime, "TURN_ACTIVE_SECONDS", 1):
             turn = self.runtime.ask("draft slowly", "slow", timeout=10, turn_id="turn-slow")
         self.assertEqual("failed", turn["status"])
@@ -276,12 +296,30 @@ class ServiceStatusIdentityTests(ProviderFixture, unittest.TestCase):
         self.addCleanup(service.close)
         return service
 
+    def test_fresh_install_reports_not_configured_without_probing(self):
+        self.assertFalse(self.config.exists())
+        service = self.server.AgentService()
+        created = []
+        service._create_runtime = lambda: created.append(True) or self.make_runtime()
+        self.addCleanup(service.close)
+        self.assertEqual("not_configured", service.status()["state"])
+        status = service.start_default()
+        self.assertEqual("not_configured", status["state"])
+        self.assertEqual(agent_runtime.NOT_CONFIGURED_MESSAGE, status["message"])
+        self.assertEqual("", status["provider"])
+        self.assertEqual([], created)  # no runtime, no worker, no provider request
+        with self.assertRaisesRegex(RuntimeError, "No AI provider is configured"):
+            service.start("Which node?", "fresh", "8d6ef1c6-4c64-4f0e-9c49-7a3c2f9b1e01")
+        ready = service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"}, "key_path": str(self.key)})
+        self.assertTrue(ready["ready"], ready)
+        self.assertEqual("ready", service.status()["state"])
+
     def test_failed_status_reports_every_saved_setting_but_the_key(self):
-        self.config.write_text(json.dumps({**DEFAULT_CONFIG, "api_key_file": str(self.key)}))
+        self.config.write_text(json.dumps({**EXAMPLE_CONFIG, "api_key_file": str(self.key)}))
         os.chmod(self.config, 0o600)
         os.chmod(self.key, 0o644)  # the reported trigger: a key file that is not owner-only
         service = self.service()
-        expected = {**DEFAULT_CONFIG, "api_key_file": str(self.key)}
+        expected = {**EXAMPLE_CONFIG, "api_key_file": str(self.key)}
         before = service.status()
         self.assertEqual("not_started", before["state"])
         self.assertEqual(expected, {key: before[key] for key in agent_runtime.CONFIG_KEYS})
@@ -291,10 +329,10 @@ class ServiceStatusIdentityTests(ProviderFixture, unittest.TestCase):
         self.assertEqual(expected, {key: failed[key] for key in agent_runtime.CONFIG_KEYS})
         self.assertNotIn(SECRET, json.dumps(failed))
         os.chmod(self.key, 0o600)
-        ready = service.configure({"provider": "openai", "model": DEFAULT_CONFIG["model"],
-                                   "base_url": DEFAULT_CONFIG["base_url"], "key_path": str(self.key)})
+        ready = service.configure({"provider": "openai", "model": EXAMPLE_CONFIG["model"],
+                                   "base_url": EXAMPLE_CONFIG["base_url"], "key_path": str(self.key)})
         self.assertTrue(ready["ready"], ready)
-        self.assertEqual(DEFAULT_CONFIG["base_url"], json.loads(self.config.read_text())["base_url"])
+        self.assertEqual(EXAMPLE_CONFIG["base_url"], json.loads(self.config.read_text())["base_url"])
 
 
 class ProviderEnvironmentTests(unittest.TestCase):
@@ -316,9 +354,9 @@ class ProviderEnvironmentTests(unittest.TestCase):
 
     def test_only_the_selected_provider_settings_are_exposed(self):
         cases = {
-            "sumopod": (DEFAULT_CONFIG, "k1", {
-                "OPENAI_API_KEY": "k1", "OPENAI_BASE_URL": "https://ai.sumopod.com/v1",
-                "SEEKNAL_ASK_OPENAI_BASE_URL": "https://ai.sumopod.com/v1",
+            "custom": (EXAMPLE_CONFIG, "k1", {
+                "OPENAI_API_KEY": "k1", "OPENAI_BASE_URL": "https://llm.example.com/v1",
+                "SEEKNAL_ASK_OPENAI_BASE_URL": "https://llm.example.com/v1",
             }),
             "openai": ({"provider": "openai", "model": "gpt-4o", "base_url": ""}, "k2", {"OPENAI_API_KEY": "k2"}),
             "anthropic": ({"provider": "anthropic", "model": "claude-sonnet-4-6", "base_url": "https://proxy.example"}, "k3", {
@@ -461,10 +499,9 @@ class ProviderProbeTests(unittest.TestCase):
                     return ModelResponse(parts=[ToolCallPart("studio_probe", {"ready": True})])
 
                 model = FunctionModel(answer)
-                model.client = Client()
                 with mock.patch.dict(os.environ), \
                         mock.patch.object(agent_worker, "_check_model_list"), \
-                        mock.patch.object(agent_worker, "_probe_model", return_value=model):
+                        mock.patch.object(agent_worker, "_probe_model", return_value=(model, Client())):
                     if outcome == "calls":
                         agent_worker.verify_provider(self.config, SECRET)
                     else:
@@ -481,13 +518,19 @@ class ProviderProbeTests(unittest.TestCase):
         for name, config in cases.items():
             with self.subTest(provider=name), mock.patch.dict(os.environ):
                 agent_worker._prepare_environment(config, "" if name == "ollama" else SECRET)
-                model = agent_worker._probe_model(config, "" if name == "ollama" else SECRET)
+                model, client = agent_worker._probe_model(config, "" if name == "ollama" else SECRET)
                 self.assertEqual(config["model"], model.model_name)
-                self.assertEqual(0, model.client.max_retries)
+                self.assertEqual(0, client.max_retries)
+                self.assertIs(client, model.client)
         with mock.patch.dict(os.environ):
             google = {"provider": "google", "model": "gemini-2.5-flash", "base_url": ""}
             agent_worker._prepare_environment(google, SECRET)
-            self.assertEqual("gemini-2.5-flash", agent_worker._probe_model(google, SECRET).model_name)
+            model, client = agent_worker._probe_model(google, SECRET)
+            self.assertEqual("gemini-2.5-flash", model.model_name)
+            # The probe owns this httpx client, so closing it really closes the connection pool.
+            import asyncio
+            asyncio.run(agent_worker._close_client(client))
+            self.assertTrue(client.is_closed)
 
     def test_probe_accepts_the_test_model(self):
         from pydantic_ai.models.test import TestModel

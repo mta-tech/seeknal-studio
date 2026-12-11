@@ -181,8 +181,8 @@ class SDK214CompatibilityTests(unittest.TestCase):
         from seeknal.ask.agents.agent import create_agent
 
         config = {
-            "provider": "openai", "model": "deepseek-v4.1-flash:netra",
-            "base_url": "https://ai.sumopod.com/v1", "sdk_root": str(self.runtime.sdk_root),
+            "provider": "openai", "model": "example-model",
+            "base_url": "https://llm.example.com/v1", "sdk_root": str(self.runtime.sdk_root),
         }
         tools = verify_effective_tools(self.project, config, "test-only-key")
         self.assertEqual(sorted(tools), sorted({
@@ -192,7 +192,7 @@ class SDK214CompatibilityTests(unittest.TestCase):
 
         async def collect_events() -> list[object]:
             agent, deps, _history, _cost = create_agent(
-                self.project, provider="openai", model="deepseek-v4.1-flash:netra",
+                self.project, provider="openai", model="example-model",
                 api_key="test-only-key", include_web=False, environment="gateway",
             )
             model = TestModel(call_tools=[], custom_output_text="sdk 2.14 event verified")
@@ -260,7 +260,7 @@ class SDK214CompatibilityTests(unittest.TestCase):
                 project, self.runtime.python, worker, signal_root=root,
                 config_path=root / "agent.json",
             )
-            runtime._config["api_key_file"] = str(key)
+            runtime._config.update(provider="openai", model="example-model", base_url="https://llm.example.com/v1", api_key_file=str(key))
             try:
                 first = runtime.status()
                 self.assertTrue(first["ready"], first)

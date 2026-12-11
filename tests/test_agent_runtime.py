@@ -16,11 +16,16 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from agent_runtime import AgentRuntime, DEFAULT_CONFIG
+from agent_runtime import AgentRuntime
 from agent_worker import SAFE_TOOL_NAMES, _safe_drafts_root, write_draft
 from runtime_resolver import resolve_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
+# A generic OpenAI-compatible endpoint, as a previously saved custom config.
+EXAMPLE_CONFIG = {
+    "provider": "openai", "model": "example-model",
+    "base_url": "https://llm.example.com/v1", "api_key_file": "~/.config/seeknal-studio/custom-api-key",
+}
 RUNTIME = resolve_runtime()
 
 
@@ -101,7 +106,7 @@ class AgentRuntimeTests(unittest.TestCase):
             self.project, Path(sys.executable), self.worker,
             signal_root=self.root, config_path=self.config,
         )
-        self.runtime._config.update({**DEFAULT_CONFIG, "api_key_file": str(self.key), "signal_root": str(self.root)})
+        self.runtime._config.update({**EXAMPLE_CONFIG, "api_key_file": str(self.key), "signal_root": str(self.root)})
 
     def _reload_runtime(self) -> None:
         self.runtime.close()
@@ -354,14 +359,14 @@ class AgentRuntimeTests(unittest.TestCase):
             self.runtime.configure({"api_key": "inline-secret"})
         os.chmod(self.key, 0o644)
         with self.assertRaisesRegex(ValueError, "owner-only"):
-            self.runtime.configure({"api_key_file": str(self.key)})
+            self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
 
     def test_worker_identity_must_match_the_configured_model(self):
         configured = self.runtime.configure({"model": "gpt-4o-mini", "api_key_file": str(self.key)})
         self.assertTrue(configured["ready"], configured)
         self.assertEqual(("openai", "gpt-4o-mini"), (configured["provider"], configured["model"]))
         self.runtime.close()
-        self.runtime._config["hello_model"] = DEFAULT_CONFIG["model"]
+        self.runtime._config["hello_model"] = EXAMPLE_CONFIG["model"]
         mismatched = self.runtime.status()
         self.assertFalse(mismatched["ready"])
         self.assertIn("identity verification failed", mismatched["error"])
@@ -382,12 +387,12 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertFalse(status["configured"])
         self.assertFalse(status["ready"])
         self.assertIn("Expecting property name", status["error"])
-        recovered = self.runtime.configure({"api_key_file": str(self.key)})
+        recovered = self.runtime.configure({**EXAMPLE_CONFIG, "api_key_file": str(self.key)})
         self.assertTrue(recovered["configured"])
         self.assertTrue(recovered["ready"])
 
     def test_unsafe_saved_config_mode_fails_closed(self):
-        self.config.write_text(json.dumps({**DEFAULT_CONFIG, "api_key_file": str(self.key)}))
+        self.config.write_text(json.dumps({**EXAMPLE_CONFIG, "api_key_file": str(self.key)}))
         os.chmod(self.config, 0o644)
         self._reload_runtime()
         status = self.runtime.status()
@@ -397,7 +402,7 @@ class AgentRuntimeTests(unittest.TestCase):
 
     def test_unknown_saved_config_schema_fails_closed(self):
         self.config.write_text(json.dumps({
-            **DEFAULT_CONFIG, "api_key_file": str(self.key), "unexpected": "unsafe",
+            **EXAMPLE_CONFIG, "api_key_file": str(self.key), "unexpected": "unsafe",
         }))
         os.chmod(self.config, 0o600)
         self._reload_runtime()
@@ -626,7 +631,7 @@ from pathlib import Path
 from agent_worker import verify_effective_tools
 project=Path(__import__('sys').argv[1])
 base={'sdk_root':__import__('sys').argv[2],'expected_seeknal_version':__import__('sys').argv[3]}
-providers=[{'provider':'openai','model':'deepseek-v4.1-flash:netra','base_url':'https://ai.sumopod.com/v1'},
+providers=[{'provider':'openai','model':'example-model','base_url':'https://llm.example.com/v1'},
            {'provider':'google','model':'gemini-2.5-flash','base_url':''},
            {'provider':'anthropic','model':'claude-sonnet-4-6','base_url':''},
            {'provider':'ollama','model':'llama3.1','base_url':'http://localhost:11434/v1'}]

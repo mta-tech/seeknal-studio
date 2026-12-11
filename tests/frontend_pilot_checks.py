@@ -15,9 +15,9 @@ class FrontendPilotContractTests(unittest.TestCase):
         cls.app = (ROOT / "app.js").read_text()
         cls.html = (ROOT / "index.html").read_text()
 
-    def test_exact_pilot_model_and_backend_only_key_reference(self):
-        self.assertIn('model: "deepseek-v4.1-flash:netra"', self.app)
-        self.assertIn('value="~/sumopod-ai-api-key"', self.html)
+    def test_no_built_in_provider_and_backend_only_key_reference(self):
+        self.assertIn('<option value="" selected>Choose a provider…</option>', self.html)
+        self.assertIn('placeholder="~/.config/seeknal-studio/&lt;provider&gt;-api-key"', self.html)
         self.assertNotRegex(self.app + self.html, r"(?i)(api[_-]?key\s*[:=]\s*['\"][^~])")
 
     def test_async_agent_turn_contract_is_used(self):

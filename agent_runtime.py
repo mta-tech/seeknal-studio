@@ -23,13 +23,11 @@ from urllib.parse import urlsplit
 import uuid
 
 
-DEFAULT_CONFIG = {
-    "provider": "openai",
-    "model": "deepseek-v4.1-flash:netra",
-    "base_url": "https://ai.sumopod.com/v1",
-    "api_key_file": str(Path("~/sumopod-ai-api-key").expanduser()),
-}
-CONFIG_KEYS = tuple(DEFAULT_CONFIG)
+CONFIG_KEYS = ("provider", "model", "base_url", "api_key_file")
+# Studio ships without an AI provider: until the user saves one, nothing is
+# probed and the agent reports that it is not configured.
+UNCONFIGURED: dict[str, str] = dict.fromkeys(CONFIG_KEYS, "")
+NOT_CONFIGURED_MESSAGE = "No AI provider is configured. Choose one in Configuration → Owned local agent."
 PROVIDERS = ("openai", "anthropic", "google", "ollama")
 OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1"
 MAX_MODEL_LENGTH = 200
@@ -156,8 +154,8 @@ def default_config_path() -> Path:
 
 
 def load_saved_config(config_path: Path) -> tuple[dict[str, str], str | None]:
-    """Return the saved non-secret settings (or the default) and any load error."""
-    config = dict(DEFAULT_CONFIG)
+    """Return the saved non-secret settings (UNCONFIGURED if none) and any load error."""
+    config = dict(UNCONFIGURED)
     if not (config_path.exists() or config_path.is_symlink()):
         return config, None
     try:
@@ -166,8 +164,8 @@ def load_saved_config(config_path: Path) -> tuple[dict[str, str], str | None]:
         if config_path.stat().st_mode & 0o077:
             raise ValueError("saved agent configuration permissions must be owner-only")
         loaded = json.loads(config_path.read_text(encoding="utf-8"))
-        # Earlier Studio versions saved exactly these four keys for the
-        # Sumopod pilot; that file loads unchanged.
+        # Earlier Studio versions saved exactly these four keys; such a file
+        # (an OpenAI-compatible endpoint with its own base URL) loads unchanged.
         if not isinstance(loaded, dict) or set(loaded) != set(CONFIG_KEYS):
             raise ValueError("saved agent configuration schema is invalid")
         if not all(isinstance(loaded[key], str) for key in CONFIG_KEYS):
@@ -415,6 +413,8 @@ class AgentRuntime:
         with self._lock:
             if self._config_load_error:
                 raise RuntimeError(self._config_load_error)
+            if not self._config.get("provider"):
+                raise RuntimeError(NOT_CONFIGURED_MESSAGE)
             self._validate_key_file()
             if self._process is not None and self._process.poll() is None and self._identity:
                 if self._identity.get("project_fingerprint") == _fingerprint(self.project):
@@ -605,7 +605,9 @@ class AgentRuntime:
                 identity and identity.get("project_fingerprint") == current_fingerprint
             )
             return {
-                "configured": not self._config_load_error and self._key_file_valid(),
+                "configured": bool(
+                    not self._config_load_error and self._config.get("provider") and self._key_file_valid()
+                ),
                 "ready": bool(project_verified and self._process and self._process.poll() is None),
                 "healthy": bool(self._identity and self._process and self._process.poll() is None),
                 "project_verified": project_verified,

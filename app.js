@@ -560,44 +560,44 @@ function normalizeAgentStatus(status = {}) {
     ready: status.ready === true,
   };
 }
-// Configuration presets. "sumopod" is the MTA default; "custom" is any
-// OpenAI-compatible endpoint. Keys stay in files the backend reads.
+// Configuration presets. Studio has no default provider: the user picks one
+// and nothing is probed until they save. "custom" is any OpenAI-compatible
+// endpoint. Keys stay in files the backend reads.
 const AGENT_PROVIDER_PRESETS = {
-  sumopod: { label: "Sumopod (MTA)", provider: "openai", model: "deepseek-v4.1-flash:netra", base_url: "https://ai.sumopod.com/v1", key_path: "~/sumopod-ai-api-key" },
-  openai: { label: "OpenAI", provider: "openai", model: "gpt-4o", base_url: "", key_path: "~/openai-api-key" },
-  anthropic: { label: "Anthropic", provider: "anthropic", model: "claude-sonnet-4-6", base_url: "", key_path: "~/anthropic-api-key" },
-  google: { label: "Google Gemini", provider: "google", model: "gemini-2.5-flash", base_url: "", key_path: "~/gemini-api-key" },
+  openai: { label: "OpenAI", provider: "openai", model: "gpt-4o", base_url: "", key_path: "~/.config/seeknal-studio/openai-api-key" },
+  anthropic: { label: "Anthropic", provider: "anthropic", model: "claude-sonnet-4-6", base_url: "", key_path: "~/.config/seeknal-studio/anthropic-api-key" },
+  google: { label: "Google Gemini", provider: "google", model: "gemini-2.5-flash", base_url: "", key_path: "~/.config/seeknal-studio/gemini-api-key" },
   ollama: { label: "Ollama (local)", provider: "ollama", model: "llama3.1", base_url: "http://localhost:11434/v1", key_path: "" },
-  custom: { label: "Custom OpenAI-compatible", provider: "openai", model: "", base_url: "", key_path: "~/openai-compatible-api-key" },
+  custom: { label: "Custom OpenAI-compatible", provider: "openai", model: "", base_url: "", key_path: "~/.config/seeknal-studio/custom-api-key" },
 };
 const AGENT_PROVIDER_HELP = {
-  sumopod: "MTA's Sumopod gateway. Put the Sumopod key in the key file and chmod 600 it.",
+  "": "Choose a provider to enable the agent. Studio probes nothing until you save.",
   openai: "api.openai.com. Leave the base URL empty, or set an OpenAI proxy.",
   anthropic: "Anthropic Messages API. The base URL is optional (for a proxy).",
   google: "Gemini API key (GOOGLE_API_KEY). Gemini takes no base URL.",
   ollama: "A local Ollama server; no key. The model must support tool calling.",
-  custom: "Any OpenAI-compatible /v1 endpoint (vLLM, LM Studio, LiteLLM…). https is required unless the host is this machine.",
+  custom: "Any OpenAI-compatible /v1 endpoint (vLLM, LM Studio, LiteLLM, a company gateway…). https is required unless the host is this machine.",
 };
 
 function agentPresetFor(config = {}) {
   const baseUrl = String(config.base_url || "").replace(/\/+$/, "");
-  if (config.provider === "openai") {
-    if (baseUrl === AGENT_PROVIDER_PRESETS.sumopod.base_url) return "sumopod";
-    return baseUrl && baseUrl !== "https://api.openai.com/v1" ? "custom" : "openai";
-  }
-  return Object.hasOwn(AGENT_PROVIDER_PRESETS, config.provider) ? config.provider : "sumopod";
+  if (config.provider === "openai") return baseUrl && baseUrl !== "https://api.openai.com/v1" ? "custom" : "openai";
+  return Object.hasOwn(AGENT_PROVIDER_PRESETS, config.provider) ? config.provider : "";
 }
 
 function agentProviderLabel(config = {}) {
+  if (!config.provider) return "No provider";
   if (config.provider === "openai" && typeof config.base_url !== "string") return "OpenAI-compatible";
-  return AGENT_PROVIDER_PRESETS[agentPresetFor(config)]?.label || config.provider || "provider";
+  return AGENT_PROVIDER_PRESETS[agentPresetFor(config)]?.label || config.provider;
 }
 
 function renderAgentProviderFields(preset = $("#agent-preset").value) {
   $("#agent-key-field").hidden = preset === "ollama";
   $("#agent-base-url-field").hidden = preset === "google";
   $("#agent-base-url").placeholder = preset === "ollama" ? "http://localhost:11434/v1" : preset === "custom" ? "https://host/v1 (required)" : "Optional";
-  $("#agent-provider-help").textContent = `${AGENT_PROVIDER_HELP[preset] || ""} The key file holds only the key, owner-only (chmod 600); Studio reads it in the backend.`;
+  $("#agent-provider-help").textContent = preset
+    ? `${AGENT_PROVIDER_HELP[preset] || ""} The key file holds only the key, owner-only (chmod 600); Studio reads it in the backend.`
+    : AGENT_PROVIDER_HELP[""];
 }
 
 function applyAgentPreset(preset) {
@@ -615,8 +615,8 @@ function applyAgentPreset(preset) {
 function syncAgentForm(force = false) {
   if (state.agent.formDirty && !force) return;
   // A status without the saved base URL (an older backend, or a failure
-  // reported before settings load) cannot tell Sumopod from OpenAI: keep the
-  // form as it is rather than point the key at another provider's endpoint.
+  // reported before settings load) cannot tell a custom endpoint from OpenAI:
+  // keep the form as it is rather than point the key at another endpoint.
   if (!state.agent.provider || !state.agent.model || typeof state.agent.base_url !== "string") return;
   const preset = agentPresetFor(state.agent);
   $("#agent-preset").value = preset;
@@ -628,7 +628,7 @@ function syncAgentForm(force = false) {
 
 function agentConfigPayload() {
   const preset = $("#agent-preset").value;
-  const provider = AGENT_PROVIDER_PRESETS[preset]?.provider || "openai";
+  const provider = AGENT_PROVIDER_PRESETS[preset]?.provider || "";
   return {
     provider,
     model: $("#agent-model").value.trim(),
@@ -686,6 +686,7 @@ async function pollAgentReadiness(generation, attempt) {
       setStatus(state.agent.error || "Agent startup failed", "error");
       return;
     }
+    if (state.agent.state === "not_configured") return;
   } catch {
     if (generation !== state.agent.readinessGeneration) return;
   }
@@ -726,7 +727,7 @@ async function initialize() {
     else if (state.files[0]) await openFile(state.files[0].path, { guard: false });
     renderEditorGroups();
     setStatus("Seeknal Studio ready", "success");
-    if (state.agent.mode === "owned" && !agentIsReady() && state.agent.state !== "failed") startAgentReadinessWatch();
+    if (state.agent.mode === "owned" && !agentIsReady() && !["failed", "not_configured"].includes(state.agent.state)) startAgentReadinessWatch();
   } catch (error) {
     showError(new Error(`Studio could not start: ${error.message}`), true);
   }
@@ -2149,7 +2150,8 @@ function renderAgentStatus() {
   const send = $("#agent-send");
   input.disabled = !ready || state.agent.busy;
   send.disabled = !ready || state.agent.busy;
-  let hintText = "Start the project-bound agent in Settings";
+  const notConfigured = state.agent.state === "not_configured";
+  let hintText = notConfigured ? "Choose an AI provider in Configuration" : "Start the project-bound agent in Settings";
   if (state.agent.cancelPending) hintText = "Requesting cancellation…";
   else if (ready) hintText = `${agentProviderLabel(state.agent)} · ${state.agent.model || "model"} · drafts only`;
   else if (checking) hintText = state.agent.message || "Verifying provider, tool calling, and project identity…";
@@ -2158,7 +2160,7 @@ function renderAgentStatus() {
   $("#agent-cancel").hidden = !state.agent.busy;
   $("#agent-cancel").disabled = state.agent.cancelPending;
   $("#agent-send").hidden = state.agent.busy;
-  let settingsText = "Not configured";
+  let settingsText = notConfigured ? "Not configured · choose an AI provider" : "Not configured";
   if (ready) settingsText = `${agentProviderLabel(state.agent)} / ${state.agent.model || "model"} ready`;
   else if (checking) settingsText = `${state.agent.model || "Agent"} is starting`;
   else if (configured) settingsText = `Configured, not ready${state.agent.error ? `: ${state.agent.error}` : ""}`;
@@ -2174,7 +2176,9 @@ function renderAgentStatus() {
   $("#agent-configure").textContent = "Save & verify";
   $("#agent-configure").disabled = state.agent.busy || checking;
   syncAgentForm();
-  let introText = "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
+  let introText = notConfigured
+    ? "Choose an AI provider (OpenAI, Anthropic, Google Gemini, Ollama, or a custom OpenAI-compatible endpoint) in Configuration → Owned local agent. The agent uses your own key and is bound to this project with draft-only authority."
+    : "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
   if (ready) {
     introText = "Find pipeline tables and columns, build new drafts, or suggest a change to the open code tab.";
   } else if (checking) {
@@ -2814,6 +2818,7 @@ async function configureAgent() {
   setStatus("Verifying agent provider and project identity…");
   try {
     const body = agentConfigPayload();
+    if (!body.provider) throw new Error("Choose an AI provider");
     if (!body.model) throw new Error("Enter the model name");
     if (body.provider !== "ollama" && !body.key_path) throw new Error("Enter the path of the API key file");
     if ($("#agent-preset").value === "custom" && !body.base_url) throw new Error("Enter the endpoint's base URL");
@@ -2827,7 +2832,10 @@ async function configureAgent() {
   } catch (error) {
     if (error.payload?.error_code === "agent_saved_not_ready") {
       // Verified and saved, then not ready: the new settings are in force.
-      state.agent = { ...state.agent, formDirty: false, setupError: null, ready: false, state: "failed", error: error.message };
+      // Read them back so the form shows them, not the previous provider.
+      let saved = {};
+      try { saved = normalizeAgentStatus(await api("/api/agent/status")); } catch { /* keep the error below */ }
+      state.agent = { ...state.agent, ...saved, formDirty: false, setupError: null, ready: false, state: "failed", error: error.message };
       setStatus(error.message, "error");
     } else {
       // The backend kept or is restoring the previous settings, and may have

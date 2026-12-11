@@ -54,7 +54,7 @@ class FakeAgent:
             "mode": "owned", "configured": True, "healthy": True, "ready": True,
             "project_verified": True, "project_path": str(self.project),
             "project_fingerprint": "test-fingerprint", "identity_nonce": "test-nonce",
-            "provider": "openai", "model": "deepseek-v4.1-flash:netra",
+            "provider": "openai", "model": "example-model",
             "capabilities": {"draft_only": True, "tools": ["draft_node"]},
         }
 
@@ -138,7 +138,7 @@ class PilotBackendHTTPTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertTrue(agent["project_verified"])
         self.assertEqual(str(self.project.resolve()), agent["project_path"])
-        self.assertEqual("deepseek-v4.1-flash:netra", agent["model"])
+        self.assertEqual("example-model", agent["model"])
         status, state = self.request("/api/state")
         self.assertEqual(200, status)
         self.assertEqual(
@@ -209,7 +209,7 @@ class PilotBackendHTTPTests(unittest.TestCase):
         _, opened = self.request(f"/api/file?path={path}")
         results = {}
         worker = threading.Thread(target=lambda: results.update(config=self.request(
-            "/api/agent/config", method="POST", payload={"key_path": "~/sumopod-ai-api-key"})))
+            "/api/agent/config", method="POST", payload={"key_path": "~/.config/seeknal-studio/custom-api-key"})))
         with mock.patch.object(self.agent, "configure", side_effect=slow_configure):
             worker.start()
             self.assertTrue(entered.wait(5))
@@ -281,9 +281,9 @@ class PilotBackendHTTPTests(unittest.TestCase):
 
     def test_configuration_is_sanitized_and_backend_only(self):
         payload = {
-            "provider": "openai", "model": "deepseek-v4.1-flash:netra",
-            "base_url": "https://ai.sumopod.com/v1",
-            "key_path": "~/sumopod-ai-api-key",
+            "provider": "openai", "model": "example-model",
+            "base_url": "https://llm.example.com/v1",
+            "key_path": "~/.config/seeknal-studio/custom-api-key",
         }
         status, response = self.request("/api/agent/config", method="POST", payload=payload)
         self.assertEqual(200, status)
@@ -354,7 +354,7 @@ class PilotBackendUnitTests(unittest.TestCase):
             server = load_server(project)
             restarting, finish = threading.Event(), threading.Event()
             restoring = {"configured": True, "healthy": True, "ready": False, "project_verified": False,
-                         "provider": "openai", "model": "deepseek-v4.1-flash:netra"}
+                         "provider": "openai", "model": "example-model"}
 
             class FailedRuntime:
                 closed = False
@@ -403,7 +403,7 @@ class PilotBackendUnitTests(unittest.TestCase):
             shutil.copytree(ROOT / "demo", project)
             server = load_server(project)
             ready = {"configured": True, "healthy": True, "ready": True, "project_verified": True,
-                     "provider": "openai", "model": "deepseek-v4.1-flash:netra"}
+                     "provider": "openai", "model": "example-model"}
 
             class RunningRuntime:
                 closed = False
@@ -656,8 +656,8 @@ server.main()
                 with mock.patch.object(first, "_create_runtime", side_effect=PersistentRuntime):
                     configured = first.configure({
                         "provider": "openai",
-                        "model": "deepseek-v4.1-flash:netra",
-                        "base_url": "https://ai.sumopod.com/v1",
+                        "model": "example-model",
+                        "base_url": "https://llm.example.com/v1",
                         "key_path": str(alternate_key),
                     })
                 self.assertTrue(configured["ready"])
@@ -712,11 +712,38 @@ server.main()
             self.assertNotIn("token=secret", message)
             self.assertIn("[redacted]", message)
 
+    def test_switch_refusal_names_a_settings_restore_and_long_errors_keep_their_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "demo"
+            shutil.copytree(ROOT / "demo", project)
+            server = load_server(project)
+            service = server.AgentService()
+            original = server.AGENT
+            server.AGENT = service
+            try:
+                service.restoring = True
+                self.assertIn("agent settings restore", server.active_work())
+                self.assertNotIn("agent turn", server.active_work())
+                service.restoring = False
+                service.hold()
+                self.assertIn("agent turn", server.active_work())
+                service.release()
+            finally:
+                server.AGENT = original
+            cause = "x" * 2000 + " the model returned HTTP 429"
+            message = server.safe_agent_error(server.AgentSettingsSavedNotReady(
+                f"The new agent settings were saved, but the agent is not ready: {cause}"
+            ))
+            self.assertTrue(message.startswith("The new agent settings were saved"), message[:80])
+            self.assertTrue(message.endswith("HTTP 429"))
+            self.assertLessEqual(len(message), 1000)
+
     def test_bundle_manifest_includes_runtime_without_credentials(self):
         source = (ROOT / "build_app.py").read_text()
         self.assertIn("'agent_runtime.py'", source)
         self.assertIn("'agent_worker.py'", source)
-        self.assertNotIn("sumopod-ai-api-key", source)
+        # No provider key file is named or copied into the bundle.
+        self.assertNotRegex(source, r"api-key\b|agent\.json")
 
 
 if __name__ == "__main__":

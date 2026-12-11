@@ -1614,7 +1614,11 @@ class AgentSettingsSavedNotReady(RuntimeError):
 
 def safe_agent_error(error: Exception) -> str:
     """Keep agent diagnostics useful without reflecting credentials."""
-    message = str(error).replace("\n", " ").strip()[-1000:]
+    message = str(error).replace("\n", " ").strip()
+    if len(message) > 1000:
+        # Keep the opening (it says what happened, e.g. "settings were saved")
+        # and the end (the underlying cause); drop the middle.
+        message = f"{message[:300]} … {message[-690:]}"
     message = redact_secrets(message, "[redacted]")
     message = re.sub(
         r"([?&](?:api_?key|token|access_token)=)[^&\s]+",
@@ -1647,12 +1651,28 @@ class AgentService:
         self.status_lock = threading.Lock()
         self.active_calls = 0
         self.restoring = False
+        identity = self._provider_identity()
         self.cached_status = {
             "mode": self.mode, "configured": False, "healthy": False,
             "ready": False, "project_verified": False,
-            **self._provider_identity(),
-            "state": "not_started",
+            **identity,
+            **(self._not_configured() if self._unconfigured() else {"state": "not_started"}),
         }
+
+    def _unconfigured(self) -> bool:
+        """No provider saved (as opposed to a saved file that failed to load)."""
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None:
+            identity = getattr(runtime, "provider_identity", None)
+            if not callable(identity):
+                return False
+            return not identity().get("provider") and not getattr(runtime, "_config_load_error", None)
+        settings, error = agent_runtime.load_saved_config(agent_runtime.default_config_path())
+        return not settings.get("provider") and error is None
+
+    @staticmethod
+    def _not_configured() -> dict[str, str]:
+        return {"state": "not_configured", "message": agent_runtime.NOT_CONFIGURED_MESSAGE}
 
     def _provider_identity(self, runtime=None) -> dict[str, str]:
         """Every non-secret setting (provider, model, base URL, key-file path).
@@ -1694,11 +1714,19 @@ class AgentService:
             return self.status()
         with self.start_lock:
             identity = self._provider_identity()
+            if self._unconfigured():
+                # No provider chosen yet: start nothing and probe nobody.
+                self.start_error = agent_runtime.NOT_CONFIGURED_MESSAGE
+                self._cache_status({
+                    "configured": False, "healthy": False, "ready": False,
+                    "project_verified": False, **identity, **self._not_configured(),
+                })
+                return self.status()
             try:
                 if self.runtime is None:
                     # AgentRuntime loads its private persisted configuration and
-                    # falls back to the built-in Sumopod default itself. Do not
-                    # rewrite persisted settings on every app launch.
+                    # reports an unconfigured provider itself. Do not rewrite
+                    # persisted settings on every app launch.
                     self.runtime = self._create_runtime()
                 identity = self._provider_identity()
                 self._cache_status({
@@ -1761,6 +1789,9 @@ class AgentService:
             with self.status_lock:
                 previous_state = self.cached_status.get("state")
                 previous_message = self.cached_status.get("message")
+            if not live.get("provider") and self._unconfigured():
+                live.update(self._not_configured())
+                return self._cache_status(live)
             if live.get("ready"):
                 live.update(state="ready")
                 live.pop("message", None)
@@ -1967,7 +1998,7 @@ def active_work() -> list[str]:
     if JOBS.busy():
         active.append("pipeline job")
     if AGENT.busy():
-        active.append("agent turn")
+        active.append("agent settings restore" if getattr(AGENT, "restoring", False) else "agent turn")
     if REPL.status().get("state") == "starting":
         active.append("REPL startup")
     with REPL_QUERY_LOCK:
