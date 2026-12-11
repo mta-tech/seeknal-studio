@@ -545,6 +545,79 @@ function normalizeAgentStatus(status = {}) {
     ready: status.ready === true,
   };
 }
+// Configuration presets. "sumopod" is the MTA default; "custom" is any
+// OpenAI-compatible endpoint. Keys stay in files the backend reads.
+const AGENT_PROVIDER_PRESETS = {
+  sumopod: { label: "Sumopod (MTA)", provider: "openai", model: "deepseek-v4.1-flash:netra", base_url: "https://ai.sumopod.com/v1", key_path: "~/sumopod-ai-api-key" },
+  openai: { label: "OpenAI", provider: "openai", model: "gpt-4o", base_url: "", key_path: "~/openai-api-key" },
+  anthropic: { label: "Anthropic", provider: "anthropic", model: "claude-sonnet-4-6", base_url: "", key_path: "~/anthropic-api-key" },
+  google: { label: "Google Gemini", provider: "google", model: "gemini-2.5-flash", base_url: "", key_path: "~/gemini-api-key" },
+  ollama: { label: "Ollama (local)", provider: "ollama", model: "llama3.1", base_url: "http://localhost:11434/v1", key_path: "" },
+  custom: { label: "Custom OpenAI-compatible", provider: "openai", model: "", base_url: "", key_path: "~/openai-compatible-api-key" },
+};
+const AGENT_PROVIDER_HELP = {
+  sumopod: "MTA's Sumopod gateway. Put the Sumopod key in the key file and chmod 600 it.",
+  openai: "api.openai.com. Leave the base URL empty, or set an OpenAI proxy.",
+  anthropic: "Anthropic Messages API. The base URL is optional (for a proxy).",
+  google: "Gemini API key (GOOGLE_API_KEY). Gemini takes no base URL.",
+  ollama: "A local Ollama server; no key. The model must support tool calling.",
+  custom: "Any OpenAI-compatible /v1 endpoint (vLLM, LM Studio, LiteLLM…). https is required unless the host is this machine.",
+};
+
+function agentPresetFor(config = {}) {
+  const baseUrl = String(config.base_url || "").replace(/\/+$/, "");
+  if (config.provider === "openai") {
+    if (baseUrl === AGENT_PROVIDER_PRESETS.sumopod.base_url) return "sumopod";
+    return baseUrl && baseUrl !== "https://api.openai.com/v1" ? "custom" : "openai";
+  }
+  return Object.hasOwn(AGENT_PROVIDER_PRESETS, config.provider) ? config.provider : "sumopod";
+}
+
+function agentProviderLabel(config = {}) {
+  return AGENT_PROVIDER_PRESETS[agentPresetFor(config)]?.label || config.provider || "provider";
+}
+
+function renderAgentProviderFields(preset = $("#agent-preset").value) {
+  $("#agent-key-field").hidden = preset === "ollama";
+  $("#agent-base-url-field").hidden = preset === "google";
+  $("#agent-base-url").placeholder = preset === "ollama" ? "http://localhost:11434/v1" : preset === "custom" ? "https://host/v1 (required)" : "Optional";
+  $("#agent-provider-help").textContent = `${AGENT_PROVIDER_HELP[preset] || ""} The key file holds only the key, owner-only (chmod 600); Studio reads it in the backend.`;
+}
+
+function applyAgentPreset(preset) {
+  const values = AGENT_PROVIDER_PRESETS[preset];
+  if (!values) return;
+  $("#agent-preset").value = preset;
+  $("#agent-model").value = values.model;
+  $("#agent-base-url").value = values.base_url;
+  $("#agent-key-path").value = values.key_path;
+  state.agent.formDirty = true;
+  renderAgentProviderFields(preset);
+}
+
+// Fill the form from the saved settings unless the user is editing it.
+function syncAgentForm(force = false) {
+  if (state.agent.formDirty && !force) return;
+  if (!state.agent.provider || !state.agent.model) return;
+  const preset = agentPresetFor(state.agent);
+  $("#agent-preset").value = preset;
+  $("#agent-model").value = state.agent.model;
+  $("#agent-base-url").value = state.agent.base_url || "";
+  if (preset !== "ollama" && state.agent.api_key_file) $("#agent-key-path").value = state.agent.api_key_file;
+  renderAgentProviderFields(preset);
+}
+
+function agentConfigPayload() {
+  const preset = $("#agent-preset").value;
+  const provider = AGENT_PROVIDER_PRESETS[preset]?.provider || "openai";
+  return {
+    provider,
+    model: $("#agent-model").value.trim(),
+    base_url: preset === "google" ? "" : $("#agent-base-url").value.trim(),
+    key_path: provider === "ollama" ? "" : $("#agent-key-path").value.trim(),
+  };
+}
+
 function agentIsReady() {
   return Boolean(
     state.agent.configured
@@ -2034,7 +2107,7 @@ function renderAgentStatus() {
   send.disabled = !ready || state.agent.busy;
   let hintText = "Start the project-bound agent in Settings";
   if (state.agent.cancelPending) hintText = "Requesting cancellation…";
-  else if (ready) hintText = `${state.agent.model || "Model ready"} · drafts only`;
+  else if (ready) hintText = `${agentProviderLabel(state.agent)} · ${state.agent.model || "model"} · drafts only`;
   else if (checking) hintText = "Verifying provider, tool calling, and project identity…";
   else if (configured) hintText = state.agent.error || "Verifying model and project identity…";
   $("#agent-hint").textContent = hintText;
@@ -2042,7 +2115,7 @@ function renderAgentStatus() {
   $("#agent-cancel").disabled = state.agent.cancelPending;
   $("#agent-send").hidden = state.agent.busy;
   let settingsText = "Not configured";
-  if (ready) settingsText = `${state.agent.provider || "provider"} / ${state.agent.model || "model"} ready`;
+  if (ready) settingsText = `${agentProviderLabel(state.agent)} / ${state.agent.model || "model"} ready`;
   else if (checking) settingsText = `${state.agent.model || "Agent"} is starting`;
   else if (configured) settingsText = `Configured, not ready${state.agent.error ? `: ${state.agent.error}` : ""}`;
   $("#settings-agent").textContent = settingsText;
@@ -2052,14 +2125,10 @@ function renderAgentStatus() {
   if (ready) configStatus = `Verified ${state.agent.model}; project identity and draft-only policy are active.`;
   else if (checking) configStatus = "Agent startup is running in the background…";
   $("#agent-config-status").textContent = configStatus;
-  $("#agent-session-label").textContent = ready ? `${state.agent.model} · draft only` : "Draft-only pipeline copilot";
-  let configureText = "Start and verify agent";
-  if (ready) configureText = "Reverify agent";
-  else if (configured) configureText = "Retry verification";
-  $("#agent-configure").textContent = configureText;
+  $("#agent-session-label").textContent = ready ? `${agentProviderLabel(state.agent)} · ${state.agent.model} · draft only` : "Draft-only pipeline copilot";
+  $("#agent-configure").textContent = "Save & verify";
   $("#agent-configure").disabled = state.agent.busy || checking;
-  $("#agent-provider").value = state.agent.provider || "openai";
-  $("#agent-model").value = state.agent.model || "deepseek-v4.1-flash:netra";
+  syncAgentForm();
   let introText = "Start the owned local agent in Settings. It will be bound to this project with draft-only authority.";
   if (ready) {
     introText = "Find pipeline tables and columns, build new drafts, or suggest a change to the open code tab.";
@@ -2698,16 +2767,12 @@ async function configureAgent() {
   $("#agent-config-status").textContent = "Starting the owned runtime and probing the configured model…";
   setStatus("Verifying agent provider and project identity…");
   try {
-    const status = await api("/api/agent/config", {
-      method: "POST",
-      body: {
-        provider: "openai",
-        model: "deepseek-v4.1-flash:netra",
-        base_url: "https://ai.sumopod.com/v1",
-        key_path: $("#agent-key-path").value.trim(),
-      },
-    });
-    state.agent = { ...state.agent, ...normalizeAgentStatus(status) };
+    const body = agentConfigPayload();
+    if (!body.model) throw new Error("Enter the model name");
+    if (body.provider !== "ollama" && !body.key_path) throw new Error("Enter the path of the API key file");
+    if ($("#agent-preset").value === "custom" && !body.base_url) throw new Error("Enter the endpoint's base URL");
+    const status = await api("/api/agent/config", { method: "POST", body });
+    state.agent = { ...state.agent, ...normalizeAgentStatus(status), formDirty: false };
     if (agentIsReady()) setStatus("Project-bound draft agent ready", "success");
     else if (agentIsConfiguring()) {
       setStatus("Agent startup continues in the background");
@@ -4052,6 +4117,9 @@ function bindEvents() {
   });
   $("#agent-cancel").addEventListener("click", cancelAgent);
   $("#agent-configure").addEventListener("click", configureAgent);
+  $("#agent-preset").addEventListener("change", event => applyAgentPreset(event.target.value));
+  for (const id of ["#agent-model", "#agent-base-url", "#agent-key-path"]) $(id).addEventListener("input", () => { state.agent.formDirty = true; });
+  renderAgentProviderFields();
   $("#workspace-menu-trigger").addEventListener("click", event => { event.stopPropagation(); void toggleWorkspaceMenu(); });
   $("#workspace-menu-trigger").addEventListener("keydown", async event => { if (["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); if ($("#workspace-menu").hidden) await toggleWorkspaceMenu(); const items = $$('button:not([disabled])', $("#workspace-menu")); items[event.key === "ArrowUp" ? items.length - 1 : 0]?.focus(); } });
   $("#workspace-menu").addEventListener("keydown", navigateWorkspaceMenu);
