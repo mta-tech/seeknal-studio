@@ -127,7 +127,7 @@ class ReadinessProbeTests(unittest.TestCase):
 class LauncherSecretTests(unittest.TestCase):
     """Drive main() across a workspace switch with every process mocked."""
 
-    def run_launcher(self, *flags, switches=1, last_window_status=0):
+    def run_launcher(self, *flags, switches=1, last_window_status=0, browser_result=True, browser_error=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         home = Path(temporary.name)
@@ -195,7 +195,7 @@ class LauncherSecretTests(unittest.TestCase):
                 patch.object(launch, 'stop', side_effect=lambda process: events.append(('stop', None, process))), \
                 patch.object(launch.signal, 'signal'), \
                 patch.object(launch.time, 'sleep'), \
-                patch.object(launch.webbrowser, 'open') as browser, \
+                patch.object(launch.webbrowser, 'open', return_value=browser_result, side_effect=browser_error) as browser, \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = launch.main()
         port = int(next(env for command, env, _ in calls if command[-1].endswith('server.py'))['SEEKNAL_STUDIO_PORT'])
@@ -263,6 +263,37 @@ class LauncherSecretTests(unittest.TestCase):
         run['browser'].assert_called_once_with(f'http://127.0.0.1:{run["port"]}/?studio_session={secret}')
         self.assertEqual(1, run['output'].count('--browser isolates Studio less on shared machines'))
         self.assertNotIn(secret, run['output'])
+
+    def test_browser_no_open_keeps_managed_service_without_opening_browser(self):
+        run = self.run_launcher('--browser', '--no-open')
+        self.assertEqual(0, run['result'])
+        self.assertEqual(2, len(run['calls']))
+        run['browser'].assert_not_called()
+        self.assertEqual(1, run['output'].count('Browser auto-open disabled; read the private link from:'))
+        self.assertEqual(1, run['output'].count('--browser isolates Studio less on shared machines'))
+        secret = run['calls'][0][1]['SEEKNAL_STUDIO_UI_SECRET']
+        self.assertNotIn(secret, run['output'])
+
+    def test_browser_open_failure_keeps_service_live_and_names_private_fallback(self):
+        for failure in (False, launch.webbrowser.Error('no default browser')):
+            with self.subTest(failure=type(failure).__name__):
+                options = {'browser_error': failure} if isinstance(failure, Exception) else {'browser_result': failure}
+                run = self.run_launcher('--browser', **options)
+                self.assertEqual(0, run['result'])
+                self.assertEqual(2, len(run['calls']))
+                self.assertEqual(1, run['browser'].call_count)
+                self.assertEqual(1, run['output'].count('Default browser unavailable; read the private link from:'))
+                secret = run['calls'][0][1]['SEEKNAL_STUDIO_UI_SECRET']
+                self.assertNotIn(secret, run['output'])
+
+    def test_no_open_requires_browser_mode(self):
+        stderr = io.StringIO()
+        with patch.object(sys, 'argv', ['launch.py', '--no-open']), \
+                patch.object(launch, 'resolve_runtime', return_value=unittest.mock.Mock()), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exited:
+            launch.main()
+        self.assertEqual(2, exited.exception.code)
+        self.assertIn('--no-open requires --browser', stderr.getvalue())
 
     def test_window_shows_preparing_before_the_service_starts_then_redirects(self):
         run = self.run_launcher()

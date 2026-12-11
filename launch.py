@@ -347,6 +347,20 @@ def write_access_link(private: Path, url: str) -> Path:
     return path
 
 
+def open_system_browser(url: str, access_link: Path) -> bool:
+    """Open the protected bootstrap URL, leaving a secret-safe manual fallback."""
+    try:
+        opened = webbrowser.open(url)
+    except webbrowser.Error:
+        opened = False
+    if not opened:
+        print(
+            f"Default browser unavailable; read the private link from: {access_link}",
+            file=sys.stderr, flush=True,
+        )
+    return opened
+
+
 def remembered_project() -> Optional[Path]:
     from project_service import default_config_path, validate_project
 
@@ -384,8 +398,14 @@ def main() -> int:
     parser.add_argument("--project", type=Path, help="Explicit local project; defaults to the last project or included demo")
     parser.add_argument("--port", type=int, default=0, help="Loopback port, 0 selects an available port")
     parser.add_argument("--browser", action="store_true", help="Use the system browser instead of Webframe")
+    parser.add_argument(
+        "--no-open", action="store_true",
+        help="With --browser, keep the managed web app running without opening a browser",
+    )
     parser.add_argument("--webframe", type=Path, help="Path to a Webframe executable")
     args = parser.parse_args()
+    if args.no_open and not args.browser:
+        parser.error("--no-open requires --browser")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     try:
@@ -550,7 +570,13 @@ def main() -> int:
                             "Note: --browser isolates Studio less on shared machines; the app window is the protected path.",
                             file=sys.stderr, flush=True,
                         )
-                        webbrowser.open(bootstrap_url(ui_secret, port))
+                        if args.no_open:
+                            print(
+                                f"Browser auto-open disabled; read the private link from: {access_link}",
+                                flush=True,
+                            )
+                        else:
+                            open_system_browser(bootstrap_url(ui_secret, port), access_link)
                         browser_opened = True
                 else:
                     write_window_page(page, window_page("ready", url=url))
