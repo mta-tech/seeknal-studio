@@ -39,6 +39,7 @@ from repl_service import ReplService
 from agent_worker import _safe_drafts_root, redact_secrets
 from engine_bridge import GRAPH_TIMEOUT_SECONDS
 from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
+import studio_scope
 
 ROOT = Path(__file__).resolve().parent
 # Inside an app bundle the launcher always names a project outside it; the
@@ -353,7 +354,130 @@ def project_files() -> list[dict[str, str]]:
     project_file = PROJECT / "seeknal_project.yml"
     if project_file.is_file():
         files.append({"path": "seeknal_project.yml", "name": "seeknal_project", "kind": "project"})
+    # Opt-in extras from seeknal_studio.yml (config, helper code, tests): plain save, no dry run.
+    try:
+        extras = studio_scope.extra_files(PROJECT)
+    except studio_scope.StudioConfigError:
+        # Keep the settings file itself openable so a broken glob can be fixed in Studio.
+        config = PROJECT / studio_scope.CONFIG_NAME
+        extras = [studio_scope.CONFIG_NAME] if config.is_file() and not config.is_symlink() else []
+    for relative in extras:
+        files.append({"path": relative, "name": Path(relative).stem, "kind": "project" if relative == studio_scope.CONFIG_NAME else "support"})
     return files
+
+
+def studio_config_status() -> dict:
+    config = studio_scope.load_config(PROJECT)
+    error = config["error"]
+    try:
+        extras = studio_scope.extra_files(PROJECT)
+    except studio_scope.StudioConfigError as failure:
+        extras, error = [], str(failure)
+    return {
+        "file": studio_scope.CONFIG_NAME if (PROJECT / studio_scope.CONFIG_NAME).is_file() else None,
+        "editable_files": len([item for item in extras if item != studio_scope.CONFIG_NAME]),
+        "pii_columns": len(config["pii_columns"]),
+        "error": error,
+    }
+
+
+def project_profile() -> Path | None:
+    profile = PROJECT / "profiles.yml"
+    return profile if profile.is_file() and not profile.is_symlink() else None
+
+
+MATERIALIZE_FAILED = re.compile(r"Failed to materialize (?:node '([^']+)'|([A-Za-z_][\w.-]*)\[)")
+MATERIALIZE_PARTIAL = re.compile(r"Materialized node '([^']+)': (\d+)/(\d+) succeeded")
+MATERIALIZE_OK = re.compile(r"Materialized node '([^']+)' to (\d+)/(\d+) targets")
+
+
+_LOG_PASSWORD = re.compile(r"(?i)\b(password|passwd|pwd)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;]+)")
+_LOG_URI_USERINFO = re.compile(r"(://[^:/@\s]+:)([^@\s]+)(@)")
+_PROFILE_SECRET = re.compile(r"(?i)^\s*(password|passwd|token|secret|api_key|private_key)\s*:\s*(\S.*?)\s*(?:#.*)?$")
+_SECRET_NAME = re.compile(r"(?i)(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PRIVATE_KEY)")
+
+
+def project_secret_values() -> list[str]:
+    """Values of secret-named variables in the project .env (Seeknal loads it itself)."""
+    values: list[str] = []
+    env_file = PROJECT / ".env"
+    if not env_file.is_file() or env_file.is_symlink():
+        return values
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return values
+    for line in lines:
+        key, separator, value = line.strip().removeprefix("export ").partition("=")
+        value = value.strip().strip("\"'")
+        if separator and _SECRET_NAME.search(key) and len(value) >= 8:
+            values.append(value)
+    profile = PROJECT / "profiles.yml"
+    if profile.is_file() and not profile.is_symlink():
+        try:
+            for line in profile.read_text(encoding="utf-8").splitlines():
+                match = _PROFILE_SECRET.match(line)
+                if match:
+                    value = match.group(2).strip().strip("\"'")
+                    if len(value) >= 8 and "${" not in value:
+                        values.append(value)
+        except (OSError, UnicodeDecodeError):
+            pass
+    for name, value in os.environ.items():
+        if _SECRET_NAME.search(name) and len(value) >= 8:
+            values.append(value)
+    return sorted(set(values), key=len, reverse=True)
+
+
+def redact_job_log(text: str, secrets: list[str]) -> str:
+    """Seeknal prints connection strings, password included, when a connection fails."""
+    for value in secrets:
+        text = text.replace(value, "[redacted]")
+    text = _LOG_PASSWORD.sub(lambda match: f"{match.group(1)}{match.group(2)}[redacted]", text)
+    text = _LOG_URI_USERINFO.sub(lambda match: f"{match.group(1)}[redacted]{match.group(3)}", text)
+    return redact_secrets(text, "[redacted]")
+
+
+def scan_materialization(line: str) -> tuple[set[str], set[str]]:
+    """(failed, written) node ids named by one Seeknal log line."""
+    failed: set[str] = set()
+    written: set[str] = set()
+    for quoted, bare in MATERIALIZE_FAILED.findall(line):
+        failed.add(quoted or bare)
+    for node, done, total in MATERIALIZE_PARTIAL.findall(line):
+        (failed if int(done) < int(total) else written).add(node)
+    for node, done, total in MATERIALIZE_OK.findall(line):
+        (failed if int(done) < int(total) else written).add(node)
+    return failed, written
+
+
+def materialization_failures(logs: str) -> list[str]:
+    """Nodes whose materialization failed. Seeknal 2.14 still exits 0 and reports them SUCCESS."""
+    failed: set[str] = set()
+    for line in logs.splitlines():
+        failed |= scan_materialization(line)[0]
+    return sorted(failed)
+
+
+def load_materialization_state() -> set[str]:
+    try:
+        if MATERIALIZATION_STATE.is_file() and not MATERIALIZATION_STATE.is_symlink():
+            data = json.loads(MATERIALIZATION_STATE.read_text())
+            if isinstance(data, dict) and isinstance(data.get("failed"), list):
+                return {item for item in data["failed"] if isinstance(item, str)}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return set()
+
+
+def save_materialization_state(failed: set[str]) -> None:
+    try:
+        MATERIALIZATION_STATE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = MATERIALIZATION_STATE.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"failed": sorted(failed)}))
+        os.replace(temporary, MATERIALIZATION_STATE)
+    except OSError:
+        pass
 
 
 def project_fingerprint() -> str:
@@ -361,7 +485,11 @@ def project_fingerprint() -> str:
     paths = [PROJECT / "seeknal_project.yml"]
     paths.extend((PROJECT / "seeknal").glob("**/*"))
     paths.extend((PROJECT / "data").glob("**/*"))
-    for path in sorted(path for path in paths if path.is_file() and not path.is_symlink()):
+    try:
+        paths.extend(PROJECT / relative for relative in studio_scope.extra_files(PROJECT))
+    except studio_scope.StudioConfigError:
+        pass
+    for path in sorted(set(path for path in paths if path.is_file() and not path.is_symlink())):
         relative = path.relative_to(PROJECT)
         if (
             relative.parts[0] == "seeknal" and "__pycache__" in relative.parts[:-1]
@@ -392,6 +520,7 @@ def freshness_fingerprint(sources: str | None = None) -> str:
 
 
 STUDIO_STATE = PROJECT / "target" / "studio_state.json"
+MATERIALIZATION_STATE = PROJECT / "target" / "studio_materialization.json"
 # Excludes every other Studio backend on this project, in addition to the
 # threading locks that serialize work inside this one. Held only while an
 # operation runs.
@@ -1181,6 +1310,7 @@ class JobStore:
         self.validated_drafts: set[tuple[str, str]] = set()
         self.last_successful_fingerprint: str | None = None
         self.node_fingerprints: dict[str, str] = {}
+        self.materialization_failed: set[str] = load_materialization_state()
         if STUDIO_STATE.is_file() and not STUDIO_STATE.is_symlink():
             try:
                 saved = json.loads(STUDIO_STATE.read_text())
@@ -1319,7 +1449,15 @@ class JobStore:
                         str(PYTHON), str(BRIDGE), "validate-draft", str(PROJECT), path, job_id,
                     ]
                 else:
-                    command = [str(SEEKNAL), "dry-run", path, "--limit", "10"]
+                    if studio_scope.has_pii_columns(PROJECT):
+                        # The preview rows would land unmasked in the job log.
+                        command = [str(SEEKNAL), "dry-run", path, "--schema-only"]
+                        with self.lock:
+                            self.jobs[job_id]["logs"] += (
+                                "[INFO] Preview rows skipped: this project lists pii_columns in seeknal_studio.yml\n"
+                            )
+                    else:
+                        command = [str(SEEKNAL), "dry-run", path, "--limit", "10"]
             elif action == "apply-draft":
                 command = [
                     str(PYTHON), str(BRIDGE), "apply-draft", str(PROJECT), path,
@@ -1327,6 +1465,10 @@ class JobStore:
                 ]
             else:
                 command = [str(SEEKNAL), *COMMANDS[action]]
+                # Without --profile Seeknal 2.14 materializes with ~/.seeknal/profiles.yml,
+                # so a project's own connections were silently ignored.
+                if COMMANDS[action][0] == "run" and project_profile() is not None:
+                    command.extend(["--profile", str(project_profile())])
             if action == "run" and node:
                 command = [argument for argument in command if argument != "--full"]
                 command.extend(["--nodes", node])
@@ -1345,9 +1487,19 @@ class JobStore:
                 if cancelled_before_start:
                     self._terminate(process)
 
+                secrets = project_secret_values()
+                materialized_failed: set[str] = set()
+                materialized_written: set[str] = set()
+
                 def collect_output() -> None:
                     assert process.stdout is not None
                     for line in process.stdout:
+                        line = redact_job_log(line, secrets)
+                        if action == "run":
+                            # Scan every line: the stored log keeps only its last 100 kB.
+                            failed_here, written_here = scan_materialization(line)
+                            materialized_failed.update(failed_here)
+                            materialized_written.update(written_here)
                         with self.lock:
                             current = self.jobs[job_id]["logs"] + line
                             self.jobs[job_id]["logs"] = current[-100_000:]
@@ -1426,13 +1578,32 @@ class JobStore:
                             )
                     else:
                         self._note_retained_root_draft(job_id, root_draft)
+                failed_targets: list[str] = []
+                if action == "run":
+                    with self.lock:
+                        failed_targets = sorted(materialized_failed)
+                        if self.jobs[job_id]["status"] != "cancelled":
+                            if node:
+                                # --nodes also reruns downstream nodes: clear every node this run touched.
+                                self.materialization_failed -= materialized_written | materialized_failed | {node}
+                                self.materialization_failed |= materialized_failed
+                            else:
+                                self.materialization_failed = set(materialized_failed)
+                            save_materialization_state(self.materialization_failed)
+                        if failed_targets:
+                            self.jobs[job_id]["materialization_failed"] = failed_targets
+                            self.jobs[job_id]["logs"] += (
+                                f"[ERR] Seeknal Studio: {len(failed_targets)} node(s) ran but were not written to "
+                                f"their materialization target: {', '.join(failed_targets)}. Check the connections "
+                                "in the project's profiles.yml and the errors above.\n"
+                            )
                 end_fingerprint = project_fingerprint()
                 current_draft = draft_details(path) if action == "validate-draft" else None
-                effective_returncode = 1 if validation_error is not None else process.returncode
+                effective_returncode = 1 if validation_error is not None or failed_targets else process.returncode
                 with self.lock:
                     cancelled_after_exit = self.jobs[job_id]["status"] == "cancelled"
                 full_run_success = (
-                    action == "run" and node is None and process.returncode == 0
+                    action == "run" and node is None and effective_returncode == 0
                     and start_fingerprint == end_fingerprint and not cancelled_after_exit
                 )
                 with self.lock:
@@ -2115,7 +2286,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 self.send_json({
                     "project": PROJECT.name, "project_path": str(PROJECT),
                     "runtime_id": RUNTIME_ID, "seeknal_version": seeknal_version(),
-                    "files": project_files(), "notice": NOTICE,
+                    "files": project_files(), "notice": NOTICE, "studio_config": studio_config_status(),
                     "gateway": {
                         "configured": bool(agent.get("configured")),
                         "project_verified": bool(agent.get("project_verified")),
@@ -2147,10 +2318,16 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     node["fresh"] = JOBS.is_fresh(node["id"], fingerprint)
                     if not node["fresh"] and node["status"] in {"success", "cached"}:
                         node["status"] = "stale"
+                    if node["id"] in JOBS.materialization_failed:
+                        node["status"] = "failed"
+                        node["error"] = "Ran, but was not written to its materialization target"
                 self.send_json(result)
             elif parsed.path == "/api/preview":
                 node = parse_qs(parsed.query).get("node", [""])[0]
                 result = bridge("preview", node)
+                result["rows"], masked = studio_scope.mask_table(PROJECT, result.get("columns"), result.get("rows"))
+                if masked:
+                    result["masked_columns"] = masked
                 fresh = JOBS.is_fresh(node)
                 result.update(fresh=fresh, freshness="current" if fresh else "stale")
                 if fresh:
@@ -2199,6 +2376,11 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                     raise ValueError("query id is required")
                 else:
                     query = REPL.get(query_id)
+                    if query and isinstance(query.get("rows"), list):
+                        query = dict(query)
+                        query["rows"], masked = studio_scope.mask_table(PROJECT, query.get("columns"), query["rows"])
+                        if masked:
+                            query["masked_columns"] = masked
                     self.send_json(query) if query else self.send_json({"error": "query not found"}, 404)
             elif parsed.path == "/api/jobs":
                 self.send_json({"jobs": JOBS.list()})
@@ -2380,6 +2562,11 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                         query = REPL.execute(sql)
                         with REPL_QUERY_LOCK:
                             REPL_QUERY_IDS.add(query["query_id"])
+                    if isinstance(query.get("rows"), list):
+                        query = dict(query)
+                        query["rows"], masked = studio_scope.mask_table(PROJECT, query.get("columns"), query["rows"])
+                        if masked:
+                            query["masked_columns"] = masked
                     self.send_json(query, 202)
             elif self.path == "/api/diagnostics":
                 self.send_json(editor_diagnostics(data))

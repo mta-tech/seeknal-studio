@@ -851,14 +851,54 @@ TURN_LIMITS = {
 }
 
 
+def read_pipeline(file_path: str) -> str:
+    """Read a pipeline definition (YAML or Python) or another file in Studio's project scope.
+
+    Use this to understand HOW data is produced: the SQL transforms, source configs,
+    Python nodes, and any config or helper file the project lists in seeknal_studio.yml.
+    Run outputs (target/), data files, secrets (.env, profiles.yml) and files outside
+    Studio's scope are not readable.
+
+    Args:
+        file_path: Relative path to the file (e.g., 'seeknal/transforms/clean_orders.yml').
+    """
+    import studio_scope
+    from seeknal.ask.agents.tools._context import get_tool_context
+
+    project = Path(get_tool_context().project_path)
+    content = studio_scope.read(project, file_path)
+    if content is None:
+        return (
+            f"File '{file_path}' is not in Seeknal Studio's project scope or is not readable. "
+            "Use search_pipelines or search_project_files to find in-scope files."
+        )
+    return f"```\n# {file_path}\n{content}\n```"
+
+
+def search_project_files(pattern: str, file_pattern: str = "", max_results: int = 30) -> str:
+    """Search Studio's project scope with a regex: pipeline files, drafts, and the config
+    and helper files the project lists in seeknal_studio.yml.
+
+    Find where columns are defined, trace lineage, or locate code patterns. Run outputs,
+    data files and secrets are never searched.
+
+    Args:
+        pattern: A regex pattern to search for in file contents.
+        file_pattern: Optional glob to filter files (e.g. "*.yml", "config/*.yaml").
+        max_results: Maximum number of matching lines to return (default 30, at most 100).
+    """
+    import studio_scope
+    from seeknal.ask.agents.tools._context import get_tool_context
+
+    return studio_scope.search(Path(get_tool_context().project_path), pattern, file_pattern, max_results)
+
+
 def _safe_toolset(mode: str):
     from pydantic_deep import DeepAgentDeps
     from pydantic_ai import Tool
     from pydantic_ai.toolsets import FunctionToolset
     from seeknal.ask.agents.tools.ask_user_tool import ask_user as seeknal_ask_user
-    from seeknal.ask.agents.tools.read_pipeline import read_pipeline
     from seeknal.ask.agents.tools.search_pipelines import search_pipelines
-    from seeknal.ask.agents.tools.search_project_files import search_project_files
 
     if mode not in MODE_TOOL_NAMES:
         raise ValueError(f"unknown agent mode {mode!r}")
