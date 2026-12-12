@@ -701,6 +701,7 @@ async function initialize() {
     ]);
     state.project = project;
     state.files = Array.isArray(project.files) ? project.files : [];
+    if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
     state.graphLoading = false;
     if (state.graphRefreshQueued) setTimeout(runQueuedGraphRefresh, 0);
     state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
@@ -1035,7 +1036,12 @@ function renderGraph() {
     $(".row-count", button).textContent = Number.isFinite(rowCount) ? `${rowCount.toLocaleString()} rows` : "Not executed";
     const status = String(node.status || "unknown").toLowerCase();
     const statusEl = $(".node-state", button);
-    if (status === "stale" || node.stale || (state.graph.fresh === false && node.fresh !== true)) {
+    if (status === "failed") {
+      statusEl.classList.add("failed");
+      statusEl.textContent = "✕";
+      button.title = node.error || "Materialization failed";
+      $(".row-count", button).textContent = Number.isFinite(rowCount) ? `${rowCount.toLocaleString()} rows · not written` : "Not written";
+    } else if (status === "stale" || node.stale || (state.graph.fresh === false && node.fresh !== true)) {
       statusEl.classList.add("stale");
       statusEl.textContent = "!";
     } else if (!(status === "success" || status === "succeeded" || Number.isFinite(rowCount))) {
@@ -1864,6 +1870,7 @@ async function refreshWorkspaceState() {
   const [project, graph] = await Promise.all([api("/api/state"), api("/api/graph")]);
   state.project = project;
   state.files = Array.isArray(project.files) ? project.files : [];
+  if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
   state.graph = normalizeGraph(graph);
   renderProject(); renderFiles(); renderGraph();
   await loadDrafts();

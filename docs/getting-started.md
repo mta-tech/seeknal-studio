@@ -71,6 +71,27 @@ The first graph load after setup can take 20–45 seconds while the operating sy
 
 Edits to a pipeline file go through **Dry run changes** and then **Save changes**; drafts go through **Dry run** and **Apply draft**. Neither starts a run on its own.
 
+## Project settings (`seeknal_studio.yml`)
+
+Runs use the project's own `profiles.yml` (passed as `--profile`) when the project has one. A run in which any node fails to write to its materialization target ends as **failed**. Those nodes show ✕ "not written" in the graph, even though Seeknal itself reports them as successful. Job logs redact passwords, credentials in connection URLs, and secret-named values from the project's `.env` and `profiles.yml`.
+
+A project can add an optional `seeknal_studio.yml` next to `seeknal_project.yml`:
+
+```yaml
+editable:            # extra files Studio may open and save (plain Save, no dry run)
+  - config/*.yaml
+  - lib/**/*.py
+  - tests/**/*.py
+pii_columns:         # values masked in node previews and SQL REPL results
+  - customer_name
+  - phone
+```
+
+- `editable` globs use `*` and `?` within one folder name, `[...]`, and `**` as a whole path segment. They add only `.yml`, `.yaml` and `.py` files. Some files are never added, whatever the glob says: `.env*`, `profiles*`, names containing `secret` or `credential`, `target/`, `.seeknal/`, `.git/`, virtualenvs, symlinks, and files outside the project. Edits to these files mark outputs stale, like pipeline edits.
+- `pii_columns` masks columns by name. A SQL alias (`SELECT phone AS p`) or a nested STRUCT field is not masked, so treat masking as protection against accidental exposure, not as an access control. With `pii_columns` set, dry runs of Python drafts validate the schema only, so no preview rows reach the job log.
+- The agent reads and searches only Studio's scope: pipeline files, drafts and the `editable` files. Run outputs, data files and secrets are never read.
+- A malformed file is reported in the status bar and ignored. `seeknal_studio.yml` stays openable, so you can fix it in Studio.
+
 ## Configure the AI agent
 
 Open **Configuration** in the activity rail and find **Owned local agent**.
