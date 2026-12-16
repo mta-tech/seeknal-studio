@@ -17,6 +17,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from trusted_server import trust_own_project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ def load_server(project: Path):
         module = importlib.util.module_from_spec(spec)
         assert spec.loader
         spec.loader.exec_module(module)
+        trust_own_project(module)
         return module
     finally:
         if old is None:
@@ -440,6 +442,7 @@ class PilotBackendUnitTests(unittest.TestCase):
 import sys, time
 sys.path.insert(0, {str(ROOT)!r})
 import server
+server.PROJECTS.answered = True
 
 class SlowRuntime:
     mode = 'owned'
@@ -552,6 +555,7 @@ server.main()
 import os, signal, subprocess, sys, time
 sys.path.insert(0, {str(ROOT)!r})
 import server
+server.PROJECTS.answered = True
 
 class SlowRuntime:
     def __init__(self):

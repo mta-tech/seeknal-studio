@@ -40,7 +40,7 @@ from runtime_resolver import (
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DESTINATION = ROOT / "dist" / "Seeknal Studio.app"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 # Declared, not tested: the manifest's verified_on names the build machine's macOS.
 MINIMUM_SYSTEM_VERSION = "15.0"
 PYTHON_VERSION = "3.11.11"
@@ -75,6 +75,8 @@ SOURCE_FILES = (
     "environment_service.py",
     "repl_service.py",
     "repl_worker.py",
+    "seeknal_job.py",
+    "sql_guard.py",
     "runtime_resolver.py",
     "launch.py",
     "index.html",

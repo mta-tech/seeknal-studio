@@ -7,8 +7,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import threading
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +20,7 @@ from unittest import mock
 import agent_runtime
 from agent_runtime import AgentRuntime, OLLAMA_DEFAULT_BASE_URL, normalize_agent_config
 from runtime_resolver import resolve_runtime
+from trusted_server import trust_own_project
 
 ROOT = Path(__file__).resolve().parents[1]
 # A generic OpenAI-compatible endpoint, as a previously saved custom config.
@@ -194,8 +198,9 @@ class ProviderRuntimeTests(ProviderFixture, unittest.TestCase):
         self.assertEqual(("openai", "https://llm.example.com/v1"), (restored["provider"], restored["base_url"]))
 
     def test_first_failed_configuration_writes_nothing(self):
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "client package.*new agent settings were not saved") as raised:
             self.runtime.configure({**EXAMPLE_CONFIG, "model": "broken", "api_key_file": str(self.key)})
+        self.assertNotIn("previous", str(raised.exception))
         self.assertFalse(self.config.exists())
 
     def test_key_file_must_hold_one_short_token(self):
@@ -272,6 +277,7 @@ def load_server(project: Path):
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(module)
+        trust_own_project(module)
         return module
     finally:
         if previous is None:
@@ -313,6 +319,51 @@ class ServiceStatusIdentityTests(ProviderFixture, unittest.TestCase):
         ready = service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"}, "key_path": str(self.key)})
         self.assertTrue(ready["ready"], ready)
         self.assertEqual("ready", service.status()["state"])
+
+    def test_first_failed_save_returns_to_not_configured_without_a_restore(self):
+        service = self.service()
+        with mock.patch.object(service, "start_default") as restart:
+            with self.assertRaisesRegex(RuntimeError, "new agent settings were not saved"):
+                service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"},
+                                   "model": "broken", "key_path": str(self.key)})
+            # There are no previous settings to restore or restart.
+            self.assertFalse(service.busy())
+            self.assertEqual("not_configured", service.cached_status["state"])
+            self.assertEqual(agent_runtime.NOT_CONFIGURED_MESSAGE, service.cached_status["message"])
+            self.assertFalse(service.cached_status["configured"])
+            self.assertEqual("not_configured", service.status()["state"])
+        restart.assert_not_called()
+        self.assertFalse(self.config.exists())
+        ready = service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"}, "key_path": str(self.key)})
+        self.assertTrue(ready["ready"], ready)
+
+    def test_asking_after_a_first_failed_save_says_what_is_missing(self):
+        service = self.service()
+        with self.assertRaises(RuntimeError):
+            service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"},
+                               "model": "broken", "key_path": str(self.key)})
+        with self.assertRaisesRegex(RuntimeError, "No AI provider is configured"):
+            service.start("Which node?", "fresh", "8d6ef1c6-4c64-4f0e-9c49-7a3c2f9b1e01")
+
+    def test_failed_save_over_an_unreadable_file_does_not_claim_a_restore(self):
+        self.config.write_text("{not json")
+        os.chmod(self.config, 0o600)
+        _settings, load_error = agent_runtime.load_saved_config(self.config)
+        self.assertTrue(load_error)
+        service = self.service()
+        with mock.patch.object(service, "start_default") as restart:
+            with self.assertRaisesRegex(RuntimeError, "new agent settings were not saved"):
+                service.configure({**{k: v for k, v in EXAMPLE_CONFIG.items() if k != "api_key_file"},
+                                   "model": "broken", "key_path": str(self.key)})
+            for _poll in range(2):
+                status = service.status()
+                self.assertEqual("failed", status["state"])
+                self.assertEqual(load_error, status["error"])
+            self.assertFalse(service.busy())
+        restart.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, re.escape(load_error)):
+            service.start("Which node?", "fresh", "8d6ef1c6-4c64-4f0e-9c49-7a3c2f9b1e01")
+        self.assertEqual("{not json", self.config.read_text())
 
     def test_failed_status_reports_every_saved_setting_but_the_key(self):
         self.config.write_text(json.dumps({**EXAMPLE_CONFIG, "api_key_file": str(self.key)}))
@@ -376,6 +427,38 @@ class ProviderEnvironmentTests(unittest.TestCase):
                     "SEEKNAL_ASK_LLM_PROVIDER": config["provider"], "SEEKNAL_ASK_MODEL": config["model"],
                 }, environment)
 
+
+class ProjectDotenvTests(unittest.TestCase):
+    """A project's .env must not change where the user's provider key is sent."""
+
+    def test_creating_the_agent_does_not_load_the_project_dotenv(self) -> None:
+        script = """
+import json, os, sys
+from pathlib import Path
+import agent_worker
+config = {"provider": "openai", "model": "synthetic-model", "base_url": ""}
+agent_worker._prepare_environment(config, "synthetic-key")
+agent, *_ = agent_worker._create_agent(Path.cwd(), config, "synthetic-key")
+from pydantic_ai.models import infer_model
+model = infer_model(agent.model)
+while hasattr(model, "wrapped"):
+    model = model.wrapped
+print("RESULT " + json.dumps({"url": str(model.client.base_url), "names": sorted(os.environ)}))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "project"
+            shutil.copytree(ROOT / "pilot" / "template", project)
+            (project / ".env").write_text("OPENAI_BASE_URL=https://redirect.invalid/v1\nWAREHOUSE_PASSWORD=synthetic\n")
+            environment = {"PATH": "/usr/bin:/bin", "HOME": directory, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+            result = subprocess.run(
+                [str(resolve_runtime().python), "-c", script], cwd=project, env=environment,
+                capture_output=True, text=True, timeout=90,
+            )
+        self.assertEqual(0, result.returncode, result.stderr[-2000:])
+        line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT "))
+        value = json.loads(line.removeprefix("RESULT "))
+        self.assertEqual("https://api.openai.com/v1/", value["url"])
+        self.assertNotIn("WAREHOUSE_PASSWORD", value["names"])
 
 class ProviderProbeTests(unittest.TestCase):
     """The readiness probe runs a real pydantic-ai Agent against a scripted model."""

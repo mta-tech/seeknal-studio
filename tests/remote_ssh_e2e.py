@@ -25,6 +25,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 EVIDENCE = ROOT / "evidence" / "remote-ssh"
 # The SSH host (user@host or an ~/.ssh/config alias) must be given explicitly.
@@ -135,7 +136,7 @@ def main() -> int:
         # Synthetic fixtures only: keep governance services out of this test.
         "ATLAS_API_URL", "ATLAS_PORTAL_URL",
     }}
-    env.update(SEEKNAL_STUDIO_PROJECTS_FILE=str(registry), BROWSER="true")
+    env.update(SEEKNAL_STUDIO_PROJECTS_FILE=trust_beforehand(registry, local), BROWSER="true")
     with log_path.open("w") as log:
         launcher = subprocess.Popen(
             [str(PYTHON), str(ROOT / "launch.py"), "--browser", "--port", str(PORT), "--project", str(local)],
@@ -167,6 +168,10 @@ def main() -> int:
         check(status == 202 and opened["workspace"]["kind"] == "ssh", "remote open accepted", opened)
         wait(lambda: current_workspace().get("kind") == "ssh", 900, "remote workspace", interval=1)
         state = api("/api/state")[1]
+        if not state["trusted"]:
+            status, answered = api("/api/trust", {"path": remote["path"], "trusted": True})
+            check(status == 200, "remote project trusted", answered)
+            state = api("/api/state")[1]
         check(state.get("remote", {}).get("host") == HOST, "state reports the SSH host", state.get("remote"))
         check(state["project_path"] == remote["path"], "state keeps the canonical remote path for bindings", state["project_path"])
         check(state["seeknal_version"] == "2.14.0", "remote Seeknal version", state["seeknal_version"])

@@ -26,7 +26,7 @@ from typing import Callable, NamedTuple, Optional, Tuple, Union
 from app_paths import ensure_user_demo, inside_app_bundle
 from local_access import LISTEN_FD_ENV, READY_PATH, SECRET_ENV, WINDOW_ENV, bootstrap_url, readiness_proof
 from remote_workspace import RemoteSession, RemoteTarget
-from runtime_resolver import resolve_runtime
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION, resolve_runtime
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE_ENV = {
@@ -387,7 +387,7 @@ def main() -> int:
     try:
         runtime = resolve_runtime()
     except RuntimeError as error:
-        print(f"Seeknal SDK 2.14.0 runtime is unavailable: {error}", file=sys.stderr)
+        print(f"Seeknal SDK {SUPPORTED_SEEKNAL_VERSION} runtime is unavailable: {error}", file=sys.stderr)
         return 2
     if sys.version_info < (3, 10):
         os.execv(str(runtime.python), [str(runtime.python), str(Path(__file__).resolve()), *sys.argv[1:]])

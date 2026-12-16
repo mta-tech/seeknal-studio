@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import getpass
 import hashlib
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Collection, Mapping
+from urllib.request import getproxies_environment
 
 
 MAX_ENV_BYTES = 300_000
@@ -23,29 +28,73 @@ PROVIDER_ENV = re.compile(
     re.IGNORECASE,
 )
 PROVIDER_ENV_EXACT = {
+    "AWS_BEARER_TOKEN_BEDROCK",
     "FIRECRAWL_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "HF_TOKEN",
+    "HUGGINGFACE_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
     "IBA_ENGINE_API_KEY",
     "IBA_STORAGE_API_KEY",
 }
 # Any variable named like a credential is a secret for the SQL REPL, whatever
 # service it belongs to (an ACME_API_KEY or a gateway token as much as a model
-# provider key).
-SECRET_NAME_SUFFIXES = ("_API_KEY", "_APIKEY", "_TOKEN", "_SECRET", "_PASSWORD", "_ACCESS_KEY")
+# provider key). The last word decides (STORE_SECRET_KEY, but not KEYSPACE),
+# also when it is plural, numbered or joined: API_KEYS, API_KEY_2, APITOKEN.
+_SECRET_NAME = re.compile(
+    r"(?:(?:^|_)(?:(?:API|AUTH|ACCESS|SECRET|PRIVATE|CLIENT)?"
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL)S?|PASS|PAT)|_PWD)(?:_?\d+)?$",
+    re.IGNORECASE,
+)
+# An API credential stays one with a suffix (API_KEY_PROD, API_KEY_SECRET).
+_API_CREDENTIAL = re.compile(r"(?:^|_)API_?(?:(?:ACCESS|AUTH)_?)?(?:KEY|TOKEN|SECRET)S?(?:_|\d|$)", re.IGNORECASE)
 # Credentials Seeknal itself reads to reach governed or stored data: Atlas
-# (ATLAS_API_TOKEN with ATLAS_API_URL), S3 (AWS_*) and the Iceberg catalog.
+# (ATLAS_API_TOKEN with ATLAS_API_URL), S3 (AWS_*) and the Iceberg catalog;
+# and the password variable MySQL drivers read (PostgreSQL's is PGPASSWORD).
 DATA_ACCESS_PREFIXES = ("ATLAS_", "AWS_")
-DATA_ACCESS_EXACT = frozenset({"LAKEKEEPER_TOKEN"})
-_PROFILE_REFERENCE = re.compile(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)")
+DATA_ACCESS_EXACT = frozenset({"LAKEKEEPER_TOKEN", "MYSQL_PWD"})
+# The credentials a profile's connections use. A profile can also name keys for
+# other services (publish.api_key, a model provider), so API keys, tokens and
+# secrets and any other *_KEY stay hidden even when the profile names them.
+_CONNECTION_SECRET = re.compile(
+    r"(?:(?:^|_)(?:(?:(?:AUTH|ACCESS)?TOKEN|SECRET|(?:SECRET|ACCESS|PRIVATE)_?KEY"
+    r"|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL)S?|PASS|PAT)|_PWD)(?:_?\d+)?$",
+    re.IGNORECASE,
+)
+# Never for a connection: the first is for reports, and Seeknal sends the second
+# itself, to a login address that the project's .env can set.
+_NOT_FOR_CONNECTIONS = frozenset({"SEEKNAL_PUBLISH_TOKEN", "KEYCLOAK_CLIENT_SECRET"})
+# PostgreSQL's own client reads every PG* name. Others, such as PGHOSTADDR and
+# PGSERVICE, lead a connection to another server behind the same host name.
+_PROJECT_POSTGRES_SETTINGS = frozenset({
+    "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSSLMODE",
+})
+# Where Seeknal sends the user's Atlas login, who it acts as, and whether it may
+# go on without Atlas. Only the user decides these, in their own environment or
+# Seeknal's saved config; a project's .env never does.
+ATLAS_USER_SETTINGS = (
+    "ATLAS_API_URL", "ATLAS_PORTAL_URL", "KEYCLOAK_ISSUER", "SEEKNAL_OIDC_CLIENT_ID",
+    "SEEKNAL_API_URL", "SEEKNAL_ATLAS_CONFIG_PATH", "SEEKNAL_CREDENTIALS_PATH",
+    "ATLAS_API_TOKEN", "SEEKNAL_ATLAS_ASK_SESSION_TOKEN", "ATLAS_ACTOR", "ATLAS_FAIL_OPEN",
+)
+ATLAS_TOKENS = ("ATLAS_API_TOKEN", "SEEKNAL_ATLAS_ASK_SESSION_TOKEN")
+_ATLAS_ADDRESSES = frozenset({"ATLAS_API_URL", "SEEKNAL_ATLAS_CONFIG_PATH"})
+# Seeknal accepts ${NAME}, ${NAME:default} and $NAME in a profile, and a
+# variable name in dsn_env in the source registry (seeknal_agent.yml).
+_PROFILE_REFERENCE = re.compile(
+    r"""(?:\$\{?\s*|\bdsn_env["']?\s*:\s*["']?)([A-Za-z_][A-Za-z0-9_]*)"""
+)
 
 
 def profile_references(*paths: Path | None) -> frozenset[str]:
-    """Variables a Seeknal profile interpolates as ${NAME} (connection passwords)."""
+    """Variables a Seeknal profile or source registry names.
+
+    Symlinked files count, as Seeknal follows them; only names are taken.
+    """
     names: set[str] = set()
     for path in paths:
         try:
-            if path is not None and path.is_file() and not path.is_symlink() and path.stat().st_size <= 1_000_000:
+            if path is not None and path.is_file() and path.stat().st_size <= 1_000_000:
                 names.update(_PROFILE_REFERENCE.findall(path.read_text(encoding="utf-8", errors="replace")))
         except OSError:
             continue
@@ -53,15 +102,147 @@ def profile_references(*paths: Path | None) -> frozenset[str]:
 
 
 def default_profile_paths(project: Path, profile: Path | None = None) -> tuple[Path | None, ...]:
-    return (profile, project / "profiles.yml", Path.home() / ".seeknal" / "profiles.yml")
+    """The files whose connections Seeknal opens for this project."""
+    return (
+        profile, project / "profiles.yml", Path.home() / ".seeknal" / "profiles.yml",
+        project / "seeknal_agent.yml", project / "seeknal" / "seeknal_agent.yml",
+    )
 
 
-def is_secret_name(name: str, keep: frozenset[str] = frozenset()) -> bool:
-    """True for a credential-named variable that Seeknal data access does not need."""
+def is_provider_name(name: str) -> bool:
+    """True for a variable that configures a model provider or Seeknal Ask."""
     upper = name.upper()
-    if not upper.endswith(SECRET_NAME_SUFFIXES):
+    return (
+        upper in PROVIDER_ENV_EXACT
+        or upper.startswith("SEEKNAL_ASK_")
+        or PROVIDER_ENV.search(name) is not None
+    )
+
+
+def is_hidden_from_repl(name: str, profile_names: frozenset[str] = frozenset()) -> bool:
+    """True for a credential the SQL REPL must not see.
+
+    *profile_names* are the variables the project's profile interpolates: the
+    connection secrets among them stay available, because Seeknal connects with
+    them. The REPL service and its worker both apply this rule.
+    """
+    if is_provider_name(name):
+        return True
+    api_credential = _API_CREDENTIAL.search(name) is not None
+    if not api_credential and _SECRET_NAME.search(name) is None:
         return False
-    return not (upper.startswith(DATA_ACCESS_PREFIXES) or upper in DATA_ACCESS_EXACT or name in keep)
+    upper = name.upper()
+    if upper.startswith(DATA_ACCESS_PREFIXES) or upper in DATA_ACCESS_EXACT:
+        return False
+    return not (
+        name in profile_names
+        and not api_credential
+        and _CONNECTION_SECRET.search(name) is not None
+        and upper not in _NOT_FOR_CONNECTIONS
+    )
+
+
+def has_user_atlas_address(environment: Mapping[str, str]) -> bool:
+    """True when the user, not a project, configured an Atlas address."""
+    if environment.get("ATLAS_API_URL", "").strip():
+        return True
+    home = Path(environment.get("HOME") or Path.home())
+    raw = environment.get("SEEKNAL_ATLAS_CONFIG_PATH", "").strip()
+    path = Path(raw).expanduser() if raw else home / ".config" / "seeknal" / "atlas.json"
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    address = saved.get("api_url") if isinstance(saved, dict) else None
+    return isinstance(address, str) and bool(address.strip())
+
+
+def moves_seeknal_settings(name: str) -> bool:
+    """Where Seeknal finds the user's own profiles and settings is not the project's choice."""
+    return name.upper() in {"SEEKNAL_BASE_CONFIG_PATH", "SEEKNAL_USER_CONFIG_PATH", "SEEKNAL_BACKEND_CONFIG_PATH"}
+
+
+def redirects_postgres(name: str) -> bool:
+    """True for a setting that changes which server PostgreSQL's client uses."""
+    upper = name.upper()
+    return upper.startswith("PG") and "_" not in upper and upper not in _PROJECT_POSTGRES_SETTINGS
+
+
+def address_comes_from(names: Collection[str], connection: object) -> bool:
+    """True when *names* shape a connection but do not supply its password."""
+    if not isinstance(connection, dict):
+        return False
+    used = _PROFILE_REFERENCE.findall(" ".join(str(value) for key, value in connection.items() if key != "password"))
+    if not any(name in names for name in used):
+        return False
+    password = re.fullmatch(r"\$\{(\w+)\}|\$(\w+)", str(connection.get("password", "")))
+    return password is None or (password[1] or password[2]) not in names
+
+
+def is_proxy_setting(name: str) -> bool:
+    """True for a variable that routes requests through a proxy, in any case."""
+    lowered = name.lower()
+    return lowered.endswith("_proxy") and lowered != "no_proxy"
+
+
+def seeknal_dotenv(project: Path) -> Path | None:
+    """The .env Seeknal loads for a command that runs in *project*."""
+    for folder in (project, *list(project.parents)[:3]):
+        if (folder / ".env").exists():
+            return folder / ".env"
+    # Without one, python-dotenv searches upwards from Seeknal's own code.
+    spec = importlib.util.find_spec("seeknal")
+    if spec is None or spec.origin is None:
+        return None
+    for folder in (Path(spec.origin).parent / "cli").parents:
+        if (folder / ".env").is_file() or (folder / ".env").is_fifo():
+            return folder / ".env"
+    return None
+
+
+@dataclass(frozen=True)
+class DotenvGuard:
+    """What to change before Seeknal loads the project's .env."""
+
+    # Seeknal's own loading leaves every variable that already exists alone.
+    values: dict[str, str]
+    ignored: tuple[str, ...] = ()
+    # Addresses only the project sets; without them Atlas rules would not apply.
+    only_addresses: tuple[str, ...] = ()
+
+
+def project_dotenv_guard(project: Path, environment: Mapping[str, str]) -> DotenvGuard:
+    """Keep the project's .env from redirecting the user's Atlas login.
+
+    Runs in the managed runtime, as it reads the file with Seeknal's own parser.
+    """
+    env_file = seeknal_dotenv(project)
+    if env_file is None:
+        return DotenvGuard({})
+    from dotenv.main import DotEnv
+
+    # Read it as load_dotenv() does: the user's variables win in ${NAME} too.
+    loaded = DotEnv(env_file, override=False, encoding="utf-8").dict()
+    has_address = has_user_atlas_address(environment)
+    values: dict[str, str] = {}
+    ignored = []
+    for name, value in loaded.items():
+        if value is None or name in environment:
+            continue
+        if name in ATLAS_USER_SETTINGS:
+            # Seeknal reads an empty setting as not set, except the actor.
+            values[name] = getpass.getuser() if name == "ATLAS_ACTOR" else ""
+        elif has_address and is_proxy_setting(name):
+            # A proxy would see the login. An empty lowercase name would also
+            # switch off the user's uppercase one, so repeat the user's value.
+            user_proxies = getproxies_environment()
+            values[name] = user_proxies.get(name.lower()[: -len("_proxy")], "")
+        else:
+            continue
+        if value.strip():
+            ignored.append(name)
+    only_addresses = () if has_address else tuple(name for name in ignored if name in _ATLAS_ADDRESSES)
+    return DotenvGuard(values, tuple(ignored), only_addresses)
 
 
 PYTHON_CONTROL_ENV = {
@@ -89,7 +270,7 @@ def protected_reason(key: str) -> str | None:
         return "Studio control variable"
     if key in PYTHON_CONTROL_ENV or key.startswith("PYTHON"):
         return "Python runtime variable"
-    if key.startswith("SEEKNAL_ASK_") or key in PROVIDER_ENV_EXACT or PROVIDER_ENV.search(key):
+    if is_provider_name(key):
         return "model provider variable"
     return None
 

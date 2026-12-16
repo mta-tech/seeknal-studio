@@ -59,6 +59,12 @@ Options:
 - `--no-open` (with `--browser`) starts the service without opening a tab. Open the link stored in the **Access link file** yourself, on the same machine: `open "$(cat <access link file>)"` on macOS, or paste it into the browser.
 - `--port <n>` picks the loopback port; by default Studio chooses a free one.
 
+## Trust a project
+
+The first time you open a project, Studio asks **Do you trust this project?** and shows its folder. A project's files can run code with your account, connect to servers and use your saved logins, so select **Trust and open** only if you know who made it. Until then, Studio uses nothing in the project. To look at the files first, use another editor.
+
+Studio remembers the answer for that folder and does not ask again when files change, also not after `git pull`. To take it back, select **Configuration → Workspace → Stop trusting this project**. Studio does not ask about the demo that comes with it.
+
 ## Open the demo and run the pipeline
 
 The first launch opens the included `demo/` project (`commerce_analytics`), which uses synthetic CSV data.
@@ -134,7 +140,21 @@ If a project is governed by Atlas, log in before running it:
 .runtime/venv/bin/seeknal auth status
 ```
 
-Studio passes `ATLAS_API_URL` and `ATLAS_PORTAL_URL` from your shell to pipeline runs. When those are set and your Atlas session has expired, runs fail closed (they stop instead of running ungoverned). Log in again, or start Studio from a shell without those variables for projects that are not governed.
+Set the Atlas address yourself. If all your projects are governed, save it once:
+
+```sh
+.runtime/venv/bin/seeknal auth config set --api-url https://atlas.example.com
+```
+
+A saved address applies to every project you open, including the demo. If only some of your projects are governed, set it in the shell you start Studio from instead:
+
+```sh
+export ATLAS_API_URL=https://atlas.example.com
+```
+
+Studio does not take the Atlas address, login settings or, when you use Atlas, a proxy from a project's `.env`, because your Atlas login would be sent there. If that is the only place with an address, Run and Validate stop and say so.
+
+When an Atlas address is set and your Atlas session has expired, runs fail closed (they stop instead of running ungoverned). Log in again. For a project that is not governed, start Studio from a shell without `ATLAS_API_URL`; a saved address has to be removed from `~/.config/seeknal/atlas.json` first.
 
 ## Remote SSH workspaces
 

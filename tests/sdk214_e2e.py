@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
 from runtime_resolver import resolve_runtime  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 
 EVIDENCE = ROOT / "evidence" / "seeknal-2.14"
@@ -377,7 +378,7 @@ def run_packaged_sdk214(receipt: dict[str, Any]) -> None:
     resources = bundle / "Contents" / "Resources" / "studio"
     names = (
         "server.py", "engine_bridge.py", "agent_runtime.py", "agent_worker.py",
-        "project_service.py", "environment_service.py", "repl_service.py", "repl_worker.py", "runtime_resolver.py",
+        "project_service.py", "environment_service.py", "repl_service.py", "repl_worker.py", "seeknal_job.py", "sql_guard.py", "runtime_resolver.py",
         "launch.py", "local_access.py", "index.html", "styles.css", "app.js",
     )
     assert_that(executable.is_file(), "final packaged app is missing")
@@ -392,6 +393,7 @@ def run_packaged_sdk214(receipt: dict[str, Any]) -> None:
     base = f"http://127.0.0.1:{port}"
     environment = os.environ.copy()
     environment["SEEKNAL_STUDIO_AGENT_MODE"] = "external"
+    environment["SEEKNAL_STUDIO_PROJECTS_FILE"] = str(PROJECTS_FILE)
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "SEEKNAL_SIGNAL", "ATLAS_API_URL", "ATLAS_PORTAL_URL"):
         environment.pop(key, None)
     log_handle = (EVIDENCE / "package.log").open("w")
@@ -441,7 +443,8 @@ def main() -> None:
     canonical_before = {str(path): tree_hashes(path) for path in (ROOT / "demo", ROOT / "pilot")}
     copy_seven_definition_project(PROJECT_A, "sdk214_project_a")
     copy_seven_definition_project(PROJECT_B, "sdk214_project_b")
-    PROJECTS_FILE.write_text(json.dumps({"recent": []}))
+    PROJECTS_FILE.unlink(missing_ok=True)
+    trust_beforehand(PROJECTS_FILE, PROJECT_A, PROJECT_B)
     nonce = uuid.uuid4().hex
     receipt: dict[str, Any] = {
         "nonce": nonce,

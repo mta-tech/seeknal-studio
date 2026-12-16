@@ -3,17 +3,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import selectors
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
 import hashlib
 import difflib
+import getpass
 import hmac
 import re
 import tempfile
@@ -26,10 +29,10 @@ from urllib.request import Request, urlopen
 
 import agent_runtime
 from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
-from app_paths import inside_app_bundle
+from app_paths import inside_app_bundle, studio_support_dir
 from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
 from project_lock import ProjectBusyError, ProjectLock
-from project_service import ProjectService
+from project_service import ProjectNotTrustedError, ProjectService
 from environment_service import (
     EnvironmentBusyError,
     EnvironmentConflictError,
@@ -38,7 +41,7 @@ from environment_service import (
 from repl_service import ReplService
 from agent_worker import _safe_drafts_root, redact_secrets
 from engine_bridge import GRAPH_TIMEOUT_SECONDS
-from runtime_resolver import RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION, RuntimeResolutionError, find_uv, resolve_runtime, selects_python_code
 import studio_scope
 
 ROOT = Path(__file__).resolve().parent
@@ -61,6 +64,7 @@ PYTHON = RUNTIME.python if RUNTIME else ROOT / ".runtime" / "venv" / "bin" / "py
 SEEKNAL = RUNTIME.seeknal if RUNTIME else ROOT / ".runtime" / "venv" / "bin" / "seeknal"
 SDK_ROOT = RUNTIME.sdk_root if RUNTIME else None
 BRIDGE = ROOT / "engine_bridge.py"
+SEEKNAL_JOB = ROOT / "seeknal_job.py"
 PORT = int(os.environ.get("SEEKNAL_STUDIO_PORT", "18766"))
 RUNTIME_ID = uuid.uuid4().hex
 HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
@@ -74,6 +78,15 @@ BROWSER_ACCESS = BrowserAccess(os.environ.pop(SECRET_ENV, None))
 NOTICE = os.environ.pop("SEEKNAL_STUDIO_NOTICE", None)
 ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
 STATIC = {"index.html", "styles.css", "app.js"}
+# All that answers before the user says that they trust the project. Nothing
+# here reads, runs or connects to anything from it; a new route is refused.
+BEFORE_TRUST = {
+    "GET": {"/api/state", "/api/activity", "/api/projects", "/api/workspaces"},
+    "POST": {
+        "/api/trust", "/api/projects/browse", "/api/projects/open",
+        "/api/workspaces", "/api/workspaces/remove", "/api/workspaces/open",
+    },
+}
 MAX_BODY = 300_000
 
 COMMANDS = {
@@ -83,6 +96,8 @@ COMMANDS = {
     "lineage": ["lineage", "--path", ".", "--output", "target/lineage.html", "--no-open"],
 }
 DRAFT_ACTIONS = {"validate-draft", "apply-draft"}
+# Jobs in which Seeknal loads the project's .env and asks Atlas for permission.
+ATLAS_ACTIONS = {"run", "validate"}
 DRAFT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,127}")
 DRAFT_DESCRIPTION_LIMIT = 2_000
 DRAFT_DEPS_LIMIT = 1_000
@@ -180,7 +195,7 @@ def resolve_editor_details(relative: str, content: str) -> dict:
         result = subprocess.run(
             [str(PYTHON), str(BRIDGE), "editor-details", str(PROJECT), relative],
             cwd=PROJECT,
-            env=clean_environment(),
+            env=project_environment(),
             input=content,
             capture_output=True,
             text=True,
@@ -465,7 +480,7 @@ def load_materialization_state() -> set[str]:
             data = json.loads(MATERIALIZATION_STATE.read_text())
             if isinstance(data, dict) and isinstance(data.get("failed"), list):
                 return {item for item in data["failed"] if isinstance(item, str)}
-    except (OSError, json.JSONDecodeError):
+    except (ValueError, RecursionError, OSError):
         pass
     return set()
 
@@ -582,12 +597,18 @@ def clean_environment() -> dict[str, str]:
     return environment
 
 
+def project_environment() -> dict[str, str]:
+    """The environment for a process that works on the project, refused without trust."""
+    PROJECTS.require_trust()
+    return clean_environment()
+
+
 def bridge(action: str, *arguments: str) -> dict:
     try:
         result = subprocess.run(
             [str(PYTHON), str(BRIDGE), action, str(PROJECT), *arguments],
             cwd=PROJECT,
-            env=clean_environment(),
+            env=project_environment(),
             capture_output=True,
             text=True,
             timeout=GRAPH_TIMEOUT_SECONDS if action == "graph" else 20,
@@ -728,7 +749,7 @@ def extract_editor_sql(relative: object, content: object) -> dict:
     result = subprocess.run(
         [str(PYTHON), str(BRIDGE), "extract-sql", str(PROJECT), relative],
         cwd=PROJECT,
-        env=clean_environment(),
+        env=project_environment(),
         input=content,
         capture_output=True,
         text=True,
@@ -831,7 +852,7 @@ class LintClient:
 
     def __init__(
         self, project: Path, python: Path = PYTHON, bridge: Path = BRIDGE,
-        environment=clean_environment, *, timeout: float = DIAGNOSTICS_TIMEOUT,
+        environment=project_environment, *, timeout: float = DIAGNOSTICS_TIMEOUT,
         idle_timeout: float = DIAGNOSTICS_IDLE_TIMEOUT,
         rss_limit: int = DIAGNOSTICS_RSS_LIMIT,
         queue_timeout: float = DIAGNOSTICS_WAIT + DIAGNOSTICS_TIMEOUT,
@@ -1302,7 +1323,7 @@ class LintClient:
 
 
 class JobStore:
-    def __init__(self) -> None:
+    def __init__(self, restore: bool = True) -> None:
         self.lock = threading.Lock()
         self.execution_lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
@@ -1310,9 +1331,18 @@ class JobStore:
         self.validated_drafts: set[tuple[str, str]] = set()
         self.last_successful_fingerprint: str | None = None
         self.node_fingerprints: dict[str, str] = {}
-        self.materialization_failed: set[str] = load_materialization_state()
-        if STUDIO_STATE.is_file() and not STUDIO_STATE.is_symlink():
-            try:
+        self.materialization_failed: set[str] = set()
+        if restore:
+            self.restore()
+
+    def restore(self) -> None:
+        """Read what earlier runs left in the project.
+
+        Anyone can have written these files. Whatever is wrong with them, Studio
+        starts, and the outputs count as stale."""
+        self.materialization_failed = load_materialization_state()
+        try:
+            if STUDIO_STATE.is_file() and not STUDIO_STATE.is_symlink():
                 saved = json.loads(STUDIO_STATE.read_text())
                 if not isinstance(saved, dict):
                     saved = {}
@@ -1323,8 +1353,8 @@ class JobStore:
                 if isinstance(nodes, dict):
                     self.node_fingerprints = {node: value for node, value in nodes.items()
                                               if isinstance(node, str) and value == current}
-            except (json.JSONDecodeError, OSError):
-                pass
+        except (ValueError, RecursionError, OSError):
+            pass
 
     def is_fresh(self, node: str | None = None, fingerprint: str | None = None) -> bool:
         current = fingerprint or freshness_fingerprint()
@@ -1395,9 +1425,18 @@ class JobStore:
                 if action == "run":
                     self.last_successful_fingerprint = None
                     self.node_fingerprints.clear()
+            try:
+                PROJECTS.require_trust()
+            except ProjectNotTrustedError as error:
+                self._fail(job_id, str(error))
+                return
             start_fingerprint = project_fingerprint()
             if action == "run":
-                STUDIO_STATE.unlink(missing_ok=True)
+                try:
+                    STUDIO_STATE.unlink(missing_ok=True)
+                except OSError as error:
+                    self._fail(job_id, f"Studio cannot write to the project's target folder: {error.strerror}")
+                    return
             details: dict | None = None
             if action in DRAFT_ACTIONS:
                 details = draft_details(path)
@@ -1472,12 +1511,16 @@ class JobStore:
             if action == "run" and node:
                 command = [argument for argument in command if argument != "--full"]
                 command.extend(["--nodes", node])
+            if command[0] == str(SEEKNAL):
+                # The project's .env must not decide where the user's login goes.
+                rules = ["--atlas-rules"] if action in ATLAS_ACTIONS else []
+                command = [str(PYTHON), str(SEEKNAL_JOB), *rules, *command]
             process: subprocess.Popen[str] | None = None
             try:
                 # The job process shares the lock: if this backend is killed, an
                 # orphaned run still keeps other Studios out until it exits.
                 process = subprocess.Popen(
-                    command, cwd=PROJECT, env=clean_environment(), stdout=subprocess.PIPE,
+                    command, cwd=PROJECT, env=project_environment(), stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, shell=False, start_new_session=True,
                     pass_fds=PROJECT_LOCK.inherited_fds(),
                 )
@@ -1510,6 +1553,8 @@ class JobStore:
                 reader.join(timeout=2)
                 if process.stdout is not None:
                     process.stdout.close()
+                # Nothing is read from, or written to, a folder that took its place.
+                PROJECTS.require_trust()
                 validation_error: str | None = None
                 validation_result: dict | None = None
                 if structured_validation:
@@ -1737,7 +1782,11 @@ class JobStore:
                 if job["action"] == "run":
                     self.last_successful_fingerprint = None
                     self.node_fingerprints.clear()
-                    STUDIO_STATE.unlink(missing_ok=True)
+                    # Closing Studio cancels too, also when another folder took the
+                    # project's place. Nothing here may keep the process running.
+                    if PROJECTS.trusted:
+                        with contextlib.suppress(OSError):
+                            STUDIO_STATE.unlink(missing_ok=True)
                 process = self.processes.get(job_id)
             result = dict(job)
         if process:
@@ -1765,7 +1814,7 @@ class JobStore:
 
 
 LINT = LintClient(PROJECT)
-JOBS = JobStore()
+JOBS = JobStore(restore=False)
 
 
 
@@ -1878,6 +1927,7 @@ class AgentService:
             sdk_version=RUNTIME.dist_version if RUNTIME else None,
             sdk_module_file=RUNTIME.module_file if RUNTIME else None,
             execution_lock=JOBS.execution_lock,
+            before_start=PROJECTS.require_trust,
         )
 
     def start_default(self, message: str = AGENT_VERIFYING_MESSAGE) -> dict:
@@ -2015,12 +2065,28 @@ class AgentService:
                 # worker was never touched, so the running agent stays as it is.
                 raise
             except Exception:
-                # The candidate failed verification. The runtime has put the
-                # previous settings back; restart their worker in the
-                # background so they really stay in force.
-                self._cache_status({
-                    "configured": True, "healthy": False, "ready": False,
+                # The candidate failed verification.
+                stopped = {
+                    "healthy": False, "ready": False,
                     "project_verified": False, **self._provider_identity(runtime),
+                }
+                load_error = getattr(runtime, "_config_load_error", None)
+                if load_error:
+                    # The saved file cannot be read, so there is nothing to
+                    # restore. Without a runtime the status keeps the reason.
+                    self.start_error = safe_agent_error(RuntimeError(load_error))
+                    runtime.close()
+                    self.runtime = None
+                    self._cache_status({"configured": False, **stopped, "state": "failed", "error": self.start_error})
+                    raise
+                if self._unconfigured():
+                    # A first save: there are no previous settings to restore.
+                    self._cache_status({"configured": False, **stopped, **self._not_configured()})
+                    raise
+                # The runtime has put the previous settings back; restart their
+                # worker in the background so they really stay in force.
+                self._cache_status({
+                    "configured": True, **stopped,
                     "state": "configuring",
                     "message": AGENT_RESTORING_MESSAGE,
                 })
@@ -2082,6 +2148,8 @@ class AgentService:
                 raise RuntimeError(self.start_error or "Owned agent could not start")
             status = self.status()
             if not status.get("ready") or not status.get("project_verified"):
+                if status.get("state") == "not_configured":
+                    raise RuntimeError(status["message"])
                 raise RuntimeError(status.get("error") or "Owned agent readiness check failed")
             response = self.runtime.start(question, session_id, turn_id=turn_id, **({"context": context} if context else {}))
             if response.get("turn_id") != turn_id:
@@ -2155,7 +2223,7 @@ REPL = ReplService(
     PROJECT,
     PYTHON,
     ROOT / "repl_worker.py",
-    clean_environment,
+    project_environment,
     JOBS.execution_lock,
     sdk_version=RUNTIME.dist_version if RUNTIME else None,
     sdk_module_file=RUNTIME.module_file if RUNTIME else None,
@@ -2165,6 +2233,8 @@ REPL_QUERY_LOCK = threading.Lock()
 
 
 def active_work() -> list[str]:
+    if not PROJECTS.answered:
+        return []
     active = []
     if JOBS.busy():
         active.append("pipeline job")
@@ -2209,7 +2279,32 @@ PROJECTS = ProjectService(
     control_path=Path(control_value) if control_value else None,
     control_nonce=os.environ.get("SEEKNAL_STUDIO_CONTROL_NONCE"),
     notice=NOTICE,
+    # By where Studio put it, never by a name or a file inside: a copy is asked about.
+    own_demo=PROJECT in {ROOT / "demo", studio_support_dir().resolve() / "Demo"},
 )
+if PROJECTS.trusted:
+    JOBS.restore()
+AGENT_BOOTSTRAP: threading.Thread | None = None
+
+
+def start_agent() -> None:
+    global AGENT_BOOTSTRAP
+    AGENT_BOOTSTRAP = threading.Thread(target=AGENT.start_default, name="seeknal-agent-bootstrap", daemon=True)
+    AGENT_BOOTSTRAP.start()
+
+
+def answer_trust(path: object, trusted: object) -> dict:
+    with WORK_ACCEPTANCE_LOCK:
+        first = not PROJECTS.answered
+        result = PROJECTS.answer_trust(path, trusted)
+        if first and PROJECTS.answered:
+            # The answer is stored: nothing after this may report that it is not.
+            try:
+                JOBS.restore()
+            except Exception as error:
+                print(f"Could not read the results of earlier runs: {error}", file=sys.stderr, flush=True)
+            start_agent()
+    return result
 
 
 def gateway_request(path: str, payload: dict | None = None, timeout: int = 30) -> dict:
@@ -2234,7 +2329,7 @@ def gateway_request(path: str, payload: dict | None = None, timeout: int = 30) -
 
 
 class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
-    server_version = "SeeknalStudio/1.0.0"
+    server_version = "SeeknalStudio/1.0.1"
 
     def trusted(self) -> bool:
         if ACCESS_TOKEN is not None and not hmac.compare_digest(
@@ -2242,6 +2337,16 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
         ):
             return False
         return self.headers.get("Host") in HOSTS and self.headers.get("Origin") in {None, *ORIGINS}
+
+    def refused_before_trust(self, path: str) -> bool:
+        if not path.startswith("/api/") or path in BEFORE_TRUST[self.command]:
+            return False
+        try:
+            PROJECTS.require_trust()
+        except ProjectNotTrustedError as error:
+            self.send_json({"error": str(error), "error_code": "project_not_trusted"}, 403)
+            return True
+        return False
 
     def send_json(self, payload: object, status: int = 200) -> None:
         body = json.dumps(payload).encode()
@@ -2280,11 +2385,20 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
         if not BROWSER_ACCESS.admit(self, PORT, bootstrap=True):
             return
         parsed = urlparse(self.path)
+        if self.refused_before_trust(parsed.path):
+            return
         try:
-            if parsed.path == "/api/state":
+            if parsed.path == "/api/state" and not PROJECTS.trusted:
+                self.send_json({
+                    "project": PROJECT.name, "project_path": str(PROJECT), "trusted": False,
+                    "replaced": PROJECTS.replaced, "account": getpass.getuser(),
+                    "runtime_id": RUNTIME_ID, "seeknal_version": seeknal_version(), "notice": NOTICE,
+                })
+            elif parsed.path == "/api/state":
                 agent = AGENT.status()
                 self.send_json({
-                    "project": PROJECT.name, "project_path": str(PROJECT),
+                    "project": PROJECT.name, "project_path": str(PROJECT), "trusted": True,
+                    "own_demo": PROJECTS.own_demo,
                     "runtime_id": RUNTIME_ID, "seeknal_version": seeknal_version(),
                     "files": project_files(), "notice": NOTICE, "studio_config": studio_config_status(),
                     "gateway": {
@@ -2410,9 +2524,17 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             return
         if not BROWSER_ACCESS.admit(self, PORT):
             return
+        if self.path == "/api/trust" and ACCESS_TOKEN is None and self.headers.get("Origin") not in ORIGINS:
+            # Only Studio's own page answers. Over SSH its gateway checks this.
+            self.send_json({"error": "answer this in the Studio page"}, 403)
+            return
+        if self.refused_before_trust(self.path):
+            return
         try:
             data = self.payload()
-            if self.path == "/api/file":
+            if self.path == "/api/trust":
+                self.send_json(answer_trust(data.get("path"), data.get("trusted")))
+            elif self.path == "/api/file":
                 target = safe_file(data.get("path"))
                 content = data.get("content")
                 base_hash = data.get("base_hash")
@@ -2722,9 +2844,9 @@ def bind_ephemeral_port(port: int) -> None:
 
 def main() -> None:
     if RUNTIME is None:
-        raise SystemExit(f"Seeknal SDK 2.14.0 runtime is unavailable: {RUNTIME_ERROR}")
+        raise SystemExit(f"Seeknal SDK {SUPPORTED_SEEKNAL_VERSION} runtime is unavailable: {RUNTIME_ERROR}")
     if not SEEKNAL.is_file() or not PYTHON.is_file():
-        raise SystemExit("Resolved Seeknal SDK 2.14.0 runtime is incomplete")
+        raise SystemExit(f"Resolved Seeknal SDK {SUPPORTED_SEEKNAL_VERSION} runtime is incomplete")
     if not PROJECT.is_dir():
         raise SystemExit(f"Project does not exist: {PROJECT}")
     server = http_server(PORT, Handler)
@@ -2745,11 +2867,9 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    agent_bootstrap = threading.Thread(
-        target=AGENT.start_default, name="seeknal-agent-bootstrap", daemon=True,
-    )
     try:
-        agent_bootstrap.start()
+        if PROJECTS.trusted:
+            start_agent()
         print(f"Seeknal Studio: http://127.0.0.1:{PORT}", flush=True)
         server.serve_forever()
     finally:
@@ -2758,8 +2878,8 @@ def main() -> None:
         AGENT.close()
         REPL.close()
         PROJECTS.close()
-        if agent_bootstrap.is_alive():
-            agent_bootstrap.join(timeout=5)
+        if AGENT_BOOTSTRAP is not None and AGENT_BOOTSTRAP.is_alive():
+            AGENT_BOOTSTRAP.join(timeout=5)
         server.server_close()
 
 

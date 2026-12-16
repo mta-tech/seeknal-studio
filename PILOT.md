@@ -40,30 +40,21 @@ Acceptance sequence:
    `pilot/template/EXPECTED_OUTPUT.json`.
 7. Verify lineage includes `transform.customer_value_pilot` with both sources.
 
-The executable receipt is written to `evidence/pilot/e2e-real.json`. It records
-the provider/model, tool names, file hashes, job IDs, output values, and status,
-but never the API key or raw authorization headers.
+Each script writes its receipt to `evidence/pilot/` on your machine. That
+directory is not part of the repository, so run a script to get its receipt.
+Receipts record the provider/model, tool names, file hashes, job IDs, output
+values, and status, but never the API key or raw authorization headers.
 
-Verified frozen-source evidence:
-
-- `evidence/pilot/e2e-real.json`: the browser-submitted real model turn, exact
+- `tests/pilot_e2e.py`: the browser-submitted real model turn, exact
   client/runtime turn correlation, draft-only tool calls, reviewed/applied SHA,
   explicit run, three expected rows, and two lineage edges.
-- `evidence/pilot/e2e-metamorphic.json`: one added synthetic paid order changed
-  the expected aggregate, then source restoration recovered the baseline.
-- `evidence/pilot/e2e-native.json`: actual Webframe loaded the verified owned
-  runtime, three-node graph, fresh three-row preview, and successful validation.
-- `evidence/pilot/e2e-package.json`: the rebuilt `.app` matched all eight bundled
-  source hashes, loaded the completed project, and stopped its backend when the
-  native window closed.
+- `tests/pilot_metamorphic.py`: adds one synthetic paid order, checks that the
+  aggregate changes as expected, then restores the source and the baseline.
+- `tests/pilot_native.py`: loads the verified owned runtime, three-node graph,
+  fresh three-row preview, and a successful validation in the actual Webframe.
+- `tests/pilot_package.py`: checks the built `.app` against the source hashes,
+  loads the completed project, and checks that its backend stops when the native
+  window closes.
 
-`evidence/pilot/fixed-launcher-native.json` further proves the fixed launcher
-opened only the verified synthetic workspace, removed exactly the two unrelated
-Atlas URL variables, ran all three nodes successfully, and displayed a fresh
-three-row preview without recording credential data. Normal Studio project
-launches retain their governance environment.
-
-The launcher-hardened source passes 63 discovered tests, 9 frontend contract
-checks, and 3 source-only fixture checks: 75 checks total. Independent
-architecture review is CLEAR. The pilot is verified; the wider tracked goal
-still awaits the root workflow's final state audit and completion transition.
+The scripts that need the agent stop at once when Studio has no AI provider
+configured.

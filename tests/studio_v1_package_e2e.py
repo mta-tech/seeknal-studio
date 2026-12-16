@@ -34,6 +34,7 @@ from local_access import (  # noqa: E402
     link_secret,
     read_access_link,
 )
+from trusted_server import trust_beforehand  # noqa: E402
 
 
 EVIDENCE = ROOT / "evidence" / "studio-v1"
@@ -480,7 +481,7 @@ def main() -> int:
             environment = sanitized_environment(home)
             receipt["prerequisite_control_tests"] = run_controls(environment)
             project = copy_demo(workspace)
-            candidate = workspace / "artifact" / "Seeknal Studio-v1.0.0.app"
+            candidate = workspace / "artifact" / "Seeknal Studio-v1.0.1.app"
             initial_identity = source_identity()
             # The sanitized HOME hides the builder's uv and its managed CPython,
             # so both inputs are located with the real environment first.
@@ -514,6 +515,7 @@ def main() -> int:
                 manifest_verified=True,
             )
 
+            trust_beforehand(Path(environment["SEEKNAL_STUDIO_PROJECTS_FILE"]), project)
             executable = candidate / "Contents" / "MacOS" / "Seeknal Studio"
             launcher = subprocess.Popen(
                 [str(executable), "--project", str(project)],

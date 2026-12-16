@@ -693,13 +693,76 @@ async function pollAgentReadiness(generation, attempt) {
   state.agent.readinessTimer = setTimeout(() => pollAgentReadiness(generation, attempt + 1), 500);
 }
 
+// Studio's backend refuses everything else until the user trusts the project.
+function showTrustQuestion(project) {
+  const dialog = $("#trust-dialog");
+  const remote = project.remote;
+  $("#trust-path").textContent = project.project_path || "";
+  $("#trust-place").textContent = remote ? `On ${remote.host}, with the account ${project.account || "you use there"}` : "On this computer";
+  $("#trust-error").textContent = project.replaced ? "The project folder was moved or replaced while it was open, or a copy tool changed its dates. Close Studio and open the project again." : "";
+  dialog.showModal();
+  $("#trust-other").focus();
+  setStatus("Waiting for your answer");
+  armTrustButton();
+}
+
+// The button works only after the question was in front of the user for a second.
+// A double click that opened this project must not answer it too, nor a click
+// meant for another window that was closed a moment ago.
+let trustButtonTimer;
+function armTrustButton() {
+  clearTimeout(trustButtonTimer);
+  $("#trust-yes").disabled = true;
+  if (!$("#trust-dialog").open || state.project?.replaced || !document.hasFocus()) return;
+  trustButtonTimer = setTimeout(() => { $("#trust-yes").disabled = false; }, 1000);
+}
+
+async function trustProject() {
+  clearTimeout(trustButtonTimer);
+  $("#trust-yes").disabled = true;
+  try {
+    await api("/api/trust", { method: "POST", body: { path: state.project.project_path, trusted: true } });
+    state.project.trusted = true;
+    $("#trust-dialog").close();
+    await initialize();
+  } catch (error) {
+    $("#trust-error").textContent = `Your answer was not saved: ${error.message}`;
+    armTrustButton();
+  }
+}
+
+async function stopTrustingProject() {
+  const button = $("#trust-stop");
+  button.disabled = true;
+  try {
+    await api("/api/trust", { method: "POST", body: { path: state.project.project_path, trusted: false } });
+    $("#trust-status").textContent = "Studio will ask again the next time this project is opened. Until you close it, it stays open and running work goes on.";
+  } catch (error) { button.disabled = false; showError(error); }
+}
+
+async function openAnotherProject() {
+  await Promise.all([loadWorkspaces(), loadProjects()]);
+  const list = $("#project-recent-list"); list.replaceChildren();
+  for (const workspace of state.workspaces.entries) {
+    const item = createWorkspaceMenuItem(workspace);
+    item.addEventListener("click", () => { $("#project-switch-note").textContent = `Opening ${workspace.name}…`; });
+    list.append(item);
+  }
+  if (!list.children.length) list.textContent = "No saved workspaces";
+  if (state.projects?.can_switch !== true) $("#project-switch-note").textContent = "This Studio cannot switch projects. Close it and start it with another project.";
+  $("#project-dialog").showModal();
+  $("#project-path-input").focus();
+}
+
 async function initialize() {
   try {
-    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
-    const [project, graph, jobs, agent] = await Promise.all([
-      api("/api/state"), api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
-    ]);
+    const project = await api("/api/state");
     state.project = project;
+    if (project.trusted !== true) { showTrustQuestion(project); return; }
+    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
+    const [graph, jobs, agent] = await Promise.all([
+      api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
+    ]);
     state.files = Array.isArray(project.files) ? project.files : [];
     if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
     state.graphLoading = false;
@@ -808,6 +871,7 @@ function renderProject() {
   $("#pipeline-title").textContent = state.project.project || "Pipeline workspace";
   $("#pipeline-breadcrumb").textContent = `${remote?.location || state.project.project_path || "local"} / pipeline`;
   $("#settings-project").textContent = state.project.project || "—";
+  $(".trust-setting").hidden = state.project.own_demo === true;
   $("#settings-path").textContent = remote?.location || state.project.project_path || "—";
   $("#settings-engine").textContent = (state.project.seeknal_version ? `Seeknal ${state.project.seeknal_version}` : "Unavailable") + (remote ? ` on ${remote.host} (SSH remote)` : "");
 }
@@ -3648,7 +3712,7 @@ async function switchProject() {
     $("#project-switch-note").textContent = `Switching to ${payload.project?.path || path}…`;
     setStatus(`Launcher accepted ${payload.project?.name || path}; restarting…`, "success");
     setTimeout(() => awaitProjectRestart(payload.project?.path || path), 700);
-  } catch (error) { $("#project-open").disabled = false; showError(error); }
+  } catch (error) { $("#project-open").disabled = false; $("#project-switch-note").textContent = error.message; showError(error); }
 }
 
 async function awaitProjectRestart(expectedPath, attempts = 0, expectedId = null) {
@@ -4227,6 +4291,14 @@ function bindEvents() {
   $("#new-draft-python").addEventListener("change", updateNewDraftForm);
   $("#new-draft-deps").addEventListener("input", updateNewDraftForm);
   $("#new-draft-submit").addEventListener("click", submitCliDraft);
+  $("#trust-yes").addEventListener("click", trustProject);
+  $("#trust-other").addEventListener("click", openAnotherProject);
+  $("#trust-stop").addEventListener("click", stopTrustingProject);
+  for (const name of ["focus", "blur"]) window.addEventListener(name, armTrustButton);
+  $("#project-dialog").addEventListener("close", armTrustButton); // it covers the question
+  // Escape does not answer the question; some browsers close a dialog on the second one.
+  $("#trust-dialog").addEventListener("cancel", event => event.preventDefault());
+  $("#trust-dialog").addEventListener("close", () => { if (state.project?.trusted !== true) $("#trust-dialog").showModal(); });
   $("#project-browse").addEventListener("click", browseProject);
   $("#project-open").addEventListener("click", switchProject);
   $("#project-path-input").addEventListener("input", event => { $("#project-open").disabled = state.projects.can_switch !== true || !event.target.value.trim().startsWith("/"); });

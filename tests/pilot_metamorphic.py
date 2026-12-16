@@ -10,6 +10,8 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from trusted_server import trust_beforehand
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "pilot" / "workspace"
@@ -75,6 +77,7 @@ def main() -> None:
     environment = os.environ.copy()
     environment.update({
         "SEEKNAL_STUDIO_PROJECT": str(PROJECT),
+        "SEEKNAL_STUDIO_PROJECTS_FILE": trust_beforehand(EVIDENCE / "projects.json", PROJECT),
         "SEEKNAL_STUDIO_PORT": "18778",
         "SEEKNAL_STUDIO_AGENT_MODE": "external",
         "PYTHONUNBUFFERED": "1",

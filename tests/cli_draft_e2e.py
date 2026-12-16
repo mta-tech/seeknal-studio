@@ -30,6 +30,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 TEMPLATE = ROOT / "pilot" / "template"
 CANONICAL_ROOTS = (ROOT / "pilot" / "template", ROOT / "pilot" / "workspace")
@@ -194,6 +195,7 @@ def start_server(port: int) -> tuple[subprocess.Popen[str], Any]:
     environment.update(
         {
             "SEEKNAL_STUDIO_PROJECT": str(PROJECT),
+            "SEEKNAL_STUDIO_PROJECTS_FILE": trust_beforehand(EVIDENCE / "projects.json", PROJECT),
             "SEEKNAL_STUDIO_PORT": str(port),
             "SEEKNAL_STUDIO_AGENT_MODE": "external",
             "PYTHONUNBUFFERED": "1",
@@ -376,7 +378,9 @@ def run_real_cli_flow(base: str, receipt: dict[str, Any]) -> None:
     set_editor(VALID_TRANSFORM)
     assert_that(browser_eval("studio.snapshot().dirty") is False, "reviewed draft buffer did not return to saved content")
     browser_eval("(async()=>{await studio.openDraftReview();return Boolean(studio.state.currentDiff)})()")
-    click("#dry-run-draft")
+    wait_for(lambda: browser_eval("document.querySelector('#validate-draft').disabled"), lambda value: value is False,
+             timeout=20, label="generated-draft dry run button")
+    click("#validate-draft")
     validation_id = wait_for(
         lambda: browser_eval("studio.state.draftValidationJobId"),
         lambda value: isinstance(value, str) and value != previous_job_id,
@@ -392,13 +396,13 @@ def run_real_cli_flow(base: str, receipt: dict[str, Any]) -> None:
     assert_that(browser_eval("document.querySelector('#code-editor').value") == VALID_TRANSFORM, "dry run changed editor buffer")
     record(receipt, "edited generated draft dry-ran with three real preview rows without applying", dry_run)
     wait_for(
-        lambda: browser_eval("({disabled:document.querySelector('#apply-reviewed-draft').disabled,reviewDisabled:document.querySelector('#apply-draft').disabled,validationId:studio.state.draftValidationJobId,activeId:studio.state.activeJob?.id,currentDiff:studio.state.currentDiff?.path,status:document.querySelector('#draft-review-status').textContent})"),
+        lambda: browser_eval("({disabled:document.querySelector('#apply-draft').disabled,reviewDisabled:document.querySelector('#apply-draft').disabled,validationId:studio.state.draftValidationJobId,activeId:studio.state.activeJob?.id,currentDiff:studio.state.currentDiff?.path,status:document.querySelector('#draft-review-status').textContent})"),
         lambda value: value.get("disabled") is False,
         timeout=30,
         label="Apply enabled for validated generated draft",
     )
 
-    click("#apply-reviewed-draft")
+    click("#apply-draft")
     apply_job = wait_browser_job(after_id=dry_run["id"], action="apply-draft")
     assert_that(apply_job.get("status") in {"succeeded", "success"}, "explicit apply failed", apply_job)
     active_path = PROJECT / ACTIVE_RELATIVE
@@ -549,7 +553,7 @@ def run_packaged_flow(receipt: dict[str, Any]) -> None:
     resources = bundle / "Contents" / "Resources" / "studio"
     copied_sources = (
         "server.py", "engine_bridge.py", "project_service.py", "environment_service.py", "repl_service.py",
-        "repl_worker.py", "agent_runtime.py", "agent_worker.py", "launch.py", "local_access.py",
+        "repl_worker.py", "seeknal_job.py", "sql_guard.py", "agent_runtime.py", "agent_worker.py", "launch.py", "local_access.py",
         "index.html", "styles.css", "app.js",
     )
     assert_that(executable.is_file(), "packaged app executable is missing", executable)

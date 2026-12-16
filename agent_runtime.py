@@ -18,9 +18,12 @@ import subprocess
 import threading
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 import uuid
+
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION
 
 
 CONFIG_KEYS = ("provider", "model", "base_url", "api_key_file")
@@ -273,8 +276,10 @@ class AgentRuntime:
         sdk_module_file: Path | None = None,
         execution_lock: threading.Lock | None = None,
         config_path: Path | None = None,
+        before_start: Callable[[], None] | None = None,
     ) -> None:
         self.project = project_path.resolve()
+        self.before_start = before_start
         # Preserve the selected virtualenv executable path. Resolving a venv's
         # python symlink to its base interpreter drops that venv's site-packages.
         self.python = Path(os.path.abspath(os.path.expanduser(str(python))))
@@ -310,7 +315,7 @@ class AgentRuntime:
         return self._runtime_config(config)
 
     def _runtime_config(self, settings: dict) -> dict:
-        return {**settings, "sdk_root": str(self.sdk_root), "expected_seeknal_version": "2.14.0"}
+        return {**settings, "sdk_root": str(self.sdk_root), "expected_seeknal_version": SUPPORTED_SEEKNAL_VERSION}
 
     def _persist(self, settings: dict) -> None:
         parent = self.config_path.parent
@@ -372,7 +377,8 @@ class AgentRuntime:
                 self._error = None
                 self._last_start_attempt = 0.0
             reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
-            raise RuntimeError(f"{reason[-900:]} (the previous agent settings were kept)") from None
+            outcome = "the previous agent settings were kept" if previous.get("provider") else "the new agent settings were not saved"
+            raise RuntimeError(f"{reason[-900:]} ({outcome})") from None
         return self.status()
 
     def _child_environment(self) -> dict[str, str]:
@@ -431,6 +437,8 @@ class AgentRuntime:
                 raise RuntimeError("selected project is not a Seeknal project")
             token = secrets.token_hex(32)
             nonce = secrets.token_hex(16)
+            if self.before_start is not None:
+                self.before_start()
             process = subprocess.Popen(
                 [str(self.python), str(self.worker_path)],
                 cwd=self.project,
@@ -503,7 +511,7 @@ class AgentRuntime:
             )
             or (
                 self.sdk_version is not None
-                and hello.get("expected_sdk_version") != "2.14.0"
+                and hello.get("expected_sdk_version") != SUPPORTED_SEEKNAL_VERSION
             )
             or not hmac.compare_digest(str(hello.get("proof", "")), expected)
         ):
@@ -618,7 +626,7 @@ class AgentRuntime:
                 "tool_calling_verified": bool(identity.get("tool_calling_verified")),
                 "sdk_version": identity.get("sdk_version"),
                 "sdk_module_file": identity.get("sdk_module_file"),
-                "expected_sdk_version": identity.get("expected_sdk_version", "2.14.0"),
+                "expected_sdk_version": identity.get("expected_sdk_version", SUPPORTED_SEEKNAL_VERSION),
                 "identity_nonce": self._nonce,
                 "capabilities": identity.get("capabilities", {"draft_only": True, "tools": []}),
                 **({"error": self._error} if self._error else {}),

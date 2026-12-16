@@ -18,6 +18,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from agent_readiness import agent_ready, require_saved_provider
+from trusted_server import trust_beforehand
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PILOT_ROOT = ROOT / "pilot"
@@ -139,6 +142,8 @@ def safe_session_evidence(session: dict) -> dict:
 
 
 def main() -> None:
+    # Before the completed workspace is replaced.
+    require_saved_provider()
     prepare_workspace()
     clean_preflight()
     EVIDENCE.mkdir(parents=True, exist_ok=True)
@@ -146,6 +151,7 @@ def main() -> None:
     environment = os.environ.copy()
     environment.update({
         "SEEKNAL_STUDIO_PROJECT": str(PILOT),
+        "SEEKNAL_STUDIO_PROJECTS_FILE": trust_beforehand(EVIDENCE / "projects.json", PILOT),
         "SEEKNAL_STUDIO_PORT": "18776",
         "SEEKNAL_STUDIO_AGENT_MODE": "owned",
         "PYTHONUNBUFFERED": "1",
@@ -175,7 +181,7 @@ def main() -> None:
             )
         status = wait_api(
             "/api/agent/status",
-            lambda value: value.get("ready") is True,
+            agent_ready,
             180,
             "owned agent readiness",
         )

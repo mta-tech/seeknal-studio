@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import studio_lint  # noqa: E402
+from trusted_server import trust_own_project  # noqa: E402
 
 CLEAN_ORDERS = "seeknal/transforms/clean_orders.yml"
 TRANSFORM = """kind: transform
@@ -1511,6 +1512,7 @@ def load_server():
     module = importlib.util.module_from_spec(spec)
     assert spec.loader
     spec.loader.exec_module(module)
+    trust_own_project(module)
     return module
 
 

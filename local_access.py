@@ -111,7 +111,9 @@ def request_cookie(header: Optional[str], name: str) -> Optional[str]:
 
 
 class NoStoreMixin:
-    """Mark responses ``no-store`` unless the handler chose its own cache policy.
+    """Keep every response out of frames, and out of caches unless the handler chose.
+
+    Another page must not show Studio in a frame and lead the user to click in it.
 
     WebKit otherwise reuses a cached ``/`` in a new Webframe window, skipping
     the access check that bootstraps the window's cookie.
@@ -127,6 +129,8 @@ class NoStoreMixin:
     def end_headers(self) -> None:
         if not self._cache_control:
             super().send_header("Cache-Control", "no-store")
+        super().send_header("X-Frame-Options", "DENY")
+        super().send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self._cache_control = False
         super().end_headers()
 

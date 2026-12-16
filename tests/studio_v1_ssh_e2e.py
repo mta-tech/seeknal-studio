@@ -38,11 +38,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from build_app import DEMO_FILES  # noqa: E402
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
-from remote_workspace import SERVER_FILES, server_bundle  # noqa: E402
+from remote_workspace import SERVER_FILES, server_bundle, validate_host  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 
 # The SSH host (user@host or an ~/.ssh/config alias) must be given explicitly.
-HOST = os.environ.get("SEEKNAL_STUDIO_V1_SSH_HOST", "")
+HOST = os.environ.get("SEEKNAL_STUDIO_V1_SSH_HOST", "").strip()
 PYTHON = ROOT / ".runtime" / "venv" / "bin" / "python"
 EVIDENCE = ROOT / "evidence" / "studio-v1"
 RECEIPT = EVIDENCE / "ssh-e2e.json"
@@ -1182,12 +1183,16 @@ def switch_workspace(
         timeout,
         f"{kind} workspace",
     )
-    return wait_api(
+    state = wait_api(
         "/api/state",
         lambda value: value.get("project_path") == path,
         timeout,
         f"{kind} state",
     )
+    if state["trusted"]:
+        return state
+    api("/api/trust", {"path": path, "trusted": True})
+    return api("/api/state")[1]
 
 
 def assert_gateway_graph(receipt: dict[str, Any], phase: str) -> None:
@@ -1295,16 +1300,20 @@ def half_open(
     return host_pid, backend_pid
 
 
+def require_safe_host(host: str) -> None:
+    """Accept what Studio itself accepts: user@host or an ssh-config alias."""
+    try:
+        validate_host(host)
+    except ValueError as error:
+        raise AssertionError(f"{error}: {host!r}") from None
+
+
 def main() -> None:
     global BASE
     assert_that(bool(HOST), "set SEEKNAL_STUDIO_V1_SSH_HOST to the SSH host", HOST)
     assert_that(PYTHON.is_file(), "managed runtime is missing", PYTHON)
     assert_that(shutil.which("agent-browser"), "agent-browser is missing")
-    assert_that(
-        re.fullmatch(r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.:-]+", HOST),
-        "SSH host format is unsafe",
-        HOST,
-    )
+    require_safe_host(HOST)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(8)
     remote_path = f"/tmp/seeknal-studio-v1-{time.strftime('%Y%m%d-%H%M%S')}-{token}"
@@ -1407,7 +1416,7 @@ def main() -> None:
                     "BROWSER": "/usr/bin/true",
                     "PYTHONUNBUFFERED": "1",
                     "SEEKNAL_STUDIO_AGENT_MODE": "external",
-                    "SEEKNAL_STUDIO_PROJECTS_FILE": str(registry),
+                    "SEEKNAL_STUDIO_PROJECTS_FILE": trust_beforehand(registry, local_project),
                 }
             )
             with LAUNCHER_LOG.open("w") as log:

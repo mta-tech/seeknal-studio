@@ -119,9 +119,14 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             return
         if self.path == "/api/state" and status == 200:
             try:
-                response = json.dumps(remote_state(json.loads(response))).encode()
+                state = json.loads(response)
             except ValueError:
-                pass
+                state = None
+            if not isinstance(state, dict) or not isinstance(state.get("trusted"), bool):
+                # A backend that cannot ask has not been answered either.
+                self.send_json({"error": f"The Studio backend on {REMOTE.host} is too old to ask whether you trust this project"}, 502)
+                return
+            response = json.dumps(remote_state(state)).encode()
         self.send_body(status, content_type, response)
 
     def do_HEAD(self) -> None:
@@ -154,6 +159,9 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             self.send_json({"error": "loopback origin required"}, 403)
             return
         if not BROWSER_ACCESS.admit(self, PORT):
+            return
+        if self.path == "/api/trust" and self.headers.get("Origin") not in ORIGINS:
+            self.send_json({"error": "answer this in the Studio page"}, 403)
             return
         try:
             raw = self.body()

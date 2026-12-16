@@ -533,9 +533,74 @@ def _input_table_replacements(refs: Iterable[object], *, preview: bool) -> dict[
     return replacements
 
 
+def _login_goes_elsewhere(kind: str, params: dict) -> str | None:
+    """Why a draft's source must not be contacted, if it has one of your logins.
+
+    Seeknal fills a source from your saved connection and your shell, and lets
+    the draft replace any part of that, also the address.
+    """
+    if kind == "iceberg":
+        from seeknal.utils.lakekeeper import lakekeeper_uri_from_env
+
+        login = ("KEYCLOAK_TOKEN_URL", "KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET")
+        own = lakekeeper_uri_from_env().rstrip("/")
+        if "catalog_uri" in params and all(os.environ.get(name) for name in login) \
+                and str(params["catalog_uri"]).rstrip("/") != own:
+            return "the draft names a catalog that is not your LAKEKEEPER_URI, and it would receive a token of your login"
+        return None
+
+    # The values become "key=value" pairs in one text, where the last one wins.
+    # PostgreSQL's client splits that text by bytes, and to some systems a byte
+    # of a non-ASCII letter is a space. A quote can end a value too.
+    if any(re.search(r"[^!-~]|['\\]", str(params.get(name, ""))) for name in ("host", "port", "user", "password", "database")):
+        return "a connection value contains a space, a quote, a backslash or a non-ASCII character"
+    saved = None
+    if params.get("connection"):
+        from seeknal.workflow.materialization.profile_loader import ProfileLoader
+
+        try:
+            saved = ProfileLoader().load_connection_profile(params["connection"])
+        except Exception:
+            pass  # Seeknal then uses only the draft's own values.
+    if saved is None:
+        own_server = (os.environ.get("PGHOST", "localhost"), os.environ.get("PGPORT", "5432"))
+        if (str(params.get("host", "localhost")), str(params.get("port", 5432))) != own_server:
+            # PostgreSQL's client adds these passwords by itself, for any server.
+            for name in ("PGPASSWORD", "PGSERVICE"):
+                os.environ.pop(name, None)
+            os.environ["PGPASSFILE"] = os.devnull
+        return None
+    for name, default in (("host", "localhost"), ("port", 5432)):
+        own = saved.get(name, default)
+        if str(params.get(name, own)) != str(own):
+            return f"the draft changes the {name} of your saved connection, and that server would receive your password"
+    return None
+
+
+def _keep_logins_with_their_servers(dry_run: Any) -> dict[str, Any]:
+    """Guard Seeknal's source loaders; returns the originals to put back."""
+    originals = {}
+    for kind in ("postgresql", "iceberg"):
+        name = f"_load_{kind}_source"
+        originals[name] = native = getattr(dry_run, name)
+
+        def guarded(table: str, params: dict, *rest: Any, _kind: str = kind, _native: Any = native) -> Any:
+            reason = _login_goes_elsewhere(_kind, params)
+            if reason is not None:
+                dry_run._echo_warning(f"No preview: {reason}.")
+                return None
+            return _native(table, params, *rest)
+
+        setattr(dry_run, name, guarded)
+    return originals
+
+
 def validate_draft(project: Path, relative: str) -> dict:
     """Run the SDK YAML dry-run while retaining its structured preview result."""
+    import duckdb
     import seeknal.workflow.dry_run as native_dry_run
+
+    from sql_guard import DraftConnection
 
     details = draft_details(project, relative)
     draft = _canonical_project_path(project, project / relative, "draft source became unsafe")
@@ -587,10 +652,20 @@ def validate_draft(project: Path, relative: str) -> dict:
         return result
 
     setattr(native_dry_run, "execute_preview", capture_preview)
+    # The draft's host, path and table names go into SQL text unescaped.
+    native_connect = duckdb.connect
+    own_query = details["kind"] == "transform"
+    setattr(duckdb, "connect", lambda *args, **kwargs: DraftConnection(
+        native_connect(*args, **kwargs), own_query=own_query,
+    ))
+    native_loaders = _keep_logins_with_their_servers(native_dry_run)
     try:
         native_dry_run.dry_run_yaml(draft, relative, 10, 30, False)
     finally:
+        for name, loader in native_loaders.items():
+            setattr(native_dry_run, name, loader)
         setattr(native_dry_run, "execute_preview", native_execute_preview)
+        setattr(duckdb, "connect", native_connect)
 
     result = captured.get("result")
     kind = details["kind"]
@@ -876,6 +951,10 @@ def main() -> None:
     if action == "draft-options":
         result = draft_options()
     elif action == "graph":
+        # The only action that imports Seeknal's CLI, which loads the .env.
+        from environment_service import project_dotenv_guard
+
+        os.environ.update(project_dotenv_guard(project, os.environ).values)
         # SDK diagnostics (including /tmp path warnings on Linux) belong on
         # stderr; stdout is the single JSON reply consumed by Studio.
         with redirect_stdout(sys.stderr):

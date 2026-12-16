@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -50,18 +51,50 @@ class CredentialNameTests(unittest.TestCase):
         "SERVICE_SECRET": "s", "WAREHOUSE_PASSWORD": "w", "VENDOR_ACCESS_KEY": "v",
         "ATLAS_API_URL": "https://atlas.example.test", "ATLAS_API_TOKEN": "atlas-session",
         "AWS_ACCESS_KEY_ID": "AKIA", "AWS_SECRET_ACCESS_KEY": "aws-secret", "LAKEKEEPER_TOKEN": "catalog",
-        "PG_PASSWORD": "profile-password",
+        "PG_PASSWORD": "profile-password", "STORE_SECRET_KEY": "profile-store", "PG_PASS": "profile-pass",
+        "VENDOR_SECRET_KEY": "v", "SIGNING_PRIVATE_KEY": "v", "VENDOR_KEY": "v", "SMTP_PASS": "v",
+        "SMTP_PASSWD": "v", "SSH_PASSPHRASE": "v", "API_KEY": "v", "TOKEN": "v", "PASSWORD": "v",
+        # Interpolated by the profile below, but not to connect to data.
+        "XAI_API_KEY": "v", "XAI_KEY": "v", "VENDOR_APIKEY": "v", "VENDOR_API_TOKEN": "v", "HF_TOKEN": "v",
+        "MISTRAL_TOKEN": "v", "SEEKNAL_REPORT_API_KEY": "v", "SEEKNAL_PUBLISH_TOKEN": "v",
+        # Plural, numbered and joined forms.
+        "VENDOR_API_KEYS": "v", "VENDOR_API_KEY_2": "v", "VENDOR_APITOKEN": "v", "VENDOR_SECRETKEY": "v",
+        "SEEKNAL_API_TOKENS": "v", "VENDOR_PAT": "v", "VENDOR_CREDENTIALS": "v", "VENDOR_PWD": "v",
+        "AWS_BEARER_TOKEN_BEDROCK": "v", "VENDOR_API_SECRET": "v", "VENDOR_API_SECRET_KEY": "v",
+        "VENDOR_API_KEY_PROD": "v", "VENDOR_API_ACCESS_TOKEN": "v", "VENDOR_API_KEY_SECRET": "v", "VENDOR_CLIENTSECRET": "v",
+        "KEYCLOAK_CLIENT_SECRET": "v",
+        # Connection secrets in the other forms Seeknal accepts.
+        "BARE_PASSWORD": "profile-bare", "PG_PASSWORD_2": "profile-second", "SOURCE_DSN_SECRET": "registry-dsn",
+        "PGPASSWORD": "driver", "MYSQL_PWD": "driver", "API_DB_PASSWORD": "profile-api-db",
+        # Not credentials, although the names contain one.
+        "KEYSPACE": "events", "TOKENIZER": "simple", "COMPASS": "north", "API_ACCESS_LOG": "on",
     }
-    STRIPPED = {"ACME_API_KEY", "MY_GATEWAY_TOKEN", "BILLING_APIKEY", "SERVICE_SECRET", "WAREHOUSE_PASSWORD", "VENDOR_ACCESS_KEY"}
+    PROFILE = """\
+connections:
+  warehouse: {password: "${PG_PASSWORD}", fallback: "${PG_PASS:none}", secret_key: "${ STORE_SECRET_KEY }"}
+  other: {password: "$BARE_PASSWORD", fallback: "${PG_PASSWORD_2}", extra: "${API_DB_PASSWORD}"}
+assistant:
+  keys: ["${XAI_API_KEY}", "${XAI_KEY}", "${VENDOR_APIKEY}", "${VENDOR_API_TOKEN}", "${HF_TOKEN}", "${MISTRAL_TOKEN}",
+         "$VENDOR_API_KEYS", "${VENDOR_API_SECRET}", "${VENDOR_API_SECRET_KEY}", "${AWS_BEARER_TOKEN_BEDROCK}",
+         "${VENDOR_API_KEY_PROD}", "${VENDOR_API_ACCESS_TOKEN}", "${VENDOR_API_KEY_SECRET}",
+         "${KEYCLOAK_CLIENT_SECRET}"]
+publish:
+  default: {api_key: "${SEEKNAL_REPORT_API_KEY}", token: "${SEEKNAL_PUBLISH_TOKEN}"}
+"""
     # Seeknal reads these itself: Atlas governance, S3, the Iceberg catalog,
-    # and a password the project's profile interpolates as ${PG_PASSWORD}.
+    # and the connection secrets the project's profile interpolates.
     KEPT = {"LANG", "SEEKNAL_PROJECT", "ATLAS_API_URL", "ATLAS_API_TOKEN", "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY", "LAKEKEEPER_TOKEN", "PG_PASSWORD"}
+            "AWS_SECRET_ACCESS_KEY", "LAKEKEEPER_TOKEN", "PG_PASSWORD", "PG_PASS", "STORE_SECRET_KEY",
+            "BARE_PASSWORD", "PG_PASSWORD_2", "API_DB_PASSWORD", "SOURCE_DSN_SECRET", "PGPASSWORD", "MYSQL_PWD",
+            "KEYSPACE", "TOKENIZER", "COMPASS", "API_ACCESS_LOG"}
+    STRIPPED = set(ENVIRONMENT) - KEPT - {"PATH"}
 
     def project(self, directory: str) -> Path:
         project = Path(directory) / "project"
         shutil.copytree(PILOT, project)
-        (project / "profiles.yml").write_text("connections:\n  warehouse:\n    password: ${PG_PASSWORD}\n")
+        (project / "profiles.yml").write_text(self.PROFILE)
+        # Seeknal reads the registry here as well as in the project root.
+        (project / "seeknal" / "seeknal_agent.yml").write_text("sources:\n  wh:\n    dsn_env: SOURCE_DSN_SECRET\n")
         return project
 
     def test_service_child_environment_strips_credential_names(self) -> None:
@@ -82,10 +115,88 @@ class CredentialNameTests(unittest.TestCase):
                     os.environ.pop(name, None)
                 _load_project_environment(project)
                 self.assertFalse(self.STRIPPED & set(os.environ))
-                self.assertTrue(self.KEPT <= set(os.environ), sorted(self.KEPT - set(os.environ)))
+                expected = {name for name in self.KEPT if not name.startswith("ATLAS_")}
+                self.assertEqual(set(), expected - set(os.environ))
                 for name in names:
                     os.environ.pop(name, None)
 
+    def test_worker_strips_inherited_credentials_without_a_project_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = self.project(directory)
+            (project / ".env").unlink(missing_ok=True)
+            inherited = {name: value for name, value in self.ENVIRONMENT.items() if name != "PATH"}
+            with patch.dict(os.environ, inherited, clear=False):
+                _load_project_environment(project)
+                self.assertEqual(set(), self.STRIPPED & set(os.environ))
+                self.assertEqual(set(), self.KEPT - set(os.environ))
+
+    def test_seeknal_does_not_load_the_dotenv_again_behind_the_filter(self) -> None:
+        # Seeknal's CLI module loads .env from the working directory or a
+        # parent when it is imported, so this needs a real worker process.
+        script = """
+import json, os, sys
+import repl_worker
+worker = repl_worker.Worker()
+worker.initialize({"project_path": os.getcwd()})
+worker.query("SELECT 1 AS n")
+assert "seeknal.cli.main" in sys.modules
+print("NAMES " + json.dumps(sorted(os.environ)))
+"""
+        values = {name: value for name, value in self.ENVIRONMENT.items() if name != "PATH" and not name.startswith("ATLAS_")}
+        for location in ("project", "parent"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory:
+                project = self.project(directory)
+                target = project if location == "project" else project.parent
+                (target / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+                environment = {"PATH": "/usr/bin:/bin", "HOME": directory, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+                result = subprocess.run(
+                    [str(PYTHON), "-c", script], cwd=project, env=environment,
+                    capture_output=True, text=True, timeout=90,
+                )
+                self.assertEqual(0, result.returncode, result.stderr[-2000:])
+                line = next(line for line in result.stdout.splitlines() if line.startswith("NAMES "))
+                names = set(json.loads(line.removeprefix("NAMES ")))
+                self.assertEqual(set(), self.STRIPPED & names)
+                if location == "project":
+                    self.assertEqual(set(), (self.KEPT & set(values)) - names)
+                else:
+                    self.assertEqual(set(), set(values) & names, "a parent folder's .env was read")
+
+    def test_profile_connections_still_receive_their_password(self) -> None:
+        # Seeknal skips a connection it cannot interpolate without an error,
+        # so check what reaches the connection string, not only the names.
+        script = """
+import os
+import seeknal.connections.postgresql as postgresql
+import repl_worker
+def record(config):
+    print("PASSWORD " + config.password)
+    raise RuntimeError("recorded; no connection is opened")
+postgresql.build_attach_string = record
+repl_worker.Worker().initialize({"project_path": os.getcwd()})
+"""
+        for label, reference, linked in (
+            ("braces", "${PG_PASSWORD}", False), ("bare", "$PG_PASSWORD", False), ("symlinked profile", "${PG_PASSWORD}", True),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                project = self.project(directory)
+                (project / "seeknal" / "seeknal_agent.yml").unlink()
+                profile = project / "profiles.yml"
+                profile.unlink()
+                target = project.parent / "shared-profile.yml" if linked else profile
+                target.write_text(
+                    "connections:\n  wh: {type: postgresql, host: 127.0.0.1, user: u, database: d, "
+                    f'password: "{reference}"}}\n'
+                )
+                if linked:
+                    profile.symlink_to(target)
+                (project / ".env").write_text("PG_PASSWORD=synthetic-password\n")
+                result = subprocess.run(
+                    [str(PYTHON), "-c", script], cwd=project, capture_output=True, text=True, timeout=90,
+                    env={"PATH": "/usr/bin:/bin", "HOME": directory, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"},
+                )
+                self.assertEqual(0, result.returncode, result.stderr[-2000:])
+                self.assertIn("PASSWORD synthetic-password", result.stdout)
 
 class ReplServiceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -342,10 +453,8 @@ class ReplServiceTests(unittest.TestCase):
                     os.environ["WAREHOUSE_DSN"],
                     "postgresql://reader:secret@db/warehouse",
                 )
-                self.assertEqual(
-                    os.environ["ATLAS_API_URL"],
-                    "https://atlas.project.example.test",
-                )
+                # Only the user chooses where their Atlas login is sent.
+                self.assertNotIn("ATLAS_API_URL", os.environ)
                 self.assertNotIn("OPENAI_API_KEY", os.environ)
                 self.assertNotIn("SEEKNAL_ASK_MODEL", os.environ)
                 for name in (

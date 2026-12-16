@@ -1,13 +1,18 @@
-"""Studio's version is stated consistently: 1.0.0."""
+"""Studio's version is stated consistently: 1.0.1."""
 
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.0"
+sys.path.insert(0, str(ROOT))
+
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION  # noqa: E402
+
+VERSION = "1.0.1"
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -54,9 +59,38 @@ class PublicTreeTests(unittest.TestCase):
         offenders = [name.decode() for name in names if name and link.search((ROOT / name.decode()).read_text())]
         self.assertEqual([], offenders)
 
+    def test_docs_do_not_cite_receipts_that_are_not_in_the_repository(self):
+        # Naming the output directory is fine; citing a file in it is not.
+        # docs/plans is a record of past work and stays as written.
+        cited = re.compile(r"evidence/[\w./-]*\.(?:json|md|log|png|txt)\b")
+        offenders = [
+            f"{path.relative_to(ROOT)}: {match}"
+            for path in (*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"))
+            if (ROOT / "docs" / "plans") not in path.parents
+            for match in cited.findall(path.read_text())
+        ]
+        self.assertEqual([], offenders)
+
     def test_only_one_set_of_release_notes_for_the_version(self):
         notes = sorted(path.name for path in (ROOT / "docs" / "releases").glob(f"*{VERSION}*"))
         self.assertEqual([f"v{VERSION}.md"], notes)
+
+    def test_the_seeknal_version_is_set_in_one_place(self):
+        version = re.escape(SUPPORTED_SEEKNAL_VERSION)
+        copies = [
+            path.name for path in ROOT.glob("*.py")
+            if path.name != "runtime_resolver.py" and re.search(version, path.read_text())
+        ]
+        self.assertEqual([], copies)
+        # These cannot import it.
+        for name, pattern in (
+            ("requirements-runtime.txt", r"^seeknal==([\d.]+)"),
+            ("requirements-runtime.lock.txt", r"^seeknal==([\d.]+)"),
+            ("index.html", r"pinned Seeknal ([\d.]+) runtime"),
+        ):
+            with self.subTest(name):
+                found = re.findall(pattern, (ROOT / name).read_text(), re.MULTILINE)
+                self.assertEqual([SUPPORTED_SEEKNAL_VERSION], found)
 
     def test_lock_header_is_neutral(self):
         header = (ROOT / "requirements-runtime.lock.txt").read_text().splitlines()[:2]

@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,24 @@ def default_config_path() -> Path:
     if override:
         return Path(override).expanduser()
     return studio_support_dir() / "projects.json"
+
+
+class ProjectNotTrustedError(RuntimeError):
+    """The user has not said yet that they trust the open project."""
+
+
+def folder_identity(folder: Path) -> Optional[dict]:
+    """What tells this folder from another one that later takes its place.
+
+    Some Linux file systems reuse the number of a deleted folder at once, and
+    Python shows no creation time there, so such a replacement can be missed."""
+    try:
+        info = os.stat(folder, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return {"number": info.st_ino, "created": getattr(info, "st_birthtime", None)}
 
 
 def validate_project(value: object) -> Path:
@@ -71,6 +90,7 @@ class ProjectService:
         remote: RemoteTarget | None = None,
         notice: str | None = None,
         remote_probe: Callable[[RemoteTarget], RemoteTarget] = probe_remote,
+        own_demo: bool = False,
     ) -> None:
         if (current is None) == (remote is None):
             raise ValueError("exactly one of a local project or a remote workspace is current")
@@ -90,6 +110,74 @@ class ProjectService:
         self._switch_lock = threading.Lock()
         self._switch_pending = False
         self._closed = False
+        # The folder as it was when Studio opened it, and whether the user trusts it.
+        self._opened_folder = folder_identity(self.current) if self.current is not None else None
+        self.own_demo = own_demo
+        self.answered = own_demo or self._stored_trust()
+
+    def _stored_trust(self) -> bool:
+        if self._opened_folder is None:
+            return False
+        entries = self._load().get("trusted")
+        return isinstance(entries, list) and {"path": str(self.current), **self._opened_folder} in entries
+
+    def _store_trust(self, path: str, trusted: bool) -> None:
+        folder = self._opened_folder or {}
+
+        def about_this_folder(entry: object) -> bool:
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("path") == path:
+                return True
+            # Trust is taken back also under a name the folder had before, or
+            # one written with other capitals.
+            return not trusted and bool(folder) and {name: entry.get(name) for name in folder} == folder
+
+        with self._locked_config():
+            settings = self._load_for_write()
+            entries = settings.get("trusted", [])
+            if not isinstance(entries, list):
+                raise RuntimeError("private Studio list of trusted projects must be a list")
+            entries = [entry for entry in entries if not about_this_folder(entry)]
+            if trusted:
+                entries.append({"path": path, **folder})
+            settings["trusted"] = entries
+            self._atomic_json(self.config_path, settings, mode=0o600)
+
+    @property
+    def replaced(self) -> bool:
+        return self.current is None or self._opened_folder is None or folder_identity(self.current) != self._opened_folder
+
+    @property
+    def trusted(self) -> bool:
+        """Checked anew on every use: another folder may have taken the project's place."""
+        return self.answered and not self.replaced
+
+    def require_trust(self) -> None:
+        if self.trusted:
+            return
+        if self.replaced:
+            raise ProjectNotTrustedError(
+                "The project folder was moved or replaced while it was open, or a copy tool changed its dates. "
+                "Close Studio and open the project again."
+            )
+        raise ProjectNotTrustedError("Studio does not use this project until you say that you trust it.")
+
+    def answer_trust(self, path: object, trusted: object) -> dict:
+        """Store the user's answer for the open project, which the page names by its path."""
+        if self.current is None or path != str(self.current):
+            raise ValueError("this answer is for another project; reload the page")
+        if not isinstance(trusted, bool):
+            raise ValueError("the answer must be true or false")
+        if trusted and self.replaced:
+            self.require_trust()
+        try:
+            self._store_trust(path, trusted)
+        except OSError as error:
+            raise RuntimeError(f"cannot write Studio's settings: {error.strerror or type(error).__name__}") from error
+        # Taking trust back applies from the next time the project is opened.
+        self.answered = self.answered or trusted
+        return {"trusted": trusted}
 
     @property
     def managed(self) -> bool:

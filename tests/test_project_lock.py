@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from project_lock import NO_RECORD, ProjectBusyError, ProjectLock, describe, sanitize
+from trusted_server import trust_own_project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -239,6 +240,7 @@ def load_server(project: Path):
         module = importlib.util.module_from_spec(spec)
         assert spec.loader
         spec.loader.exec_module(module)
+        trust_own_project(module)
     return module
 
 

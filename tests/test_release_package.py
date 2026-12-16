@@ -307,8 +307,8 @@ class ReleasePackageTests(unittest.TestCase):
 
         self.assertEqual(INFO_PLIST_KEYS, set(plist))
         self.assertNotIn("NSHumanReadableCopyright", plist)
-        self.assertEqual("1.0.0", plist["CFBundleShortVersionString"])
-        self.assertEqual("1.0.0", plist["CFBundleVersion"])
+        self.assertEqual("1.0.1", plist["CFBundleShortVersionString"])
+        self.assertEqual("1.0.1", plist["CFBundleVersion"])
         self.assertEqual("15.0", plist["LSMinimumSystemVersion"])
         self.assertEqual("tech.mta.seeknal.studio", plist["CFBundleIdentifier"])
         self.assertEqual("Seeknal Studio", plist["CFBundleExecutable"])
