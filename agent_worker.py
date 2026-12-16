@@ -363,6 +363,9 @@ def write_draft(file_name: str, content: str) -> str:
     never overwritten: write to a new draft name instead."""
     from seeknal.ask.agents.tools._context import get_tool_context
 
+    if isinstance(file_name, str):
+        # draft_node reports the path from the project folder; take that too.
+        file_name = file_name.removeprefix("./").removeprefix(".seeknal/drafts/")
     if not isinstance(file_name, str) or not _DRAFT_NAME.fullmatch(Path(file_name).name):
         return "Invalid draft filename; use draft_<type>_<name>.yml|.yaml|.py"
     if Path(file_name).name != file_name or not isinstance(content, str):

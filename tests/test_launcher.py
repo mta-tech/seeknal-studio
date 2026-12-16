@@ -500,6 +500,118 @@ class RemoteStartTests(unittest.TestCase):
                          ['server' if command[-1].endswith('server.py') else 'window' for command in commands])
 
 
+class LostConnectionTests(unittest.TestCase):
+    """The window holds text that is not saved, so it has to outlive the connection."""
+
+    def launch(self, starts, *, quit_when, broken_gateways=()):
+        """Run main(): the user opens a remote project, whose connection is lost at once.
+
+        ``starts`` is what each SSH start does (None or an error); the user closes
+        the window once ``quit_when(started)`` holds. A pause takes its full time.
+        """
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        webframe = home / 'webframe'
+        webframe.write_text('')
+        started, stopped, notices, windows = [], [], [], []
+        now = [1000.0]
+
+        def popen(command, **kwargs):
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            process.kind = 'window' if command[0] == str(webframe.resolve()) else Path(command[-1]).name
+            started.append(process.kind)
+            (windows if process.kind == 'window' else notices).append(
+                process if process.kind == 'window' else kwargs['env'].get('SEEKNAL_STUDIO_NOTICE'))
+            maybe_quit()
+            return process
+
+        def maybe_quit():
+            if quit_when(started):
+                windows[-1].poll.return_value = 0
+
+        def start():
+            started.append('ssh')
+            maybe_quit()
+            error = starts.pop(0) if starts else None
+            if error:
+                raise error
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        def ready(*_args, **_options):
+            if started.count('remote_gateway.py') in broken_gateways and started[-1] == 'remote_gateway.py':
+                raise RuntimeError('the service did not become ready')
+
+        target = launch.RemoteTarget('example.invalid', '/srv/project')
+        session = unittest.mock.Mock(target=target)
+        session.start.side_effect = start
+        session.alive.return_value = False
+        session.gateway_environment.return_value = {}
+        switches = [target]
+        environment = {key: value for key, value in os.environ.items() if not key.startswith(('ATLAS_', 'SEEKNAL_STUDIO_'))}
+        environment.update(HOME=str(home))
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(sys, 'argv', ['launch.py', '--project', str(launch.ROOT / 'demo'), '--port', '0',
+                                           '--webframe', str(webframe)]), \
+                patch.object(launch, 'resolve_runtime', return_value=unittest.mock.Mock(python=Path(sys.executable))), \
+                patch.object(launch.subprocess, 'Popen', side_effect=popen), \
+                patch.object(launch, 'RemoteSession', return_value=session), \
+                patch.object(launch, 'clock', side_effect=lambda: now[0]), \
+                patch.object(launch, 'awake', side_effect=lambda: now[0]), \
+                patch.object(launch, 'wait_ready', side_effect=ready), \
+                patch.object(launch, 'read_switch', side_effect=lambda *_: switches.pop() if switches else None), \
+                patch.object(launch, 'stop', side_effect=lambda process: process and stopped.append(process.kind)), \
+                patch.object(launch.signal, 'signal'), \
+                patch.object(launch.time, 'sleep', side_effect=sleep), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(0, launch.main())
+        return started, stopped, notices, now[0] - 1000.0
+
+    OPENED = ['window', 'server.py', 'window', 'ssh', 'remote_gateway.py']  # The switch itself opens a new window.
+
+    def test_a_lost_connection_keeps_the_window(self):
+        started, stopped, notices, _ = self.launch([], quit_when=lambda started: started.count('server.py') == 2)
+        # One reconnect, and the local project when the connection is lost again.
+        self.assertEqual([*self.OPENED, 'ssh', 'remote_gateway.py', 'server.py'], started)
+        self.assertEqual('window', stopped[0])
+        self.assertNotIn('window', stopped[1:-2])
+        self.assertIn('example.invalid', notices[-1])
+
+    def test_it_keeps_trying_for_a_minute_until_the_network_is_back(self):
+        offline = OSError('network is unreachable')
+        started, _, notices, _ = self.launch([None, offline, offline, offline],
+                                             quit_when=lambda started: started.count('remote_gateway.py') == 2)
+        expected = [*self.OPENED, 'ssh', 'ssh', 'ssh', 'ssh', 'remote_gateway.py']
+        self.assertEqual(expected, started[:len(expected)])
+        self.assertEqual([None, None, None], notices[:3])
+
+    def test_a_service_that_does_not_start_in_that_minute_is_tried_again_too(self):
+        started, _, notices, _ = self.launch([], broken_gateways={2}, quit_when=lambda started: started.count('remote_gateway.py') == 3)
+        expected = [*self.OPENED, *['ssh', 'remote_gateway.py'] * 2]
+        self.assertEqual(expected, started[:len(expected)])
+        self.assertEqual([None] * 4, notices[:4])
+
+    def test_it_opens_the_local_project_when_the_minute_is_over(self):
+        started, _, notices, seconds = self.launch([None] + [OSError('network is unreachable')] * 100,
+                                                   quit_when=lambda started: started.count('server.py') == 2)
+        self.assertEqual([*self.OPENED, 'server.py'], [kind for index, kind in enumerate(started) if kind != 'ssh' or index == 3])
+        self.assertTrue(launch.RECONNECT_TRY_SECONDS <= seconds <= launch.RECONNECT_TRY_SECONDS + 10, seconds)
+        self.assertIn('network is unreachable', notices[-1])
+
+    def test_closing_the_window_ends_the_tries(self):
+        started, _, _, _ = self.launch([None] + [OSError('network is unreachable')] * 100,
+                                       quit_when=lambda started: started.count('ssh') == 3)
+        self.assertEqual([*self.OPENED, 'ssh', 'ssh'], started)
+
+    def test_a_project_that_cannot_be_opened_is_not_tried_for_a_minute(self):
+        started, _, notices, _ = self.launch([RuntimeError('wrong password')], quit_when=lambda started: started.count('server.py') == 2)
+        self.assertEqual(['window', 'server.py', 'window', 'ssh', 'server.py'], started)
+        self.assertIn('wrong password', notices[-1])
+
+
 class CancellableReadinessTests(unittest.TestCase):
     def test_a_blocked_probe_does_not_delay_noticing_a_closed_window(self):
         # A listener that never accepts: each probe would block for its full timeout.

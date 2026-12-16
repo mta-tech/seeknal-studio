@@ -305,7 +305,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_before_the_answer_every_route_is_refused_and_nothing_happens(self):
         before = contents(self.project)
-        allowed = {"GET": {"/api/state", "/api/activity", "/api/projects", "/api/workspaces"},
+        allowed = {"GET": {"/api/instance", "/api/state", "/api/activity", "/api/projects", "/api/workspaces"},
                    "POST": {"/api/trust", "/api/projects/browse", "/api/projects/open", "/api/workspaces",
                             "/api/workspaces/remove", "/api/workspaces/open"}}
         for method in ("GET", "POST"):
@@ -319,7 +319,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         status, state = self.request("/api/state")
         self.assertEqual((200, False, str(self.project)), (status, state["trusted"], state["project_path"]))
         self.assertNotIn("files", state)
-        for route in ("/api/activity", "/api/projects", "/api/workspaces"):
+        for route in ("/api/instance", "/api/activity", "/api/projects", "/api/workspaces"):
             self.assertEqual(200, self.request(route)[0])
         time.sleep(2)
         self.assertEqual([], self.children())
@@ -543,7 +543,12 @@ class PageTests(unittest.TestCase):
     def test_the_page_asks_before_it_requests_anything_else(self):
         body = self.app.split("async function initialize() {", 1)[1].split("\nfunction ", 1)[0]
         asked = body.index("if (project.trusted !== true) { showTrustQuestion(project); return; }")
-        self.assertEqual(["/api/state"], re.findall(r'api\("([^"]+)"', body[:asked]))
+        self.assertEqual([], re.findall(r'\bapi\(', body[:asked]))
+        self.assertEqual(1, body[:asked].count("await "))
+        self.assertIn("await readProject();", body[:asked])
+        read = self.app.split("async function readProject() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(["/api/state"], re.findall(r'\bapi\("([^"]+)"', read))
+        self.assertEqual(1, read.count("await "))
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_the_button_works_only_after_a_second_in_front_of_the_user(self):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import json
 import os
@@ -30,7 +31,7 @@ from urllib.request import Request, urlopen
 import agent_runtime
 from agent_runtime import AgentContext, MAX_AGENT_REQUEST_BYTES, validate_agent_context
 from app_paths import inside_app_bundle, studio_support_dir
-from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
+from local_access import ANY_PLACE, OTHER_PLACE, PLACE_HEADER, SECRET_ENV, BrowserAccess, NoStoreMixin, http_server, shown_place
 from project_lock import ProjectBusyError, ProjectLock
 from project_service import ProjectNotTrustedError, ProjectService
 from environment_service import (
@@ -81,7 +82,7 @@ STATIC = {"index.html", "styles.css", "app.js"}
 # All that answers before the user says that they trust the project. Nothing
 # here reads, runs or connects to anything from it; a new route is refused.
 BEFORE_TRUST = {
-    "GET": {"/api/state", "/api/activity", "/api/projects", "/api/workspaces"},
+    "GET": {"/api/instance", "/api/state", "/api/activity", "/api/projects", "/api/workspaces"},
     "POST": {
         "/api/trust", "/api/projects/browse", "/api/projects/open",
         "/api/workspaces", "/api/workspaces/remove", "/api/workspaces/open",
@@ -279,6 +280,9 @@ def prepare_editor_snapshot(relative: object, content: object, original_content:
     if not managed and not active:
         raise ValueError("path is not an editable Seeknal pipeline file")
     current_content = source.read_text(encoding="utf-8")
+    if current_content == content:
+        # It was written before, but the answer did not reach the page.
+        original_content = content
     if current_content != original_content:
         raise EditorConflictError("File changed on disk; reload it before preparing these edits")
     if active and content == original_content:
@@ -617,8 +621,42 @@ def bridge(action: str, *arguments: str) -> dict:
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"Seeknal bridge timed out during {action}") from error
     if result.returncode:
-        raise RuntimeError((result.stderr or result.stdout).strip()[-4000:])
+        output = result.stderr or result.stdout
+        # The page gets the message; the service log keeps all of it.
+        log_bridge_error(action, output)
+        raise RuntimeError(bridge_error(output))
     return json.loads(result.stdout)
+
+
+LOGGED_BRIDGE_ERRORS: deque[str] = deque(maxlen=200)
+
+
+def log_bridge_error(action: str, output: str) -> None:
+    """Once for each error: the page asks again and again about a broken draft."""
+    text = f"Seeknal bridge failed during {action}:\n{redact_job_log(output, project_secret_values())[-20_000:]}"
+    if text not in LOGGED_BRIDGE_ERRORS:
+        LOGGED_BRIDGE_ERRORS.append(text)
+        print(text, file=sys.stderr, flush=True)
+
+
+def bridge_error(output: str) -> str:
+    """What went wrong, without the Python traceback around it."""
+    last = re.split(
+        r"\n(?:During handling of the above exception, another exception occurred"
+        r"|The above exception was the direct cause of the following exception):\n\n", output)[-1]
+    _, traceback, last = last.partition("Traceback (most recent call last):\n")
+    lines = last.splitlines()
+    # The frames are indented; the exception is the first line that is not.
+    start = next((index for index, line in enumerate(lines) if line and not line[0].isspace()), None)
+    if not traceback or start is None:
+        return output.strip()[-4000:]
+    message = "\n".join(lines[start:]).strip()
+    if re.match(r"(?:SyntaxError|IndentationError|TabError)\b", message):
+        # Only the last frame says where the mistake is.
+        places = re.findall(r'^  File "(.+)", line (\d+)$', "\n".join(lines[:start]), re.MULTILINE)
+        if places:
+            message += f" ({Path(places[-1][0]).name}, line {places[-1][1]})"
+    return re.sub(r"\A(?:[\w.]+\.)?(?:ValueError|RuntimeError): (?=\S)", "", message)[-4000:]
 
 
 def draft_options() -> dict:
@@ -2348,6 +2386,14 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             return True
         return False
 
+    def refused_for_another_project(self, path: str) -> bool:
+        """A page that was left open must not work on the project that came after its own."""
+        place = shown_place(self.headers.get(PLACE_HEADER))
+        if place in {None, ("", str(PROJECT))} or (self.command == "GET" and path in ANY_PLACE):
+            return False
+        self.send_json({"error": OTHER_PLACE, "error_code": "other_project"}, 409)
+        return True
+
     def send_json(self, payload: object, status: int = 200) -> None:
         body = json.dumps(payload).encode()
         self.send_response(status)
@@ -2385,11 +2431,12 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
         if not BROWSER_ACCESS.admit(self, PORT, bootstrap=True):
             return
         parsed = urlparse(self.path)
-        if self.refused_before_trust(parsed.path):
+        if self.refused_before_trust(parsed.path) or self.refused_for_another_project(parsed.path):
             return
         try:
             if parsed.path == "/api/state" and not PROJECTS.trusted:
                 self.send_json({
+                    "instance": PROJECTS.instance,
                     "project": PROJECT.name, "project_path": str(PROJECT), "trusted": False,
                     "replaced": PROJECTS.replaced, "account": getpass.getuser(),
                     "runtime_id": RUNTIME_ID, "seeknal_version": seeknal_version(), "notice": NOTICE,
@@ -2397,6 +2444,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             elif parsed.path == "/api/state":
                 agent = AGENT.status()
                 self.send_json({
+                    "instance": PROJECTS.instance,
                     "project": PROJECT.name, "project_path": str(PROJECT), "trusted": True,
                     "own_demo": PROJECTS.own_demo,
                     "runtime_id": RUNTIME_ID, "seeknal_version": seeknal_version(),
@@ -2407,6 +2455,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                         "mode": agent.get("mode"),
                     },
                 })
+            elif parsed.path == "/api/instance":
+                self.send_json({"instance": PROJECTS.instance})
             elif parsed.path == "/api/activity":
                 self.send_json({"active": active_work()})
             elif parsed.path == "/api/file":
@@ -2528,7 +2578,7 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             # Only Studio's own page answers. Over SSH its gateway checks this.
             self.send_json({"error": "answer this in the Studio page"}, 403)
             return
-        if self.refused_before_trust(self.path):
+        if self.refused_before_trust(self.path) or self.refused_for_another_project(self.path):
             return
         try:
             data = self.payload()
@@ -2555,7 +2605,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
                 try:
                     # Someone else (another Studio, a terminal, git) may have
                     # changed the file since it was opened: never overwrite that.
-                    if file_hash(target) != base_hash:
+                    # The same text is there when a save arrived but its answer was lost.
+                    if file_hash(target) not in {base_hash, hashlib.sha256(content.encode("utf-8")).hexdigest()}:
                         raise EditorConflictError(
                             "File changed on disk since you opened it, so your edits were not saved. "
                             "They are still in the editor: copy them, close and reopen the file, then reapply them."

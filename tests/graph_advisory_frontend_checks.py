@@ -42,7 +42,7 @@ class GraphAdvisoryFrontendChecks(unittest.TestCase):
           assert.equal(graphStatusText(incomplete, { query: 'customer', matches: 1, visible: 2 }), '1 match · 2 in context · graph incomplete · 1 definition skipped');
           assert.equal(graphStatusText(incomplete, { query: 'missing', matches: 0, visible: 0 }), 'no matches · reset search · graph incomplete · 1 definition skipped');
           assert.equal(graphEmptyText(incomplete), 'The graph is incomplete because 1 pipeline definition was skipped.');
-          assert.equal(graphEmptyText(complete), 'No pipeline nodes found in this project.');
+          assert.equal(graphEmptyText(complete), 'This project has no pipeline nodes yet. A new node starts as a draft. Apply the draft to add it here.');
           assert.equal(graphEmptyText(incomplete, 'missing'), 'No pipeline nodes match “missing”. Reset search to restore the graph.');
           const unexplained = normalizeGraph({ nodes: [], edges: [], advisory: { complete: false, issues: [] } });
           assert.equal(graphStatusText(unexplained), 'graph incomplete');
@@ -64,7 +64,7 @@ class GraphAdvisoryFrontendChecks(unittest.TestCase):
         self.assertIn('status.title = incomplete ?', self.app)
         self.assertNotIn('status.innerHTML = graphStatusText(', self.app)
         self.assertIn('renderGraphStatus({ query, matches: matchCount, visible: visibleNodes.length })', self.app)
-        self.assertIn('empty.textContent = graphEmptyText(state.graph, state.graphQuery)', self.app)
+        self.assertIn('message.textContent = graphEmptyText(state.graph, state.graphQuery)', self.app)
         self.assertIn('renderGraphStatus();', self.app)
 
 

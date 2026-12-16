@@ -15,10 +15,10 @@ from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 import signal
 import threading
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from agent_runtime import MAX_AGENT_REQUEST_BYTES
-from local_access import SECRET_ENV, BrowserAccess, NoStoreMixin, http_server
+from local_access import ANY_PLACE, OTHER_PLACE, PLACE_HEADER, SECRET_ENV, BrowserAccess, NoStoreMixin, http_server, shown_place
 from project_service import ProjectService
 from remote_workspace import TOKEN_HEADER, RemoteTarget, unix_request
 
@@ -41,8 +41,10 @@ WORK_ACCEPTANCE_LOCK = threading.RLock()
 
 
 def upstream(method: str, path: str, body: bytes | None = None, content_type: str | None = None,
-             timeout: float = 120) -> tuple[int, str, bytes]:
+             timeout: float = 120, place: str | None = None) -> tuple[int, str, bytes]:
     headers = {"Host": UPSTREAM_HOST, TOKEN_HEADER: TOKEN, "Accept": "application/json"}
+    if place is not None:
+        headers[PLACE_HEADER] = place
     if content_type:
         headers["Content-Type"] = content_type
     return unix_request(UPSTREAM_SOCKET, method, path, headers, body, timeout)
@@ -77,7 +79,7 @@ def remote_state(payload: dict) -> dict:
             "host": REMOTE.host, "path": REMOTE.path, "ssh_port": REMOTE.ssh_port,
             "location": REMOTE.location, "workspace_id": REMOTE.workspace_id,
         },
-        notice=NOTICE,
+        notice=NOTICE, instance=PROJECTS.instance,
     )
     return payload
 
@@ -109,10 +111,21 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             raise ValueError("request too large")
         return self.rfile.read(length)
 
+    def refused_for_another_project(self, path: str) -> bool:
+        """The same rule as in server.py, for the host; the backend checks the path."""
+        place = shown_place(self.headers.get(PLACE_HEADER))
+        if place is None or place[0] == REMOTE.location or (self.command == "GET" and path in ANY_PLACE):
+            return False
+        self.send_json({"error": OTHER_PLACE, "error_code": "other_project"}, 409)
+        return True
+
     def proxy(self, method: str, body: bytes | None = None) -> None:
+        place = shown_place(self.headers.get(PLACE_HEADER))
         try:
             status, content_type, response = upstream(
                 method, self.path, body, self.headers.get("Content-Type") if body is not None else None,
+                # The backend knows its own path, not the name this computer gives the host.
+                place=None if place is None else quote(json.dumps(["", place[1]])),
             )
         except (OSError, http.client.HTTPException) as error:
             self.send_json({"error": f"Remote workspace {REMOTE.host} is unreachable: {error}"}, 502)
@@ -143,7 +156,12 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
         if not BROWSER_ACCESS.admit(self, PORT, bootstrap=True):
             return
         parsed = urlparse(self.path)
-        if parsed.path == "/api/projects":
+        if self.refused_for_another_project(parsed.path):
+            return
+        if parsed.path == "/api/instance":
+            # Answered here, without the host: the page asks it every few seconds.
+            self.send_json({"instance": PROJECTS.instance})
+        elif parsed.path == "/api/projects":
             self.send_json(PROJECTS.status())
         elif parsed.path == "/api/workspaces":
             self.send_json(PROJECTS.workspaces_status())
@@ -162,6 +180,8 @@ class Handler(NoStoreMixin, SimpleHTTPRequestHandler):
             return
         if self.path == "/api/trust" and self.headers.get("Origin") not in ORIGINS:
             self.send_json({"error": "answer this in the Studio page"}, 403)
+            return
+        if self.refused_for_another_project(self.path):
             return
         try:
             raw = self.body()

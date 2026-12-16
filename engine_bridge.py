@@ -129,8 +129,6 @@ def _graph_build(builder) -> None:
             _graph_issue(builder, common_dir, "Common-config directory path is unsafe; config skipped")
     yaml_files = builder._discover_yaml_files()
     python_files = builder._discover_python_files()
-    if not yaml_files and not python_files and not builder.advisory_issues:
-        raise ValueError(f"No YAML or Python files found in {builder.seeknal_dir}")
     for yaml_file in yaml_files:
         builder._parse_yaml_file(yaml_file)
     for py_file in python_files:

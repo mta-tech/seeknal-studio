@@ -682,6 +682,25 @@ print(json.dumps(surfaces[0]))
         self.assertIn("Invalid draft filename", rejected)
         self.assertFalse((self.root / "outside.yml").exists())
 
+    def test_write_draft_accepts_the_path_that_draft_node_reports(self):
+        _ensure_runtime_imports()
+        from seeknal.ask.agents.tools._context import set_tool_context
+
+        set_tool_context(SimpleNamespace(
+            project_path=self.project, fs_lock=threading.Lock(), artifact_discovery=SimpleNamespace(refresh=lambda: None),
+        ))
+        drafts = _safe_drafts_root(self.project)
+        for prefix, name in ((".seeknal/drafts/", "draft_transform_one.yml"), ("./.seeknal/drafts/", "draft_transform_two.yml")):
+            self.assertIn("Saved draft", write_draft(prefix + name, "kind: transform\n"))
+            self.assertTrue((drafts / name).is_file())
+        before = sorted(str(path) for path in self.root.rglob("*"))
+        for path in ("seeknal/transforms/draft_transform_x.yml", ".seeknal/drafts/../draft_transform_x.yml",
+                     ".seeknal/drafts/sub/draft_transform_x.yml", ".seeknal/drafts/.seeknal/drafts/draft_transform_x.yml",
+                     str(drafts / "draft_transform_x.yml"), ".seeknal/drafts/", "/.seeknal/drafts/draft_transform_x.yml"):
+            with self.subTest(path=path):
+                self.assertNotIn("Saved draft", write_draft(path, "kind: transform\n"))
+        self.assertEqual(before, sorted(str(path) for path in self.root.rglob("*")))
+
     def test_write_draft_never_overwrites_drafts_it_did_not_write(self):
         _ensure_runtime_imports()
         import agent_worker
