@@ -16,11 +16,12 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
-from local_access import LISTEN_FD_ENV, QUERY, SECRET_ENV, cookie_name, cookie_value, readiness_proof
+from local_access import LISTEN_FD_ENV, PLACE_HEADER, QUERY, SECRET_ENV, cookie_name, cookie_value, readiness_proof
 from project_service import ProjectService
 from remote_workspace import (
     SERVER_FILES, TOKEN_HEADER, RemoteTarget, server_bundle, ssh_command,
@@ -330,6 +331,7 @@ class RemoteLauncherFallbackTests(unittest.TestCase):
 class Upstream(BaseHTTPRequestHandler):
     token = "t" * 43
     seen: list[dict] = []
+    trust: dict = {"trusted": True}
 
     def reply(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -344,11 +346,12 @@ class Upstream(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode() if length else None
         Upstream.seen.append({"method": method, "path": self.path, "host": self.headers.get("Host"),
                               "token": self.headers.get(TOKEN_HEADER), "cookie": self.headers.get("Cookie"),
-                              "body": body})
+                              "body": body, "place": self.headers.get(PLACE_HEADER)})
         if self.headers.get(TOKEN_HEADER) != self.token:
             self.reply(403, {"error": "loopback origin required"})
         elif self.path == "/api/state":
-            self.reply(200, {"project": "demo", "project_path": "/srv/demo", "runtime_id": "r1", "files": []})
+            self.reply(200, {"project": "demo", "project_path": "/srv/demo", "runtime_id": "r1", "files": [],
+                             **Upstream.trust})
         elif self.path == "/api/activity":
             self.reply(200, {"active": ["pipeline job"]})
         elif self.path == "/api/jobs":
@@ -423,6 +426,30 @@ class GatewayHarness(unittest.TestCase):
 
 
 class RemoteGatewayTests(GatewayHarness):
+    def test_a_page_of_another_project_is_refused_before_the_host_is_asked(self):
+        def place(location: str, path: str) -> dict:
+            return {PLACE_HEADER: quote(json.dumps([location, path]))}
+
+        for other in (place("", "/srv/demo"), place("elsewhere:/srv/demo", "/srv/demo"), {PLACE_HEADER: "?"}):
+            for path, payload in (("/api/jobs", {"action": "run"}), ("/api/diagnostics", {}), ("/api/activity", None),
+                                  ("/api/workspaces/open", {"id": "w1"})):
+                with self.subTest(other=other, path=path):
+                    status, answer = request(self.port, path, payload, other)
+                    self.assertEqual((409, "other_project"), (status, answer["error_code"]))
+            self.assertEqual([], Upstream.seen)
+            self.assertEqual(200, request(self.port, "/api/workspaces", headers=other)[0])
+            Upstream.seen = []  # That answer includes whether the host is busy.
+        status, state = request(self.port, "/api/state", headers=place("", "/other"))
+        self.assertEqual(200, status)
+        # The page asks this every few seconds, so the host is left alone.
+        Upstream.seen = []
+        self.assertEqual((200, {"instance": state["instance"]}), request(self.port, "/api/instance", headers=place("", "/other")))
+        self.assertEqual([], Upstream.seen)
+        Upstream.seen = []
+        self.assertEqual(202, request(self.port, "/api/jobs", {}, place("devbox:/srv/demo", "/srv/demo"))[0])
+        # The backend gets its own path and not the name that this computer uses for the host.
+        self.assertEqual(["", "/srv/demo"], json.loads(unquote(Upstream.seen[-1]["place"])))
+
     def test_state_is_proxied_with_token_and_annotated(self):
         status, state = request(self.port, "/api/state")
         self.assertEqual(200, status)
@@ -431,6 +458,26 @@ class RemoteGatewayTests(GatewayHarness):
         self.assertEqual("devbox", state["remote"]["host"])
         self.assertEqual({"host": "127.0.0.1:40123", "token": Upstream.token},
                          {key: Upstream.seen[-1][key] for key in ("host", "token")})
+
+    def test_a_backend_that_cannot_ask_about_trust_is_not_taken_as_answered(self):
+        for trust in ({}, {"trusted": None}, {"trusted": "yes"}):
+            with self.subTest(trust=trust), patch.object(Upstream, "trust", trust):
+                status, state = request(self.port, "/api/state")
+                self.assertEqual(502, status)
+                self.assertIn("on devbox is too old to ask", state["error"])
+        with patch.object(Upstream, "trust", {"trusted": False, "account": "someone"}):
+            status, state = request(self.port, "/api/state")
+            self.assertEqual((200, False, "devbox"), (status, state["trusted"], state["remote"]["host"]))
+
+    def test_only_the_studio_page_can_answer_whether_the_project_is_trusted(self):
+        answer = {"path": "/srv/demo", "trusted": True}
+        for origin in (None, "null", "https://example.test", f"http://127.0.0.1:{self.port + 1}"):
+            with self.subTest(origin=origin):
+                status, _ = request(self.port, "/api/trust", answer, {"Origin": origin} if origin else None)
+                self.assertEqual(403, status)
+                self.assertFalse(any(seen["path"] == "/api/trust" for seen in Upstream.seen))
+        request(self.port, "/api/trust", answer, {"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(answer, json.loads(Upstream.seen[-1]["body"]))
 
     def test_post_body_and_status_pass_through(self):
         status, job = request(self.port, "/api/jobs", {"action": "run"})

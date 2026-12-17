@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
+from trusted_server import trust_own_project
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,6 +31,7 @@ class ScopedRunTests(unittest.TestCase):
                 module = importlib.util.module_from_spec(spec)
                 assert spec.loader is not None
                 spec.loader.exec_module(module)
+                trust_own_project(module)
             finally:
                 if previous is None:
                     os.environ.pop("SEEKNAL_STUDIO_PROJECT", None)

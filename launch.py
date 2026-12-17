@@ -26,7 +26,7 @@ from typing import Callable, NamedTuple, Optional, Tuple, Union
 from app_paths import ensure_user_demo, inside_app_bundle
 from local_access import LISTEN_FD_ENV, READY_PATH, SECRET_ENV, WINDOW_ENV, bootstrap_url, readiness_proof
 from remote_workspace import RemoteSession, RemoteTarget
-from runtime_resolver import resolve_runtime
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION, resolve_runtime
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE_ENV = {
@@ -40,6 +40,9 @@ WINDOW_ENVIRONMENT_KEYS = {
     "USER", "LOGNAME", "SHELL", "TERM", "__CF_USER_TEXT_ENCODING",
 }
 RECONNECT_WINDOW_SECONDS = 300
+# After a computer wakes up, its network needs a moment.
+RECONNECT_TRY_SECONDS = 60
+RECONNECT_PAUSE_SECONDS = 3
 # The first start of a new build can be slow: the bundle's first execution is
 # scanned by Gatekeeper, and its first imports read cold, freshly scanned
 # files. The window shows a preparing page meanwhile, so a long wait is visible
@@ -217,6 +220,16 @@ def window_exit(window: subprocess.Popen, opened_at: float, log_path: Path) -> i
     return 0
 
 
+def clock() -> float:
+    """Seconds that also pass while the computer sleeps, unlike time.monotonic()."""
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
+def awake() -> float:
+    """Seconds without the time that the computer sleeps."""
+    return time.monotonic()
+
+
 def stop(process: Optional[subprocess.Popen]) -> None:
     if process is None or process.poll() is not None:
         return
@@ -387,7 +400,7 @@ def main() -> int:
     try:
         runtime = resolve_runtime()
     except RuntimeError as error:
-        print(f"Seeknal SDK 2.14.0 runtime is unavailable: {error}", file=sys.stderr)
+        print(f"Seeknal SDK {SUPPORTED_SEEKNAL_VERSION} runtime is unavailable: {error}", file=sys.stderr)
         return 2
     if sys.version_info < (3, 10):
         os.execv(str(runtime.python), [str(runtime.python), str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -445,6 +458,7 @@ def main() -> int:
         signal.signal(sig, interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix="seeknal-studio-") as private_name, log_path.open("a") as log:
+            os.fchmod(log.fileno(), 0o600)  # Other users of this computer do not need it.
             private = Path(private_name)
             os.chmod(private, 0o700)
             control = private / "switch.json"
@@ -459,6 +473,7 @@ def main() -> int:
             def window_closed() -> bool:
                 return window is not None and window.poll() is not None
 
+            retry_until = 0.0  # Until when a lost connection is tried again.
             while True:
                 remote = isinstance(target, RemoteTarget)
                 write_window_page(page, window_page(
@@ -485,6 +500,12 @@ def main() -> int:
                         session.start()
                     except (OSError, RuntimeError) as error:
                         session = None
+                        if window_closed():
+                            return window_exit(window, window_opened, log_path)
+                        if awake() < retry_until:
+                            print(f"Could not reconnect yet: {error}", file=sys.stderr, flush=True)
+                            time.sleep(RECONNECT_PAUSE_SECONDS)
+                            continue
                         notice = f"Could not open remote workspace {target.name or target.location}: {error}"
                         print(notice, file=sys.stderr, flush=True)
                         target = project
@@ -556,10 +577,15 @@ def main() -> int:
                     server = None
                     session.stop()
                     session = None
+                    if awake() < retry_until:
+                        print(f"Could not reconnect yet: {error}", file=sys.stderr, flush=True)
+                        time.sleep(RECONNECT_PAUSE_SECONDS)
+                        continue
                     notice = f"Could not open remote workspace {target.name or target.location}: {error}"
                     print(notice, file=sys.stderr, flush=True)
                     target = project
                     continue
+                retry_until = 0.0
                 print(
                     f"Seeknal Studio: {url}\nProject: {label}\nService log: {log_path}\nAccess link file: {access_link}",
                     flush=True,
@@ -581,15 +607,19 @@ def main() -> int:
                 else:
                     write_window_page(page, window_page("ready", url=url))
                 selected = None
+                lost = False
                 while selected is None:
                     if session is not None and (server.poll() is not None or not session.alive()):
                         # Reconnect at most once per window; a repeated loss
                         # (crash loop, unreachable host) falls back to the last
-                        # local project with a visible notice.
+                        # local project with a visible notice. The window stays
+                        # open: its page holds what the user has not saved.
+                        lost = True
                         location = session.target.location
-                        now = time.monotonic()
+                        now = clock()
                         if now - reconnected_at.get(location, -RECONNECT_WINDOW_SECONDS) >= RECONNECT_WINDOW_SECONDS:
                             reconnected_at[location] = now
+                            retry_until = awake() + RECONNECT_TRY_SECONDS
                             print(f"Lost SSH session to {location}; reconnecting…", file=sys.stderr, flush=True)
                             selected = session.target
                         else:
@@ -604,8 +634,9 @@ def main() -> int:
                     selected = read_switch(control, nonce)
                     if selected is None:
                         time.sleep(0.1)
-                stop(window)
-                window = None
+                if not lost:
+                    stop(window)
+                    window = None
                 stop(server)
                 server = None
                 if session is not None:

@@ -138,7 +138,7 @@ This action fills the REPL editor. It does not run the query, save the YAML, cre
 3. Enter SQL or a supported REPL command.
 4. Select **Run** or press `⌘Enter`/`Ctrl+Enter`.
 
-Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials and other credential-named variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_ACCESS_KEY`, except `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN` and names a profile interpolates) are removed from the REPL environment.
+Studio starts the real persistent Seeknal REPL in the selected project context. It uses the selected project profile/environment context and loads non-provider variables from the project's regular, non-symlink `.env` file. Provider credentials and other credential-named variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD` and similar, except `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN` and the connection secrets a profile interpolates) are removed from the REPL environment. API keys are removed even when a profile names them.
 
 The REPL is a read-only data-inspection surface. It does not expose a shell or pipeline execution control.
 

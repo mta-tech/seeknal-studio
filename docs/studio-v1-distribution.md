@@ -1,6 +1,6 @@
 # Seeknal Studio v1 distribution contract
 
-Seeknal Studio v1.0.0 is a macOS application for Apple silicon (`arm64`) that
+Seeknal Studio v1.0.1 is a macOS application for Apple silicon (`arm64`) that
 carries its own relocatable Seeknal 2.14.0 runtime instead of pointing at the
 build checkout. Every Mach-O file in it is signed ad-hoc with the hardened
 runtime; it has no Developer ID signature and is not notarized. `build_app.py`
@@ -191,7 +191,7 @@ for each candidate:
 
 ```sh
 python3 build_app.py \
-  --output 'dist/candidates/Seeknal Studio-v1.0.0.app'
+  --output 'dist/candidates/Seeknal Studio-v1.0.1.app'
 ```
 
 `--python-build`, `--uv` and `--uv-cache` select the CPython tree, the uv
@@ -328,7 +328,7 @@ directory hash (`app.signing.cdhash`).
 ## Disk image
 
 ```sh
-python3 build_dmg.py --app 'dist/candidates/Seeknal Studio-v1.0.0.app' \
+python3 build_dmg.py --app 'dist/candidates/Seeknal Studio-v1.0.1.app' \
   --output-dir /path/to/installers
 ```
 

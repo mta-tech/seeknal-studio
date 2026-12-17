@@ -119,8 +119,6 @@ python3 open_pilot.py
 
 The helper accepts no project/runtime arguments and always opens the verified `pilot/workspace/`. It rejects changed authority files, unexpected pipeline definitions, symlinks, and an incomplete template/workspace. For this fixed synthetic CSV fixture only, it removes `ATLAS_API_URL` and `ATLAS_PORTAL_URL` from the child process. The ordinary `launch.py` path preserves those governance variables for normal projects.
 
-`evidence/pilot/fixed-launcher-native.json` records a positive native launch: exact model and project verification, three nodes/two edges, 3 customer rows, 6 order rows, three fresh output rows, and exit-zero pipeline execution. No credential value was recorded.
-
 The acceptance sequence verifies:
 
 1. exact provider/model, tool calling, and canonical project identity;
@@ -142,16 +140,15 @@ python3 tests/pilot_e2e.py
 
 This command calls the configured AI provider (configure one first) and may incur usage charges. It does not read the key into the test process or record the key in evidence.
 
-The final frozen-source run completed successfully. `evidence/pilot/e2e-real.json` records the current completed workspace; `evidence/pilot/e2e-real-first-success.json` preserves the earlier successful run. The final event record shows project discovery, pipeline reads, draft creation, and draft writes from the model configured at the time, followed by separate browser actions for validation, apply, run, output inspection, and lineage verification. The client-generated UUID exactly matched the runtime `turn_id`, and the reviewed draft SHA exactly matched the applied target SHA.
+The script checks that the events show project discovery, pipeline reads, draft creation, and draft writes, followed by separate browser actions for validation, apply, run, output inspection, and lineage verification. The client-generated UUID must match the runtime `turn_id`, and the reviewed draft SHA must match the applied target SHA. It writes its receipt to `evidence/pilot/` on your machine; that directory is not part of the repository.
 
-Additional completed checks:
+Additional checks:
 
-- `python3 tests/pilot_metamorphic.py` changed one synthetic source row, observed the expected aggregate change, restored the source, and recovered the baseline output.
-- `python3 tests/pilot_native.py` loaded the completed workspace through native Webframe and verified the model/project binding, three-node graph, fresh three-row preview, and validation job.
+- `python3 tests/pilot_metamorphic.py` changes one synthetic source row, checks the expected aggregate change, then restores the source and the baseline output.
+- `python3 tests/pilot_native.py` loads the completed workspace through native Webframe and verifies the model/project binding, three-node graph, fresh three-row preview, and validation job.
+- `python3 tests/pilot_package.py` checks the built application against the source hashes, loads the completed project, and checks that closing the native window stops the owned backend.
 
-Those checks use `pilot/workspace/`; they do not make another model request. The launcher-hardened source passes 63 discovered tests, 9 frontend contract checks, and 3 fixture checks: 75 checks in total. Ten of the 63 discovered tests cover fixed workspace selection, argument rejection, authority-file changes, extra pipeline definitions, symlink rejection, and selective Atlas-variable removal. The browser readiness regression records **Checking** → **Ready · verified** without exposing credential data; the native receipt independently proves the actual owned runtime ready on the selected project.
-
-`evidence/pilot/e2e-package.json` records the rebuilt application check. Its manifest matches all eight packaged source files to the frozen source, the exact model and project are verified, the graph and preview load, and closing the native window stops the owned backend. Independent architecture review is **CLEAR** in `evidence/pilot/architect-review.md`. The pilot is verified; the tracked goal still awaits the root workflow's final state audit and completion transition.
+Those checks use `pilot/workspace/`; they do not make another draft request, but the agent still verifies itself with the configured provider when it starts.
 
 ## Test boundaries
 

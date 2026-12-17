@@ -11,8 +11,11 @@ import time
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
+from trusted_server import trust_own_project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +27,7 @@ def load_server():
     module = importlib.util.module_from_spec(spec)
     assert spec.loader
     spec.loader.exec_module(module)
+    trust_own_project(module)
     return module
 
 
@@ -44,6 +48,44 @@ class BackendUnitTests(unittest.TestCase):
         else:
             os.environ["SEEKNAL_STUDIO_PROJECT"] = cls.old_project
         cls.tempdir.cleanup()
+
+    def test_a_project_without_pipeline_files_has_an_empty_graph(self):
+        with tempfile.TemporaryDirectory() as name:
+            project = Path(name).resolve()
+            (project / "seeknal_project.yml").write_text("name: empty\nversion: 1.0.0\n")
+            with patch.object(self.server, "PROJECT", project):
+                graph = self.server.bridge("graph")
+            self.assertEqual(([], []), (graph["nodes"], graph["edges"]))
+
+    def test_a_bridge_error_says_what_went_wrong_without_the_traceback(self):
+        trace = 'Traceback (most recent call last):\n  File "bridge.py", line 1, in main\n    run()\n    ^^^^^\n'
+        for output, message in (
+            (trace + "ValueError: Node x is defined twice\nin a.yml and b.yml\n", "Node x is defined twice\nin a.yml and b.yml"),
+            (trace + "\nDuring handling of the above exception, another exception occurred:\n\n" + trace
+             + "seeknal.workflow.dag.CycleDetectedError: a -> b -> a\n", "seeknal.workflow.dag.CycleDetectedError: a -> b -> a"),
+            (trace + "KeyError: 'inputs'\n", "KeyError: 'inputs'"),
+            (trace + "ValueError\n", "ValueError"),
+            (trace + '  File "/x/draft_a.py", line 3\n    foo(\n       ^\n' + "SyntaxError: '(' was never closed\n",
+             "SyntaxError: '(' was never closed (draft_a.py, line 3)"),
+            (trace + "RuntimeError: Draft x could not load:\n" + trace + "KeyError: 'inputs'\n",
+             "Draft x could not load:\n" + trace + "KeyError: 'inputs'"),
+            ("a warning\n" + trace + "ValueError: wrong\n", "wrong"),
+            ("plain words\n", "plain words"), (trace.rstrip("\n"), trace.strip()), ("", ""),
+        ):
+            with self.subTest(output=output[-40:]):
+                self.assertEqual(message, self.server.bridge_error(output))
+
+    def test_the_log_gets_each_bridge_error_once_and_without_secrets(self):
+        self.server.LOGGED_BRIDGE_ERRORS.clear()
+        self.addCleanup(self.server.LOGGED_BRIDGE_ERRORS.clear)
+        output = "Traceback (most recent call last):\n  File x\nOSError: postgresql://me:made-up-pass-1@db.invalid/x password=made-up-pass-2\n"
+        with patch("sys.stderr") as stderr:
+            for _ in range(3):
+                self.server.log_bridge_error("draft", output)
+        text = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
+        self.assertEqual(1, text.count("OSError"))
+        self.assertIn("db.invalid", text)
+        self.assertNotIn("made-up-pass", text)
 
     def test_project_has_six_nodes_and_five_edges(self):
         result = self.server.bridge("graph")
@@ -267,9 +309,44 @@ class BackendHTTPTests(unittest.TestCase):
             os.environ["SEEKNAL_STUDIO_PROJECT"] = cls.old_project
         cls.tempdir.cleanup()
 
-    def request(self, path, *, method="GET", payload=None, origin=None):
+    def test_a_page_of_another_project_can_read_and_change_nothing(self):
+        project = str(self.server.PROJECT)
+        path = "seeknal/transforms/clean_orders.yml"
+        before = (self.project / path).read_bytes()
+        save = {"path": path, "content": "x", "base_hash": hashlib.sha256(before).hexdigest()}
+        for place in (["", "/another/project"], ["devbox:" + project, project], "x", None, [[], []], ["", 1]):
+            with self.subTest(place=place):
+                for route, options in ((f"/api/file?path={path}", {}), ("/api/graph", {}), ("/api/jobs", {}),
+                                       ("/api/file", {"method": "POST", "payload": save}),
+                                       ("/api/jobs", {"method": "POST", "payload": {"action": "run"}})):
+                    status, answer = self.request(route, place=json.dumps(place), **options)
+                    self.assertEqual((409, "other_project"), (status, answer.get("error_code")), route)
+                # What the page needs to notice the change.
+                self.assertEqual(200, self.request("/api/workspaces", place=json.dumps(place))[0])
+                self.assertEqual(self.request("/api/state")[1]["instance"],
+                                 self.request("/api/instance", place=json.dumps(place))[1]["instance"])
+                self.assertEqual(project, self.request("/api/state", place=json.dumps(place))[1]["project_path"])
+        self.assertEqual(before, (self.project / path).read_bytes())
+        self.assertEqual(200, self.request(f"/api/file?path={path}", place=json.dumps(["", project]))[0])
+
+    def test_a_save_whose_answer_was_lost_can_be_sent_again(self):
+        path = "seeknal/transforms/clean_orders.yml"
+        before = (self.project / path).read_bytes()
+        self.addCleanup((self.project / path).write_bytes, before)
+        text = before.decode() + "# again é\n"
+        save = {"path": path, "content": text, "base_hash": hashlib.sha256(before).hexdigest()}
+        for _ in range(2):
+            status, answer = self.request("/api/file", method="POST", payload=save)
+            self.assertEqual((200, hashlib.sha256(text.encode()).hexdigest()), (status, answer.get("content_hash")))
+        status, answer = self.request("/api/file", method="POST", payload={**save, "content": text + "# more\n"})
+        self.assertEqual((409, "editor_conflict"), (status, answer["error_code"]))
+        self.assertEqual(text, (self.project / path).read_text())
+
+    def request(self, path, *, method="GET", payload=None, origin=None, place=None):
         data = json.dumps(payload).encode() if payload is not None else None
         headers = {"Origin": origin or f"http://127.0.0.1:{self.port}"}
+        if place is not None:
+            headers["X-Seeknal-Studio-Place"] = quote(place)
         if data:
             headers["Content-Type"] = "application/json"
         request = Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method)

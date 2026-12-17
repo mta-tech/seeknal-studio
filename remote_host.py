@@ -23,13 +23,12 @@ import time
 import urllib.error
 import urllib.request
 
-from runtime_resolver import find_uv
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION as SEEKNAL_VERSION, find_uv
 
 
 HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / ".cache" / "seeknal-studio"
 LOCK = HERE / "requirements-runtime.lock.txt"
-SEEKNAL_VERSION = "2.14.0"
 # Written to .complete once the runtime is synced and compiled. A runtime whose
 # marker predates bytecode compilation (just the version) is synced again.
 COMPLETE_MARKER = f"{SEEKNAL_VERSION}\nbytecode=compiled\n"

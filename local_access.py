@@ -27,12 +27,30 @@ from pathlib import Path
 import re
 import socket
 from typing import Mapping, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 SECRET_ENV = "SEEKNAL_STUDIO_UI_SECRET"
 QUERY = "studio_session"
 TOKEN_HEADER = "X-Seeknal-Studio-Token"
 WINDOW_ENV = "WF_STUDIO_SESSION"
+# The project a page shows. The page can outlive the service: after a lost SSH
+# connection the same address may serve another project.
+PLACE_HEADER = "X-Seeknal-Studio-Place"
+ANY_PLACE = frozenset({"/api/instance", "/api/state", "/api/workspaces", "/api/projects"})
+OTHER_PLACE = "Studio has another project open now, so nothing was read or changed. Copy the text you want to keep, then reload this page."
+
+
+def shown_place(value: Optional[str]) -> Optional[tuple]:
+    """(location, path) of the project the page shows; None if it does not say."""
+    if value is None:
+        return None
+    try:
+        place = json.loads(unquote(value))
+    except ValueError:
+        return ("", "")
+    if isinstance(place, list) and len(place) == 2 and all(isinstance(part, str) for part in place):
+        return tuple(place)
+    return ("", "")
 LISTEN_FD_ENV = "SEEKNAL_STUDIO_LISTEN_FD"
 READY_PATH = "/api/ready"
 DENIED = b"Open Seeknal Studio from the app\n"
@@ -111,7 +129,9 @@ def request_cookie(header: Optional[str], name: str) -> Optional[str]:
 
 
 class NoStoreMixin:
-    """Mark responses ``no-store`` unless the handler chose its own cache policy.
+    """Keep every response out of frames, and out of caches unless the handler chose.
+
+    Another page must not show Studio in a frame and lead the user to click in it.
 
     WebKit otherwise reuses a cached ``/`` in a new Webframe window, skipping
     the access check that bootstraps the window's cookie.
@@ -127,6 +147,8 @@ class NoStoreMixin:
     def end_headers(self) -> None:
         if not self._cache_control:
             super().send_header("Cache-Control", "no-store")
+        super().send_header("X-Frame-Options", "DENY")
+        super().send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self._cache_control = False
         super().end_headers()
 

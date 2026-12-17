@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from trusted_server import trust_own_project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,7 @@ def load_server(project: Path):
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        trust_own_project(module)
         return module
     finally:
         if previous is None:

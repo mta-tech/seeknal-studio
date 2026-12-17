@@ -30,6 +30,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 PILOT_TEMPLATE = ROOT / "pilot" / "template"
 PILOT_WORKSPACE = ROOT / "pilot" / "workspace"
@@ -462,6 +463,7 @@ def main(*, replay_ai_proposal: bool = False) -> None:
     }
     prepare_project(PROJECT_A, "ide_workflow_project_a")
     prepare_project(PROJECT_B, "ide_workflow_project_b")
+    trust_beforehand(PROJECTS_CONFIG, PROJECT_A, PROJECT_B)
     (PROJECT_B / TRANSFORM).write_text(
         (PROJECT_B / TRANSFORM).read_text().replace("Per-customer lifetime value", "Project B per-customer lifetime value", 1)
     )

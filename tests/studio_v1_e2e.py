@@ -601,6 +601,37 @@ def verify_draft_apply_and_run(receipt: dict[str, Any]) -> None:
     })
 
 
+def verify_trust_question(receipt: dict[str, Any], project: Path) -> None:
+    shown = wait_for(
+        lambda: browser_eval(
+            "({open: document.querySelector('#trust-dialog').open, path: document.querySelector('#trust-path').textContent,"
+            " disabled: document.querySelector('#trust-yes').disabled, focus: document.activeElement.id,"
+            " nodes: window.studio.snapshot().nodes})"
+        ),
+        lambda value: value and value["open"], timeout=60, label="trust question",
+    )
+    assert_that(shown["path"] == str(project.resolve()) and shown["nodes"] == 0, "wrong trust question", shown)
+    assert_that(shown["focus"] == "trust-other", "trusting is the default answer", shown)
+    browser(["press", "Escape"])
+    browser(["press", "Escape"])
+    assert_that(browser_eval("document.querySelector('#trust-dialog').open"), "Escape closed the trust question")
+    assert_that(api("/api/state")[1]["trusted"] is False, "trusted without an answer")
+    wait_for(lambda: browser_eval("document.querySelector('#trust-yes').disabled"), lambda value: value is False,
+             timeout=10, label="trust button")
+    # A click meant for a window in front of Studio must not land on the button.
+    away = browser_eval(
+        "new Promise(done => { const button = document.querySelector('#trust-yes'); document.hasFocus = () => false;"
+        " window.dispatchEvent(new Event('blur')); setTimeout(() => { const behind = button.disabled; delete document.hasFocus;"
+        " window.dispatchEvent(new Event('focus')); done([behind, button.disabled]); }, 1500); })"
+    )
+    assert_that(away == [True, True], "the trust button works behind another window", away)
+    wait_for(lambda: browser_eval("document.querySelector('#trust-yes').disabled"), lambda value: value is False,
+             timeout=10, label="trust button after coming back")
+    browser(["click", "#trust-yes"])
+    wait_for(lambda: api("/api/state")[1], lambda value: value["trusted"] is True, timeout=30, label="saved answer")
+    record(receipt, "the project is used only after the trust question is answered", shown)
+
+
 def wait_repl(query_id: str, timeout: float = 120) -> dict[str, Any]:
     return wait_api(
         f"/api/repl/query?id={quote(query_id)}", lambda value: value.get("status") in TERMINAL,
@@ -753,6 +784,7 @@ def main() -> None:
             assert_that(state.get("seeknal_version") == "2.14.0", "wrong runtime", state)
             browser(["set", "viewport", "1584", "992"])
             browser(["open", link])
+            verify_trust_question(receipt, project)
             wait_for(
                 lambda: browser_eval("window.studio?.snapshot()"),
                 lambda value: value and value.get("nodes") == 6,

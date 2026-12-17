@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import build_app  # noqa: E402
 from local_access import link_secret  # noqa: E402
 import studio_v1_package_e2e as v1  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 
 FORBIDDEN_OUTPUTS = (ROOT / "dist", ROOT / "evidence" / "studio-v1")
@@ -649,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             "which_exit_codes": missing_tools,
         }
 
+        trust_beforehand(Path(environment["SEEKNAL_STUDIO_PROJECTS_FILE"]), project)
         executable = relocated / "Contents" / "MacOS" / "Seeknal Studio"
         launcher = subprocess.Popen(
             [str(executable), "--project", str(project)],

@@ -43,6 +43,7 @@ import launch  # noqa: E402
 from local_access import link_secret, read_access_link  # noqa: E402
 import studio_relocatable_runtime_e2e as relocatable  # noqa: E402
 import studio_v1_package_e2e as v1  # noqa: E402
+from trusted_server import trust_beforehand  # noqa: E402
 
 
 APP_NAME = build_dmg.APP_NAME
@@ -499,7 +500,7 @@ def launchservices_launch(app: Path, workspace: Path) -> dict[str, Any]:
     stderr = logs / "stderr.log"
     environment = {
         "HOME": str(home),
-        "SEEKNAL_STUDIO_PROJECTS_FILE": str(home / "projects.json"),
+        "SEEKNAL_STUDIO_PROJECTS_FILE": trust_beforehand(home / "projects.json", project),
         "PYTHONUNBUFFERED": "1",
     }
     command = ["open", "-n"]

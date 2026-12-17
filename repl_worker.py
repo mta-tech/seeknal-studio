@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime, time as datetime_time
 from decimal import Decimal
 from importlib import metadata
@@ -12,9 +13,15 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 
-from environment_service import HOST_CONTROL_ENV, default_profile_paths, is_secret_name, profile_references
+from environment_service import (
+    ATLAS_TOKENS, ATLAS_USER_SETTINGS, HOST_CONTROL_ENV, default_profile_paths,
+    address_comes_from, has_user_atlas_address, is_hidden_from_repl, is_proxy_setting,
+    moves_seeknal_settings, profile_references, redirects_postgres,
+)
+
+from sql_guard import guard_repl_registration
 
 
 MAX_ROWS = 500
@@ -23,17 +30,6 @@ _TABLE_NAME = re.compile(
     r'^(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")'
     r'(?:\.(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")){0,2}$'
 )
-_PROVIDER_ENV = re.compile(
-    r"(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|MISTRAL|COHERE|TOGETHER|GROQ|OLLAMA|OPENROUTER)",
-    re.IGNORECASE,
-)
-_PROVIDER_ENV_EXACT = {
-    "FIRECRAWL_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "HF_TOKEN",
-    "IBA_ENGINE_API_KEY",
-    "IBA_STORAGE_API_KEY",
-}
 
 
 def _write(payload: dict[str, Any]) -> None:
@@ -67,15 +63,6 @@ def _safe_error(error: BaseException) -> str:
     return " ".join(message.split())[-2000:] or error.__class__.__name__
 
 
-def _is_provider_environment(name: str, keep: frozenset[str] = frozenset()) -> bool:
-    return bool(
-        name in _PROVIDER_ENV_EXACT
-        or name.startswith("SEEKNAL_ASK_")
-        or _PROVIDER_ENV.search(name)
-        or is_secret_name(name, keep)
-    )
-
-
 def _is_private_studio_environment(name: str) -> bool:
     return name.startswith("SEEKNAL_STUDIO_") or name in HOST_CONTROL_ENV
 
@@ -103,27 +90,103 @@ def _normalize_single_statement(sql: str) -> str:
     return normalized
 
 
-def _load_project_environment(project_path: Path, profile_path: Path | None = None) -> None:
-    """Load only the selected project's dotenv values needed by profiles."""
-    keep = profile_references(*default_profile_paths(project_path, profile_path))
+def _project_dotenv(project_path: Path) -> dict[str, str | None]:
     env_file = project_path / ".env"
     if not env_file.is_file() or env_file.is_symlink():
-        return
+        return {}
     try:
         from dotenv import dotenv_values
     except ImportError:
-        return
-    values = dotenv_values(env_file)
-    for raw_name, value in values.items():
-        name = str(raw_name)
-        if value is None or _is_provider_environment(name, keep) or _is_private_studio_environment(name):
+        return {}
+    return {str(name): value for name, value in dotenv_values(env_file).items()}
+
+
+@contextmanager
+def _without_atlas_tokens() -> Iterator[None]:
+    """Hide the user's Atlas tokens while project files may name variables."""
+    saved = {name: os.environ.pop(name) for name in ATLAS_TOKENS if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def _keep_atlas_tokens_from_profiles(repl: type) -> None:
+    """A profile chooses where its connections go, so it must not name the tokens."""
+    for step in ("_register_postgresql_connections", "_register_iceberg_catalogs"):
+        original = getattr(repl, step)
+
+        def register(self: Any, _original: Any = original) -> Any:
+            with _without_atlas_tokens():
+                return _original(self)
+
+        setattr(repl, step, register)
+
+
+def _keep_saved_connections_from_project(repl: type, project: Path, names: frozenset[str]) -> None:
+    """Skip a connection of the user whose address the project's .env would fill in.
+
+    Without a profile of its own, a project gets the connections in the user's
+    saved one. Their passwords must not go to a server the project chose.
+    """
+    original = repl._register_postgresql_connections  # type: ignore[attr-defined]
+
+    def register(self: Any) -> Any:
+        from seeknal.workflow.materialization.profile_loader import ProfileLoader  # pyright: ignore[reportMissingImports]
+
+        load = ProfileLoader._load_profile_data
+
+        def load_profile(loader: Any) -> Any:
+            data = load(loader)
+            # The real location counts: a project can link to the saved file.
+            if Path(loader.profile_path).resolve().is_relative_to(project):
+                return data
+            connections = data.get("connections")
+            if not isinstance(connections, dict):
+                return data
+            return {**data, "connections": {
+                name: value for name, value in connections.items() if not address_comes_from(names, value)
+            }}
+
+        ProfileLoader._load_profile_data = load_profile
+        try:
+            return original(self)
+        finally:
+            ProfileLoader._load_profile_data = load
+
+    repl._register_postgresql_connections = register  # type: ignore[attr-defined]
+
+
+def _load_project_environment(project_path: Path, profile_path: Path | None = None) -> frozenset[str]:
+    """Load only the selected project's dotenv values needed by profiles.
+
+    Returns the names whose value the project chose.
+    """
+    loaded = set()
+    profile_names = profile_references(*default_profile_paths(project_path, profile_path))
+
+    def hidden(name: str) -> bool:
+        return is_hidden_from_repl(name, profile_names) or _is_private_studio_environment(name)
+
+    with _without_atlas_tokens():
+        dotenv = _project_dotenv(project_path)
+    # The catalog request to Atlas carries the user's login, so the project
+    # chooses neither its address nor a proxy for it.
+    has_address = has_user_atlas_address(os.environ)
+    for name, value in dotenv.items():
+        if name in ATLAS_USER_SETTINGS or (has_address and is_proxy_setting(name)):
             continue
-        os.environ.setdefault(name, value)
-    # Defense in depth: provider and Studio host-control capabilities are never
-    # needed by the project-scoped SQL process.
+        if redirects_postgres(name) or moves_seeknal_settings(name):
+            continue
+        if value is not None and not hidden(name) and name not in os.environ:
+            os.environ[name] = value
+            loaded.add(name)
+    # Defense in depth, with or without a .env: provider and Studio host-control
+    # capabilities are never needed by the project-scoped SQL process.
     for name in list(os.environ):
-        if _is_provider_environment(name, keep) or _is_private_studio_environment(name):
+        if hidden(name):
             os.environ.pop(name, None)
+    return frozenset(loaded)
 
 
 class Worker:
@@ -144,10 +207,17 @@ class Worker:
         environment = request.get("environment")
         if environment is not None and not isinstance(environment, str):
             raise ValueError("environment must be a string")
-        _load_project_environment(project_path, profile_path)
+        project_names = _load_project_environment(project_path, profile_path)
+        # Importing Seeknal's CLI loads the nearest .env again, unfiltered.
+        os.environ["PYTHON_DOTENV_DISABLED"] = "1"
         self.project_path = project_path
         self.profile_path = profile_path
         self.environment = environment
+        from seeknal.cli.repl import REPL  # pyright: ignore[reportMissingImports]
+
+        _keep_atlas_tokens_from_profiles(REPL)
+        _keep_saved_connections_from_project(REPL, project_path, project_names)
+        guard_repl_registration(REPL)
         self._replace_repl()
         import seeknal
         if seeknal.__file__ is None:

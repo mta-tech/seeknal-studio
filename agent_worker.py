@@ -32,12 +32,12 @@ import uuid
 
 from agent_runtime import AgentContext, EditorContext, MAX_EDITOR_PROPOSAL_BYTES, read_key_file, validate_agent_context
 from engine_bridge import GRAPH_TIMEOUT_SECONDS
+from runtime_resolver import SUPPORTED_SEEKNAL_VERSION as EXPECTED_SDK_VERSION
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import ModelMessage
     from studio_lint import SchemaResolver
 
-EXPECTED_SDK_VERSION = "2.14.0"
 PROVIDER_LABELS = {
     "openai": "OpenAI-compatible provider", "anthropic": "Anthropic",
     "google": "Google Gemini", "ollama": "Ollama",
@@ -363,6 +363,9 @@ def write_draft(file_name: str, content: str) -> str:
     never overwritten: write to a new draft name instead."""
     from seeknal.ask.agents.tools._context import get_tool_context
 
+    if isinstance(file_name, str):
+        # draft_node reports the path from the project folder; take that too.
+        file_name = file_name.removeprefix("./").removeprefix(".seeknal/drafts/")
     if not isinstance(file_name, str) or not _DRAFT_NAME.fullmatch(Path(file_name).name):
         return "Invalid draft filename; use draft_<type>_<name>.yml|.yaml|.py"
     if Path(file_name).name != file_name or not isinstance(content, str):
@@ -655,6 +658,9 @@ def _prepare_environment(config: dict, key: str) -> None:
     for name in list(os.environ):
         if name.startswith(_PROVIDER_ENV_PREFIXES) or name in _PROVIDER_ENV_NAMES:
             del os.environ[name]
+    # Importing Seeknal's CLI would load the project's .env, which could then
+    # choose where the user's provider key is sent.
+    os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     provider, base_url = config["provider"], config.get("base_url") or ""
     os.environ["SEEKNAL_ASK_LLM_PROVIDER"] = provider
     os.environ["SEEKNAL_ASK_MODEL"] = config["model"]
@@ -680,10 +686,29 @@ def _prepare_environment(config: dict, key: str) -> None:
         os.environ.pop(blocked, None)
 
 
+def _keep_project_out_of_the_agents_sql() -> None:
+    """Stop the SQL REPL inside Seeknal's agent from registering the project.
+
+    Creating the agent, which happens when a project opens, would otherwise open
+    the project's databases with the provider key in the environment, and put
+    the project's file names into SQL unescaped, which lets a crafted name read
+    and send any file. None of Studio's agent tools runs SQL. Recheck this when
+    Seeknal's version changes.
+    """
+    from seeknal.cli.repl import REPL
+
+    if not callable(getattr(REPL, "_auto_register_project", None)):
+        raise RuntimeError("this Seeknal version's SQL REPL is not supported by the Studio agent")
+    for name in dir(REPL):
+        if name.startswith("_register_") or name == "_auto_register_project":
+            setattr(REPL, name, lambda *_args, **_kwargs: None)
+
+
 def _create_agent(project: Path, config: dict, key: str):
     """Seeknal's agent for the configured provider; base URLs travel in the environment."""
     from seeknal.ask.agents.agent import create_agent
 
+    _keep_project_out_of_the_agents_sql()
     return create_agent(
         project,
         provider=config["provider"],

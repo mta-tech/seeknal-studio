@@ -4,7 +4,7 @@ Seeknal Studio is a local desktop workbench for building and running Seeknal pip
 
 The included projects use synthetic local CSV data. Studio does not connect to production data by default.
 
-**New here? Read [Getting started](docs/getting-started.md)** and the [1.0.0 release notes](docs/releases/v1.0.0.md). Quickstart on macOS or Linux with `git` and `uv`:
+**New here? Read [Getting started](docs/getting-started.md)** and the [1.0.1 release notes](docs/releases/v1.0.1.md). Quickstart on macOS or Linux with `git` and `uv`:
 
 ```sh
 uv python install 3.11
@@ -14,7 +14,7 @@ python3 launch.py --browser                                  # opens the demo in
 # then choose an AI provider in Configuration → Owned local agent
 ```
 
-Seeknal Studio 1.0.0 runs from a source checkout in your browser. The macOS app
+Seeknal Studio 1.0.1 runs from a source checkout in your browser. The macOS app
 bundle builder is development tooling and not part of the release (see
 [macOS development bundle](#macos-development-bundle) and the
 [distribution contract](docs/studio-v1-distribution.md)).
@@ -37,8 +37,10 @@ the workspace reloads.
 
 Saving Python and browsing the graph do not execute project Python. The graph
 reads literal decorator metadata and dependencies; dynamic definitions may be
-omitted and produce an incomplete-graph warning. Pipeline execution remains an
-explicit Run action. A scoped run selects its nodes without the full-run flag.
+omitted and produce an incomplete-graph warning. **Run, Validate, Plan,
+Lineage, and Dry run of a Python draft do execute the project's Python files**, so
+use them only on projects you trust. Building outputs remains an explicit Run action. A scoped run selects its
+nodes without the full-run flag.
 Its successful output can be previewed as current; other outputs remain stale
 until a full run establishes their freshness. Source edits, failed or cancelled
 runs, and outside run-state changes invalidate the scoped preview receipt.
@@ -178,6 +180,8 @@ See [docs/ide-workflow.md](docs/ide-workflow.md) for the editor-to-draft flow, S
 
 ## Open and switch projects
 
+The first time you open a project, Studio asks whether you trust it. Before you answer, the backend refuses every request that reads, runs or connects to anything from the project, and the AI agent does not start. Only Studio's own page can give the answer: there is no option, environment variable or project file for it. It is stored with the folder's path and identity in your own `projects.json`, on the SSH host for a remote workspace. See [Trust a project](docs/getting-started.md#trust-a-project).
+
 Start Studio with `python3 launch.py`. Use **Configuration → Workspaces → Add workspace**, **File → Add Workspace…**, or `⌘O`/`Ctrl+O` to save a project name and directory. On macOS, **Browse…** opens the native folder picker. Saving a registration leaves the current project open. Choose the saved name from the title-bar selector, **File → Saved Workspaces**, or its **Open** button to switch.
 
 Studio accepts only a directory containing `seeknal_project.yml`. Cancelling the picker, choosing an invalid directory, declining the dirty-buffer warning, or hitting an active job, agent turn, or REPL query leaves the current project unchanged. A standalone `python3 server.py` process cannot switch projects; the endpoint returns HTTP 409 because no managed launcher is available.
@@ -226,7 +230,13 @@ The clean editor shows its saved state without disabled Draft/Dry run/Apply butt
 
 ## SQL REPL
 
-Open the **SQL REPL** tab and select **Start REPL**. Studio starts a persistent, read-only Seeknal REPL bound to the selected project and its profile/environment context. It loads non-provider values from the project's `.env`. Model provider keys, and any variable named like a credential (ending in `_API_KEY`, `_APIKEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` or `_ACCESS_KEY`), are removed from the REPL process, except those Seeknal needs to reach data: `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN`, and names your `profiles.yml` interpolates as `${NAME}`.
+Open the **SQL REPL** tab and select **Start REPL**. Studio starts a persistent, read-only Seeknal REPL bound to the selected project and its profile/environment context. It loads non-provider values from the project's `.env`. Model provider keys, and any variable named like a credential (its last word is `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `PASS`, `PWD`, `PAT` or `CREDENTIALS`, also plural or numbered), are removed from the REPL process, except those Seeknal needs to reach data: `ATLAS_*`, `AWS_*`, `LAKEKEEPER_TOKEN`, the PostgreSQL and MySQL password variables, and the connection secrets your `profiles.yml` names as `${NAME}` or `$NAME`. API keys, tokens and secrets (such as `XAI_API_KEY`), other `*_KEY` names except `*_SECRET_KEY`, `*_ACCESS_KEY` and `*_PRIVATE_KEY`, `SEEKNAL_PUBLISH_TOKEN` and `KEYCLOAK_CLIENT_SECRET` are removed even when a profile names them. If a connection's tables are missing from the REPL, check its secret's name: rename `WAREHOUSE_KEY` to `WAREHOUSE_PASSWORD`, for example. Only the project's own `.env` is loaded, not one in a parent folder.
+
+Atlas and login settings, such as `ATLAS_API_URL`, `KEYCLOAK_ISSUER` and `ATLAS_API_TOKEN`, are never taken from the project's `.env`, and neither is a proxy when you have an Atlas address. Set them in your own shell; see [Getting started](docs/getting-started.md#atlas-governed-projects). A profile cannot use your `ATLAS_API_TOKEN`. It can use other variables you export, such as `AWS_SECRET_ACCESS_KEY` or `PGPASSWORD`, and PostgreSQL's client and DuckDB can add a password from `~/.pgpass`, `PGSERVICE` or a stored DuckDB secret. Start the REPL only on projects you trust if you use any of these.
+
+A project without a `profiles.yml` gets the connections in your own `~/.seeknal/profiles.yml`. Its `.env` cannot move them: PostgreSQL settings that lead to another server, such as `PGHOSTADDR` and `PGSERVICE`, are never taken from it, and a saved connection whose address uses a variable from that `.env` is left out, unless its password comes from there too.
+
+This keeps credentials out of the REPL's environment. It does not hide files: a query you type, such as `SELECT content FROM read_text('.env')`, can read any file your account can read, and can send it over the network. Read SQL from a project before you run it here.
 
 The REPL supports SQL plus:
 
@@ -284,8 +294,8 @@ Build the unsigned local bundle only when the destination does not already exist
 Use a separate candidate path to preserve an existing development bundle:
 
 ```sh
-python3 build_app.py --output 'dist/candidates/Seeknal Studio-v1.0.0.app'
-open 'dist/candidates/Seeknal Studio-v1.0.0.app'
+python3 build_app.py --output 'dist/candidates/Seeknal Studio-v1.0.1.app'
+open 'dist/candidates/Seeknal Studio-v1.0.1.app'
 ```
 
 The v1 builder checks uv, a standalone CPython 3.11.11 build and the arm64

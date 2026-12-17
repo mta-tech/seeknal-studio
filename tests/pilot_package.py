@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from agent_readiness import agent_ready  # noqa: E402
 from local_access import TOKEN_HEADER, link_secret, read_access_link  # noqa: E402
 
 PROJECT = ROOT / "pilot" / "workspace"
@@ -51,7 +52,7 @@ def main() -> None:
     resource = BUNDLE / "Contents" / "Resources" / "studio"
     copied_sources = (
         "server.py", "engine_bridge.py", "project_service.py", "environment_service.py", "repl_service.py",
-        "repl_worker.py", "agent_runtime.py", "agent_worker.py", "launch.py", "local_access.py",
+        "repl_worker.py", "seeknal_job.py", "sql_guard.py", "agent_runtime.py", "agent_worker.py", "launch.py", "local_access.py",
         "index.html", "styles.css", "app.js",
     )
     manifest = {}
@@ -78,7 +79,7 @@ def main() -> None:
             assert process.poll() is None, "packaged launcher exited during readiness"
             try:
                 status = api("/api/agent/status")
-                if status.get("ready"):
+                if agent_ready(status):
                     break
             except (URLError, OSError):
                 pass

@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from trusted_server import trust_own_project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,7 @@ def load_server() -> Any:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    trust_own_project(module)
     return module
 
 
@@ -293,6 +295,15 @@ class EditorPrepareTests(unittest.TestCase):
             self.assertTrue(unchanged["unchanged"])
             self.assertEqual(snapshot["path"], unchanged["snapshot"]["path"])
             self.assertEqual(saved_mtime, draft.stat().st_mtime_ns)
+
+            # The text was written, but the answer was lost: the page still has the old base.
+            status, again = self.request("/api/editor/prepare", {
+                "path": draft.relative_to(self.project).as_posix(),
+                "content": edited,
+                "original_content": original,
+            })
+            self.assertEqual((200, snapshot["content_hash"]), (status, again["snapshot"]["content_hash"]))
+            self.assertEqual(saved_mtime, draft.stat().st_mtime_ns)
         finally:
             draft.unlink(missing_ok=True)
 
@@ -450,6 +461,10 @@ class EditorPrepareTests(unittest.TestCase):
         self.assertEqual({
             "unchanged": True, "mode": "active", "source_path": relative,
         }, prepared)
+        status, prepared = self.request("/api/editor/prepare", {
+            "path": relative, "content": content, "original_content": "the text before a save whose answer was lost",
+        })
+        self.assertEqual((200, True), (status, prepared["unchanged"]))
         self.assertEqual(before, {path.name for path in drafts.glob("*")})
 
         status, fetched = self.request(f"/api/file?path={relative}")

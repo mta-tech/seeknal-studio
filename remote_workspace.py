@@ -41,7 +41,7 @@ RUNTIME_SETUP_SECONDS = 900
 # the UI the user actually sees.
 SERVER_FILES = (
     "server.py", "engine_bridge.py", "agent_runtime.py", "agent_worker.py",
-    "project_service.py", "environment_service.py", "repl_service.py", "repl_worker.py",
+    "project_service.py", "environment_service.py", "repl_service.py", "repl_worker.py", "seeknal_job.py", "sql_guard.py",
     "runtime_resolver.py", "remote_workspace.py", "remote_host.py", "studio_lint.py", "local_access.py", "project_lock.py", "studio_scope.py",
     "app_paths.py", "index.html", "styles.css", "app.js", "requirements-runtime.lock.txt",
 )

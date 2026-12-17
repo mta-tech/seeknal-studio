@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import studio_scope  # noqa: E402
+from trusted_server import trust_own_project  # noqa: E402
 
 
 def write(path: Path, text: str = "x: 1\n") -> Path:
@@ -130,6 +131,7 @@ class ServerScopeTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         cls.server = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.server)
+        trust_own_project(cls.server)
 
     @classmethod
     def tearDownClass(cls):

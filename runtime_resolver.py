@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 ROOT = Path(__file__).resolve().parent
 RUNTIME_DIR = ROOT / ".runtime"
 DEFAULT_CONFIG = RUNTIME_DIR / "runtime-config.json"
+# The one place that sets the version; requirements-runtime.txt, its lock and
+# the help text in index.html must match it (tests/test_release_version.py).
 SUPPORTED_SEEKNAL_VERSION = "2.14.0"
 LOCK = ROOT / "requirements-runtime.lock.txt"
 BUNDLED_SCHEMA_VERSION = 2

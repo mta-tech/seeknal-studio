@@ -475,12 +475,17 @@ const state = {
   agentProjectAcknowledged: false,
   projects: { current: null, recent: [], can_switch: false },
   workspaces: { current: null, entries: [], managed: false, can_switch: false, loading: true, editingId: null, forgetId: null, formSnapshot: null, openPending: null, confirmTarget: null, savePending: false, forgetPending: null, unloadAuthorized: false },
+  connection: { instance: null, timer: null, check: 0, lost: false, otherProject: false, saving: null },
+  jobGeneration: 0,
+  startingJob: null,
+  loaded: false,
   draftOptions: [],
   handledDraftJobs: new Set(),
   draftJobContexts: new Map(),
   repl: { status: "offline", queryId: null, inspectId: null, queryPending: false, inspectPending: false, reloadPending: false, pollTimer: null, history: [], result: null, stale: false, binding: null, needsReload: false, tablesLoaded: false },
   editorGroups: createEditorGroupState(),
   graphPositions: {},
+  graphSize: { width: 1100, height: 700 },
   environment: { contentHash: null, entries: [], loaded: false, dirty: false },
   editorFlow: createEditorFlowState(),
   editorHistory: null,
@@ -515,8 +520,24 @@ function showError(error, persistent = false) {
   if (!persistent) setTimeout(() => banner.remove(), 5000);
 }
 
+// The project this page shows, sent with every request: Studio refuses a page
+// that is still open for another project (see "The connection to a remote project").
+function projectPlace(project) {
+  return encodeURIComponent(JSON.stringify([project?.remote?.location || "", project?.project_path || ""]));
+}
+
+// Never take over another project: text of this one could then be saved into it.
+async function readProject() {
+  const project = await api("/api/state");
+  if (state.project?.project_path && projectPlace(project) !== projectPlace(state.project)) {
+    throw new Error("Studio has another project open now. Copy the text you want to keep, then reload this page.");
+  }
+  return project;
+}
+
 async function api(path, options = {}) {
   const init = { ...options, headers: { Accept: "application/json", ...(options.headers || {}) } };
+  if (state.project?.project_path) init.headers["X-Seeknal-Studio-Place"] = projectPlace(state.project);
   if (init.body && typeof init.body !== "string") {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(init.body);
@@ -693,13 +714,95 @@ async function pollAgentReadiness(generation, attempt) {
   state.agent.readinessTimer = setTimeout(() => pollAgentReadiness(generation, attempt + 1), 500);
 }
 
+// Studio's backend refuses everything else until the user trusts the project.
+function showTrustQuestion(project) {
+  const dialog = $("#trust-dialog");
+  const remote = project.remote;
+  $("#trust-path").textContent = project.project_path || "";
+  $("#trust-place").textContent = remote ? `On ${remote.host}, with the account ${project.account || "you use there"}` : "On this computer";
+  $("#trust-error").textContent = project.replaced ? "The project folder was moved or replaced while it was open, or a copy tool changed its dates. Close Studio and open the project again." : "";
+  if (!dialog.open) dialog.showModal();
+  $("#trust-other").focus();
+  setStatus("Waiting for your answer");
+  armTrustButton();
+}
+
+// The button works only after the question was in front of the user for a second.
+// A double click that opened this project must not answer it too, nor a click
+// meant for another window that was closed a moment ago.
+let trustButtonTimer;
+function armTrustButton() {
+  clearTimeout(trustButtonTimer);
+  $("#trust-yes").disabled = true;
+  if (!$("#trust-dialog").open || state.project?.replaced || !document.hasFocus()) return;
+  trustButtonTimer = setTimeout(() => { $("#trust-yes").disabled = false; }, 1000);
+}
+
+async function trustProject() {
+  clearTimeout(trustButtonTimer);
+  $("#trust-yes").disabled = true;
+  try {
+    await api("/api/trust", { method: "POST", body: { path: state.project.project_path, trusted: true } });
+  } catch (error) {
+    $("#trust-error").textContent = `Your answer was not saved: ${error.message}`;
+    armTrustButton();
+    return;
+  }
+  state.project.trusted = true;
+  $("#trust-dialog").close();
+  try {
+    setStatus("Opening the project…");
+    // Asked again after a lost connection: go on with the page as it is.
+    if (state.loaded) await resumeAfterReconnect(state.project, state.project.remote?.host);
+    else await startPage();
+  } catch (error) {
+    state.connection.instance = null;  // Makes the watch go on with the page again.
+    showError(error);
+  }
+}
+
+async function stopTrustingProject() {
+  const button = $("#trust-stop");
+  button.disabled = true;
+  try {
+    await api("/api/trust", { method: "POST", body: { path: state.project.project_path, trusted: false } });
+    $("#trust-status").textContent = "Studio will ask again the next time this project is opened. Until you close it, it stays open and running work goes on.";
+  } catch (error) { button.disabled = false; showError(error); }
+}
+
+async function openAnotherProject() {
+  await Promise.all([loadWorkspaces(), loadProjects()]);
+  const list = $("#project-recent-list"); list.replaceChildren();
+  for (const workspace of state.workspaces.entries) {
+    const item = createWorkspaceMenuItem(workspace);
+    item.addEventListener("click", () => { $("#project-switch-note").textContent = `Opening ${workspace.name}…`; });
+    list.append(item);
+  }
+  if (!list.children.length) list.textContent = "No saved workspaces";
+  if (state.projects?.can_switch !== true) $("#project-switch-note").textContent = "This Studio cannot switch projects. Close it and start it with another project.";
+  $("#project-dialog").showModal();
+  $("#project-path-input").focus();
+}
+
+// Only one start at a time: a second one could replace text typed after the first.
+let starting = null;
+function startPage() {
+  starting ||= initialize().finally(() => { starting = null; });
+  return starting;
+}
+
 async function initialize() {
   try {
-    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
-    const [project, graph, jobs, agent] = await Promise.all([
-      api("/api/state"), api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
-    ]);
+    const project = await readProject();
     state.project = project;
+    // From the first answer on: the connection can be lost while the rest loads.
+    state.connection.instance = project.instance || null;
+    if (project.remote) watchConnection();
+    if (project.trusted !== true) { showTrustQuestion(project); return; }
+    // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
+    const [graph, jobs, agent] = await Promise.all([
+      api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
+    ]);
     state.files = Array.isArray(project.files) ? project.files : [];
     if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
     state.graphLoading = false;
@@ -724,14 +827,150 @@ async function initialize() {
     loadWorkspaces();
     refreshReplStatus();
     const initialNode = state.graph.nodes.find(node => nodeName(node) === "customer_ltv") || state.graph.nodes.find(node => node.kind === "transform") || state.graph.nodes[0];
-    if (initialNode) await selectNode(initialNode.id, { guard: false });
+    if (state.selectedFile) { /* Opened by the user while the rest was loading. */ }
+    else if (initialNode) await selectNode(initialNode.id, { guard: false });
     else if (state.files[0]) await openFile(state.files[0].path, { guard: false });
     renderEditorGroups();
+    state.loaded = true;
+    for (const banner of $$(".fatal-banner")) if (banner.textContent.startsWith("Studio could not start")) banner.remove();
     setStatus("Seeknal Studio ready", "success");
     if (state.agent.mode === "owned" && !agentIsReady() && !["failed", "not_configured"].includes(state.agent.state)) startAgentReadinessWatch();
   } catch (error) {
-    showError(new Error(`Studio could not start: ${error.message}`), true);
+    // Without an answer from the service: it may be reconnecting to a remote project.
+    const again = !state.loaded && (!error.status || error.status === 502);
+    showError(new Error(`Studio could not start${again ? " yet and tries again" : ""}: ${error.message}`), !again);
+    if (again) setTimeout(startPage, CONNECTION_POLL_MS);
   }
+}
+
+// The connection to a remote project. When it is lost, the launcher restarts the
+// service under the same address: for the same project, or, if the host does not
+// answer, for the last local one. This page stays open through both, because it
+// holds text that is not saved.
+const CONNECTION_POLL_MS = 4000;
+
+function watchConnection(delay = CONNECTION_POLL_MS) {
+  clearTimeout(state.connection.timer);
+  state.connection.timer = setTimeout(checkConnection, delay);
+}
+
+function showConnection(text, action = "", run = null) {
+  // Screen readers repeat an alert whose text is set again.
+  if ($("#connection-text").textContent !== text) $("#connection-text").textContent = text;
+  const button = $("#connection-action");
+  button.hidden = !action; button.textContent = action; button.title = action; button.onclick = run;
+  $("#connection").hidden = false;
+}
+
+async function checkConnection() {
+  const connection = state.connection, host = state.project.remote.host, check = ++connection.check;
+  // A switch the user asked for reloads the page by itself.
+  if (state.workspaces.openPending) return watchConnection();
+  const within = (path, milliseconds) => {
+    const abort = new AbortController(), limit = setTimeout(() => abort.abort(), milliseconds);
+    return api(path, { signal: abort.signal }).finally(() => clearTimeout(limit));
+  };
+  try {
+    // This answer comes from this computer, so it is either quick or missing.
+    const { instance } = await within("/api/instance", 6000);
+    if (instance === connection.instance) {
+      if (connection.lost) { connection.lost = false; $("#connection").hidden = true; }
+      return watchConnection();
+    }
+    const project = await within("/api/state", 60000);
+    connection.lost = false;
+    if (projectPlace(project) !== projectPlace(state.project)) { showOtherProject(project, host, instance); return; }
+    await resumeAfterReconnect(project, host);
+    if (check === connection.check) connection.instance = instance;
+  } catch {
+    connection.lost = true;
+    showConnection(`The connection to ${host} is lost, and Studio is trying to reconnect. What you typed is still here, but you cannot save or run anything until then. If this takes more than a few minutes, copy your text and start Studio again.`);
+  }
+  watchConnection();
+}
+
+// The work that the lost service was doing: nobody will answer for it any more.
+// Returns the save that was on its way.
+function forgetLostWork() {
+  clearTimeout(state.jobTimer);
+  state.jobGeneration += 1;
+  const saving = state.pendingDraftApply;
+  state.jobs = []; state.activeJob = null;
+  state.editorValidation = null; state.pendingDraftApply = null; state.draftValidationJobId = null;
+  state.draftJobContexts.clear();
+  state.editorFlow = { ...state.editorFlow, busy: false, approval: null, validationMessage: null, phase: state.dirty ? "dirty" : "saved" };
+  renderJobs(); updateEditorActions();
+  return saving;
+}
+
+// Did a save arrive before the connection was lost? Then go on from the saved file.
+async function settleLostSave(saving) {
+  const name = fileName(saving.destination);
+  let file = null;
+  try { file = await api(`/api/file?path=${encodeURIComponent(saving.destination)}`); }
+  catch (error) {
+    if (!error.status || error.status === 502) throw error;  // Lost again: ask after the next reconnect.
+    if (error.status !== 404) return ` Studio could not check whether ${name} was saved.`;
+  }
+  if (file?.content !== saving.bufferAtApply) return ` ${name} was not saved, so save it again.`;
+  if (state.selectedFile === saving.sourcePath) takeOverAppliedFile(saving, file.content_hash);
+  return ` ${name} was saved before the connection was lost.`;
+}
+
+async function resumeAfterReconnect(project, host) {
+  state.project = project;
+  if (project.trusted !== true) {
+    state.connection.saving = forgetLostWork() || state.connection.saving;
+    $("#connection").hidden = true;
+    showTrustQuestion(project);
+    return;
+  }
+  if (!state.loaded) {
+    await startPage();
+    if (!state.loaded) throw new Error("The page did not finish loading");
+  }
+  // A job asked for during the gap waits for the new service and belongs to it.
+  let asked, jobs, agent;
+  do {
+    asked = state.startingJob;
+    await asked;
+    [jobs, agent] = await Promise.all([api("/api/jobs"), api("/api/agent/status")]);
+  } while (asked !== state.startingJob);  // Another one was asked for meanwhile: this list is too old.
+  const known = Array.isArray(jobs.jobs) ? jobs.jobs : [], mine = state.activeJob?.id;
+  if (!known.some(job => job.id === mine)) state.connection.saving = forgetLostWork() || state.connection.saving;
+  clearTimeout(state.jobTimer);
+  state.jobGeneration += 1;
+  state.jobs = known;
+  state.activeJob = known.find(job => job.id === mine) || known.find(job => !isTerminal(job)) || null;
+  if (state.activeJob) scheduleJobPoll(state.activeJob.id, 150);
+  state.agent = { ...state.agent, ...normalizeAgentStatus(agent) };
+  renderJobs(); renderAgentStatus();
+  await refreshWorkspaceState();
+  await Promise.all([refreshReplStatus(), loadWorkspaces()]);
+  const saving = state.connection.saving;
+  let saved = "";
+  if (saving) {
+    saved = await settleLostSave(saving);
+    state.connection.saving = null;
+  }
+  if (state.agent.mode === "owned" && !agentIsReady() && !["failed", "not_configured"].includes(state.agent.state)) startAgentReadinessWatch();
+  showConnection(`Connected to ${host} again. Your text is still here.${saved} The SQL REPL and anything else that was running were stopped, so start them again.`, "OK", () => { $("#connection").hidden = true; });
+  setStatus(`Connected to ${host} again`, "success");
+}
+
+function showOtherProject(project, host, instance) {
+  const name = project.project || "the other project";
+  noticeShownFor(instance);  // The launcher's notice says the same as this one.
+  forgetLostWork();
+  clearTimeout(state.agent.readinessTimer); state.agent.readinessGeneration += 1;
+  state.connection.otherProject = true;
+  // Nothing in a dialog works here any more, and it would cover the only way on.
+  for (const dialog of $$("dialog[open]")) dialog.close();
+  showConnection(`Studio could not reconnect to ${host} and opened ${name} ${project.remote ? `on ${project.remote.host}` : "on this computer"} instead. This page still shows ${state.project.project || "the remote project"}, but it cannot save or run anything. Copy the text you want to keep, then continue.`, `Open ${name}`, () => {
+    state.workspaces.unloadAuthorized = true;
+    window.location.reload();
+  });
+  setStatus(`The connection to ${host} is lost`, "error");
 }
 
 function normalizeGraph(graph) {
@@ -761,7 +1000,7 @@ function graphStatusText(graph, { dirty = false, query = "", matches = 0, visibl
   let status;
   if (String(query).trim()) status = matches ? `${matches} match${matches === 1 ? "" : "es"} · ${visible} in context` : "no matches · reset search";
   else if (dirty) status = "saved graph · buffer modified";
-  else if (graph?.fresh === false) status = "graph stale · validate or run";
+  else if (graph?.fresh === false) status = graph.nodes?.length === 0 && !advisory ? "nothing to run yet" : "graph stale · validate or run";
   else status = advisory || "graph current";
   return advisory && status !== advisory ? `${status} · ${advisory}` : status;
 }
@@ -770,7 +1009,7 @@ function graphEmptyText(graph, query = "") {
   if (String(query).trim()) return `No pipeline nodes match “${String(query).trim()}”. Reset search to restore the graph.`;
   const count = graph?.advisory?.complete === false ? graph.advisory.issues.length : 0;
   if (count) return `The graph is incomplete because ${count} pipeline definition${count === 1 ? " was" : "s were"} skipped.`;
-  return graph?.advisory?.complete === false ? "The graph is incomplete because some pipeline definitions could not be inspected." : "No pipeline nodes found in this project.";
+  return graph?.advisory?.complete === false ? "The graph is incomplete because some pipeline definitions could not be inspected." : "This project has no pipeline nodes yet. A new node starts as a draft. Apply the draft to add it here.";
 }
 
 function matchingGraphNodeIds(query) {
@@ -808,6 +1047,7 @@ function renderProject() {
   $("#pipeline-title").textContent = state.project.project || "Pipeline workspace";
   $("#pipeline-breadcrumb").textContent = `${remote?.location || state.project.project_path || "local"} / pipeline`;
   $("#settings-project").textContent = state.project.project || "—";
+  $(".trust-setting").hidden = state.project.own_demo === true;
   $("#settings-path").textContent = remote?.location || state.project.project_path || "—";
   $("#settings-engine").textContent = (state.project.seeknal_version ? `Seeknal ${state.project.seeknal_version}` : "Unavailable") + (remote ? ` on ${remote.host} (SSH remote)` : "");
 }
@@ -958,6 +1198,17 @@ function saveGraphPositions() {
   catch { setStatus("Graph positions could not be saved in this browser", "error"); }
 }
 
+// A new node joins nodes that were placed before: move it to a free place nearby.
+function freeGraphPosition(wanted, taken, gap) {
+  const free = place => taken.every(other => Math.abs(other.x - place.x) >= gap.x || Math.abs(other.y - place.y) >= gap.y);
+  const steps = [0, 1, -1, 2, -2, 3, -3, 4, -4];
+  for (const column of steps) for (const row of steps) {
+    const place = { x: wanted.x + column * gap.x, y: wanted.y + row * gap.y };
+    if (place.x >= 8 && place.x <= 92 && place.y >= 8 && place.y <= 92 && free(place)) return place;
+  }
+  return wanted;
+}
+
 function fitGraph() {
   const entries = Object.entries(state.graphPositions);
   if (!entries.length) return;
@@ -1008,13 +1259,27 @@ function renderGraph() {
   }
   if (!visibleNodes.length) {
     const empty = document.createElement("div");
-    empty.className = "graph-empty";
-    empty.textContent = graphEmptyText(state.graph, state.graphQuery);
+    empty.className = "graph-empty graph-error";
+    const message = document.createElement("p");
+    message.textContent = graphEmptyText(state.graph, state.graphQuery);
+    empty.append(message);
+    if (!state.graph.nodes.length && state.project) {
+      const create = document.createElement("button");
+      create.type = "button"; create.id = "first-node"; create.textContent = "New pipeline node…";
+      create.addEventListener("click", openNewDraftDialog);
+      empty.append(create);
+    }
     nodesRoot.append(empty);
     $("#graph-edges").replaceChildren();
     return;
   }
   const positions = graphLayout(visibleNodes, visibleEdges);
+  const placed = state.graph.nodes.map(node => state.graphPositions[node.id]).filter(Boolean);
+  const canvas = $("#graph-canvas");
+  // A hidden graph has no size: use the last one, or the usual one of a window.
+  if (canvas.clientWidth && canvas.clientHeight) state.graphSize = { width: canvas.clientWidth, height: canvas.clientHeight };
+  // A little more than the size of a node, in percent of the canvas.
+  const gap = { x: 190 / state.graphSize.width * 100, y: 80 / state.graphSize.height * 100 };
   let positionsChanged = false;
   for (const node of visibleNodes) {
     const button = document.createElement("button");
@@ -1023,8 +1288,12 @@ function renderGraph() {
     button.className = `graph-node kind-${kindClass}`;
     button.dataset.nodeId = node.id;
     button.setAttribute("aria-label", `${displayKind(node.kind)} ${nodeName(node)}`);
-    const position = state.graphPositions[node.id] || positions.get(node.id);
-    if (!state.graphPositions[node.id]) { state.graphPositions[node.id] = position; positionsChanged = true; }
+    let position = state.graphPositions[node.id];
+    if (!position) {
+      position = placed.length ? freeGraphPosition(positions.get(node.id), placed, gap) : positions.get(node.id);
+      if (placed.length) placed.push(position);
+      state.graphPositions[node.id] = position; positionsChanged = true;
+    }
     button.style.left = `${position.x}%`;
     button.style.top = `${position.y}%`;
     button.style.transform = "translate(-50%,-50%)";
@@ -1867,12 +2136,13 @@ function renderGraphUnavailable(root) {
 }
 
 async function refreshWorkspaceState() {
-  const [project, graph] = await Promise.all([api("/api/state"), api("/api/graph")]);
+  const [project, graph] = await Promise.all([readProject(), api("/api/graph").catch(error => ({ graphError: error }))]);
   state.project = project;
   state.files = Array.isArray(project.files) ? project.files : [];
   if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
-  state.graph = normalizeGraph(graph);
-  renderProject(); renderFiles(); renderGraph();
+  state.graphError = graph.graphError ? graph.graphError.message || "Pipeline graph request failed" : null;
+  state.graph = normalizeGraph(state.graphError ? {} : graph);
+  renderProject(); renderFiles(); renderGraph(); renderAgentStatus();
   await loadDrafts();
   updateEditorActions();
   // Project and workspace switches reload the page; this also retries after an older backend.
@@ -1888,6 +2158,12 @@ async function startJob(action, node = null, extra = {}, local = {}) {
     $("#save-button").focus();
     return null;
   }
+  if (state.connection.lost) {
+    setStatus("Wait until Studio is connected again", "error");
+    return null;
+  }
+  let answered;
+  state.startingJob = new Promise(resolve => { answered = resolve; });
   try {
     setStatus(`Starting ${action}…`);
     const payload = await api("/api/jobs", { method: "POST", body: { action, ...(node ? { node } : {}), ...extra } });
@@ -1898,6 +2174,22 @@ async function startJob(action, node = null, extra = {}, local = {}) {
     scheduleJobPoll(job.id, 150);
     return job;
   } catch (error) { showError(error); return null; }
+  finally { answered(); }
+}
+
+// The text in the editor belongs to the file that was just written from it.
+function takeOverAppliedFile(applied, contentHash = null) {
+  const rebased = rebaseEditorAfterApply(applied, $("#code-editor").value);
+  state.selectedFile = rebased.selectedFile;
+  state.originalContent = rebased.originalContent;
+  if (contentHash) state.originalHash = contentHash;
+  state.dirty = rebased.dirty;
+  state.editorFlow = rebased.flow;
+  state.currentDraft = null;
+  state.currentDiff = null;
+  $("#editor-title").textContent = fileName(state.selectedFile);
+  $("#save-status").textContent = state.dirty ? "Unsaved" : "Saved · Active";
+  syncFileSelection(); updateLineNumbers(); updateEditorActions(); renderGraph(); scheduleDiagnostics(0);
 }
 
 function scheduleJobPoll(id, delay = 700) {
@@ -1906,8 +2198,10 @@ function scheduleJobPoll(id, delay = 700) {
 }
 
 async function pollJob(id) {
+  const generation = state.jobGeneration;
   try {
     const payload = await api(`/api/jobs/${encodeURIComponent(id)}`);
+    if (generation !== state.jobGeneration) return;
     const job = payload.job || payload;
     state.activeJob = job;
     state.jobs = [job, ...state.jobs.filter(item => item.id !== job.id)];
@@ -1948,17 +2242,7 @@ async function pollJob(id) {
           setStatus(`Saved validated changes to ${applied.destination}`, "success");
           if (applied.closeAfterSave && state.selectedFile === applied.destination && !state.dirty) closeEditorView("yaml");
         } else if (applied && state.selectedFile === applied.sourcePath) {
-          const editor = $("#code-editor");
-          const rebased = rebaseEditorAfterApply(applied, editor.value);
-          state.selectedFile = rebased.selectedFile;
-          state.originalContent = rebased.originalContent;
-          state.dirty = rebased.dirty;
-          state.editorFlow = rebased.flow;
-          state.currentDraft = null;
-          state.currentDiff = null;
-          $("#editor-title").textContent = fileName(state.selectedFile);
-          $("#save-status").textContent = "Unsaved";
-          syncFileSelection(); updateLineNumbers(); updateEditorActions(); renderGraph(); scheduleDiagnostics(0);
+          takeOverAppliedFile(applied);
           setMainView("yaml", applied.groupId);
           setStatus("Changes applied on disk; newer editor edits were preserved", "success");
         } else if (applied) setStatus(`Changes applied to ${applied.destination}; current editor selection was preserved`, "success");
@@ -1977,9 +2261,13 @@ async function pollJob(id) {
         await refreshGraph();
       }
       if (job.action === "run" && isSuccess(job)) markReplStale("Pipeline outputs changed");
+      updateEditorActions();
     }
   } catch (error) {
+    if (generation !== state.jobGeneration) return;
     showError(error);
+    // Another service answers now; it knows nothing about this job.
+    if (error.status === 404 || error.payload?.error_code === "other_project") { state.connection.saving = forgetLostWork() || state.connection.saving; return; }
     scheduleJobPoll(id, 1500);
   }
 }
@@ -2968,7 +3256,13 @@ async function prepareEditorSnapshot() {
   }
   const prepared = normalizePreparedEditor(payload);
   if (!prepared) {
-    if (payload.unchanged === true && flow.kind === "active") setStatus("No pipeline changes to dry run");
+    if (payload.unchanged === true && flow.kind === "active") {
+      setStatus(state.dirty ? `${fileName(path)} already holds this text` : "No pipeline changes to dry run");
+      state.originalContent = buffer;
+      state.dirty = false;
+      $("#save-status").textContent = "Saved · Active";
+      syncFileSelection();
+    }
     else throw new Error("The backend did not return a prepared editor snapshot");
     return null;
   }
@@ -3122,6 +3416,7 @@ async function openNewDraftDialog() {
   closeMenus();
   if (!state.project) return showError("Load a Seeknal project before creating a draft");
   const dialog = $("#new-draft-dialog");
+  $("#new-draft-form").reset();
   dialog.showModal();
   $("#new-draft-submit").disabled = true;
   $("#new-draft-note").textContent = "Loading node types from this Seeknal runtime…";
@@ -3260,7 +3555,6 @@ function normalizeWorkspaces(payload = {}) {
     can_switch: payload.can_switch === true,
     instance: payload.instance || null,
     notice: payload.notice || null,
-    noticeShown: state.workspaces.noticeShown || null,
     loading: false,
     editingId: state.workspaces.editingId,
     forgetId: state.workspaces.forgetId,
@@ -3385,13 +3679,24 @@ function renderWorkspaces() {
   renderWorkspaceList();
 }
 
+// The service whose notice this window has shown, so that a reload does not repeat it.
+function noticeShownFor(instance) {
+  const key = "seeknal-studio:notice-shown";
+  try {
+    if (instance) sessionStorage.setItem(key, instance);
+    return sessionStorage.getItem(key);
+  } catch { return null; }
+}
+
 async function loadWorkspaces() {
   try {
     state.workspaces = normalizeWorkspaces(await api("/api/workspaces"));
     workspaceStatus(state.workspaces.managed ? "" : "Standalone mode can save and edit entries, but opening another workspace requires a managed Studio launcher.");
-    if (state.workspaces.notice && state.workspaces.noticeShown !== state.workspaces.instance) {
-      state.workspaces.noticeShown = state.workspaces.instance;
-      workspaceStatus(state.workspaces.notice, "error"); setStatus(state.workspaces.notice, "error");
+    if (state.workspaces.notice && noticeShownFor() !== state.workspaces.instance) {
+      noticeShownFor(state.workspaces.instance);
+      workspaceStatus(state.workspaces.notice, "error");
+      // The status line is small and the next message replaces it.
+      if (!state.connection.otherProject) showConnection(state.workspaces.notice, "OK", () => { $("#connection").hidden = true; });
     }
     renderWorkspaces();
     return state.workspaces;
@@ -3648,7 +3953,7 @@ async function switchProject() {
     $("#project-switch-note").textContent = `Switching to ${payload.project?.path || path}…`;
     setStatus(`Launcher accepted ${payload.project?.name || path}; restarting…`, "success");
     setTimeout(() => awaitProjectRestart(payload.project?.path || path), 700);
-  } catch (error) { $("#project-open").disabled = false; showError(error); }
+  } catch (error) { $("#project-open").disabled = false; $("#project-switch-note").textContent = error.message; showError(error); }
 }
 
 async function awaitProjectRestart(expectedPath, attempts = 0, expectedId = null) {
@@ -4227,6 +4532,14 @@ function bindEvents() {
   $("#new-draft-python").addEventListener("change", updateNewDraftForm);
   $("#new-draft-deps").addEventListener("input", updateNewDraftForm);
   $("#new-draft-submit").addEventListener("click", submitCliDraft);
+  $("#trust-yes").addEventListener("click", trustProject);
+  $("#trust-other").addEventListener("click", openAnotherProject);
+  $("#trust-stop").addEventListener("click", stopTrustingProject);
+  for (const name of ["focus", "blur"]) window.addEventListener(name, armTrustButton);
+  $("#project-dialog").addEventListener("close", armTrustButton); // it covers the question
+  // Escape does not answer the question; some browsers close a dialog on the second one.
+  $("#trust-dialog").addEventListener("cancel", event => event.preventDefault());
+  $("#trust-dialog").addEventListener("close", () => { if (state.project?.trusted !== true && !state.connection.otherProject) $("#trust-dialog").showModal(); });
   $("#project-browse").addEventListener("click", browseProject);
   $("#project-open").addEventListener("click", switchProject);
   $("#project-path-input").addEventListener("input", event => { $("#project-open").disabled = state.projects.can_switch !== true || !event.target.value.trim().startsWith("/"); });
@@ -4317,6 +4630,10 @@ function bindEvents() {
   });
   $("#agent-form").addEventListener("submit", submitAgentComposer);
   document.addEventListener("keydown", event => {
+    if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a" && event.target.matches?.("input,textarea")) {
+      // The app window has no Edit menu that would do this.
+      event.preventDefault(); event.target.select();
+    }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); runEditorFlowAction(); }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "o") { event.preventDefault(); openProjectDialog(); }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); $("#global-search").focus(); }
@@ -4373,5 +4690,5 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     snapshot: () => ({ project: state.project?.project, files: state.files.length, nodes: state.graph.nodes.length, edges: state.graph.edges.length, selectedNode: state.selectedNode, selectedFile: state.selectedFile, dirty: state.dirty, agentConfigured: state.agent.configured, agentReady: state.agent.ready, agentProjectVerified: state.agent.project_verified, agentModel: state.agent.model, activeJob: state.activeJob, editorGroups: state.editorGroups }),
   };
   bindEvents();
-  initialize();
+  startPage();
 }
