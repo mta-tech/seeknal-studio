@@ -551,6 +551,9 @@ async function api(path, options = {}) {
     error.status = response.status;
     throw error;
   }
+  if (state.project?.runtime_id === "browser" && path.startsWith("/api/jobs")) {
+    for (const job of payload.jobs || [payload.job || payload]) normalizeBrowserRun(job);
+  }
   return payload;
 }
 
@@ -569,7 +572,27 @@ function invalidateEditorApproval(phase = null) {
 function nodeName(node) { return node.name || String(node.id || "").split(".").pop(); }
 function nodePath(node) { return node.path || state.files.find(file => file.name === nodeName(node))?.path || null; }
 function displayKind(kind = "node") { return String(kind).replaceAll("_", " "); }
-function isTerminal(job) { return ["succeeded", "success", "failed", "cancelled", "canceled", "timeout"].includes(job?.status); }
+// The browser adapter reports skipped steps and unchecked audits as exit 1.
+function normalizeBrowserRun(job) {
+  if (job.action !== "run" || job.status !== "failed" || job.exit_code !== 1) return;
+  const logs = job.logs || "";
+  const summary = logs.match(/Execution Summary\n=+\n +Total nodes: +(\d+)\n +Executed: +(\d+)\n(?: +Skipped: +(\d+)\n)? +Duration:/);
+  if (!summary || Number(summary[2]) + Number(summary[3] || 0) !== Number(summary[1])) return;
+  const errors = logs.split("\n").filter(line => line.startsWith("[ERR]"));
+  if (!errors.length || !errors.every(line =>
+    /^\[ERR\] \d+ of \d+ steps need the desktop version, so this run is not complete\.$/.test(line)
+    || /^\[ERR\] Not everything was done for: .+\. See "Attention" above\.$/.test(line)
+  )) return;
+  job.status = "partial";
+  job.exit_code = null;
+  job.logs = logs.replace(/^\[ERR\]/gm, "[NOTE]");
+}
+
+function jobLabel(job) {
+  return job.status === "partial" ? "partial (desktop needed)" : job.status;
+}
+
+function isTerminal(job) { return ["succeeded", "success", "failed", "cancelled", "canceled", "timeout", "partial"].includes(job?.status); }
 function isSuccess(job) { return ["succeeded", "success"].includes(job?.status) && (job?.exit_code == null || job.exit_code === 0); }
 function normalizeAgentStatus(status = {}) {
   const identity = status.identity || status.project_identity || {};
@@ -795,13 +818,17 @@ async function initialize() {
   try {
     const project = await readProject();
     state.project = project;
+    if (project.runtime_id === "browser") showBrowserLimits();
     // From the first answer on: the connection can be lost while the rest loads.
     state.connection.instance = project.instance || null;
     if (project.remote) watchConnection();
     if (project.trusted !== true) { showTrustQuestion(project); return; }
     // A failed graph must not block the editor, logs or agent: show it in the graph with Retry.
     const [graph, jobs, agent] = await Promise.all([
-      api("/api/graph").catch(error => ({ graphError: error })), api("/api/jobs").catch(() => ({ jobs: [] })), api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
+      api("/api/graph").catch(error => ({ graphError: error })),
+      api("/api/jobs").catch(() => ({ jobs: [] })),
+      project.runtime_id === "browser" ? { configured: false, state: "not_configured" }
+        : api("/api/agent/status").catch(error => ({ configured: false, healthy: false, error: error.message })),
     ]);
     state.files = Array.isArray(project.files) ? project.files : [];
     if (project.studio_config?.error) setStatus(`seeknal_studio.yml ignored: ${project.studio_config.error}`, "error");
@@ -1035,6 +1062,49 @@ function renderGraphStatus({ query = state.graphQuery, matches = null, visible =
   status.title = incomplete ? state.graph.advisory.issues.slice(0, 10).map(issue => [issue.path, issue.reason].filter(Boolean).join(": ")).join("\n") : "";
 }
 
+function desktopLink() {
+  const link = document.createElement("a");
+  link.href = "https://github.com/mta-tech/seeknal-studio/releases/latest";
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Get the desktop version";
+  link.style.color = "var(--mint)";
+  return link;
+}
+
+function showBrowserLimits() {
+  for (const selector of ["#agent-form", ".local-tools", "#agent-badge", "#agent-session-label",
+    ".agent-intro h3", ".agent-config-grid", "#agent-provider-help", "#agent-configure",
+    "#agent-config-status", "#environment-form", "#environment-status", "#environment-refresh"]) {
+    $(selector).hidden = true;
+  }
+  for (const control of $$("#agent-form :is(input, textarea, select, button), .agent-setup :is(input, select, button)")) control.disabled = true;
+  for (const selector of ["#agent-intro-copy", ".agent-setup p"]) {
+    $(selector).replaceChildren("The AI agent is available only on desktop. ", desktopLink());
+  }
+  $("#settings-agent").textContent = "Desktop only";
+  $("#settings-agent-identity").textContent = "—";
+  $("#settings-agent-authority").textContent = "Not available in the browser";
+  $("#environment-path").replaceChildren("Environment variables are available only on desktop. ", desktopLink());
+}
+
+function renderBrowserSkips() {
+  const { nodes, edges } = state.graph;
+  const skipped = new Set(nodes.filter(node => /\.py$/i.test(node.path) || !["source", "transform"].includes(node.kind)).map(node => node.id));
+  // Set iteration also visits newly skipped dependents.
+  for (const id of skipped) {
+    for (const edge of edges) if (edge.source === id) skipped.add(edge.target);
+  }
+  let notice = $("#browser-skips");
+  if (!notice) {
+    notice = document.createElement("p");
+    notice.id = "browser-skips";
+    $(".stage-header .metric-row").after(notice);
+  }
+  notice.hidden = !skipped.size;
+  notice.replaceChildren("Run skips " + [...skipped].join(", ") + " in the browser. ", desktopLink());
+}
+
 function renderProject() {
   $("#project-name").textContent = state.project.project || "Seeknal project";
   $("#tree-root").textContent = state.project.project || "seeknal";
@@ -1232,6 +1302,7 @@ function resetGraphLayout() {
 }
 
 function renderGraph() {
+  if (state.project?.runtime_id === "browser") renderBrowserSkips();
   renderAgentComposer();
   const nodesRoot = $("#graph-nodes");
   nodesRoot.replaceChildren();
@@ -2208,7 +2279,8 @@ async function pollJob(id) {
     renderJobs();
     if (!isTerminal(job)) scheduleJobPoll(id);
     else {
-      setStatus(isSuccess(job) ? `${job.action || "Job"} completed` : `${job.action || "Job"} ${job.status}`, isSuccess(job) ? "success" : "error");
+      if (job.status === "partial") setStatus("Run partial (desktop needed)");
+      else setStatus(isSuccess(job) ? `${job.action || "Job"} completed` : `${job.action || "Job"} ${job.status}`, isSuccess(job) ? "success" : "error");
       if (job.action === "draft" && !state.handledDraftJobs.has(job.id)) {
         state.handledDraftJobs.add(job.id);
         if (isSuccess(job) && job.draft_path) await openGeneratedDraft(job);
@@ -2260,7 +2332,7 @@ async function pollJob(id) {
         }
         await refreshGraph();
       }
-      if (job.action === "run" && isSuccess(job)) markReplStale("Pipeline outputs changed");
+      if (job.action === "run" && (isSuccess(job) || job.status === "partial")) markReplStale("Pipeline outputs changed");
       updateEditorActions();
     }
   } catch (error) {
@@ -2276,7 +2348,7 @@ function renderJobs() {
   const authoritativeJob = state.activeJob;
   const job = state.jobs.find(item => item.id === state.selectedLogJobId) || authoritativeJob || state.jobs[0];
   $("#job-count").textContent = state.jobs.length;
-  $("#problem-count").textContent = state.jobs.filter(item => isTerminal(item) && !isSuccess(item)).length;
+  $("#problem-count").textContent = state.jobs.filter(item => isTerminal(item) && !isSuccess(item) && item.status !== "partial").length;
   const running = authoritativeJob && !isTerminal(authoritativeJob);
   const displayRunning = job && !isTerminal(job);
   $("#run-button").disabled = Boolean(running);
@@ -2285,8 +2357,8 @@ function renderJobs() {
   $("#cancel-button").title = running ? `Cancel active job ${authoritativeJob.id}` : "No active job";
   $("#cancel-button").setAttribute("aria-label", running ? `Cancel active job ${authoritativeJob.id}` : "Cancel active job");
   const indicator = $("#run-indicator");
-  indicator.className = `run-indicator ${!job ? "idle" : displayRunning ? "running" : isSuccess(job) ? "success" : "failed"}`;
-  $("#run-title").textContent = !job ? "No run started" : displayRunning ? `${capitalize(job.action || "job")} running` : `${capitalize(job.action || "job")} ${isSuccess(job) ? "succeeded" : job.status}`;
+  indicator.className = `run-indicator ${!job ? "idle" : displayRunning ? "running" : job.status === "partial" ? "partial" : isSuccess(job) ? "success" : "failed"}`;
+  $("#run-title").textContent = !job ? "No run started" : displayRunning ? `${capitalize(job.action || "job")} running` : `${capitalize(job.action || "job")} ${isSuccess(job) ? "succeeded" : jobLabel(job)}`;
   const details = [];
   if (job?.exit_code != null) details.push(`exit ${job.exit_code}`);
   if (job?.duration_ms != null) details.push(`${(job.duration_ms / 1000).toFixed(2)} s`);
@@ -2310,10 +2382,10 @@ function renderLogJobList(selectedId) {
   for (const job of state.jobs) {
     const button = document.createElement("button"); button.type = "button";
     button.className = job.id === selectedId ? "active" : "";
-    const status = document.createElement("i"); status.className = isSuccess(job) ? "success" : isTerminal(job) ? "failed" : "running";
+    const status = document.createElement("i"); status.className = job.status === "partial" ? "partial" : isSuccess(job) ? "success" : isTerminal(job) ? "failed" : "running";
     const copy = document.createElement("span");
     const title = document.createElement("strong"); title.textContent = capitalize(job.action || "job");
-    const meta = document.createElement("small"); meta.textContent = [job.status, job.id].filter(Boolean).join(" · ");
+    const meta = document.createElement("small"); meta.textContent = [jobLabel(job), job.id].filter(Boolean).join(" · ");
     copy.append(title, meta); button.append(status, copy);
     button.addEventListener("click", () => selectLogJob(job.id));
     root.append(button);
@@ -2383,6 +2455,7 @@ function submitAgentComposer(event) {
 }
 
 function renderAgentComposer() {
+  if (state.project?.runtime_id === "browser") return;
   const external = state.agent.mode === "external";
   const mode = external ? "ask" : $("#agent-mode").value;
   const editing = mode === "edit";
@@ -2422,6 +2495,7 @@ function openEditorCodeAssist() {
 }
 
 function renderAgentStatus() {
+  if (state.project?.runtime_id === "browser") return;
   const configured = Boolean(state.agent.configured);
   const identityMatches = Boolean(
     state.agent.project_verified
@@ -4181,6 +4255,7 @@ function appendEnvironmentRow(entry) {
 }
 
 async function loadEnvironment() {
+  if (state.project?.runtime_id === "browser") return;
   $("#environment-status").textContent = "Loading…";
   try { renderEnvironment(await api("/api/environment")); }
   catch (error) { $("#environment-status").textContent = "Unavailable"; showError(error); }
