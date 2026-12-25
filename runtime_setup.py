@@ -22,6 +22,9 @@ from runtime_resolver import (
 
 VENV = RUNTIME_DIR / "venv"
 LOCK = ROOT / "requirements-runtime.lock.txt"
+# requirements-runtime.lock.txt is compiled for Python 3.11.5 and newer.
+MIN_PYTHON = (3, 11, 5)
+PYTHON_REQUEST = ">=3.11.5,<3.12"
 # Studio's children run with PYTHONDONTWRITEBYTECODE=1, so bytecode must be
 # written at install time; otherwise every graph request cold-compiles Seeknal.
 # A few vendored files never compile (templates, other Python versions).
@@ -51,6 +54,22 @@ def _uv() -> Path:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     raise RuntimeError("uv is required to build the managed Seeknal runtime")
+
+
+def _python_version(python: Path) -> tuple[int, int, int]:
+    try:
+        completed = subprocess.run(
+            [str(python), "-I", "-c", "import sys; print(*sys.version_info[:3])"],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        major, minor, micro = (int(part) for part in completed.stdout.split())
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise RuntimeError(f"cannot read the Python version of {python}: {error}") from error
+    return major, minor, micro
+
+
+def _supported(version: tuple[int, int, int]) -> bool:
+    return MIN_PYTHON <= version < (3, 12)
 
 
 def _run(command: list[str], *, env: dict[str, str]) -> None:
@@ -84,7 +103,7 @@ def _report(runtime) -> dict[str, object]:
     if not payload["bytecode_compiled"]:
         payload["warning"] = (
             "installed modules lack bytecode, so the first graph request can time out; "
-            "rerun python3 runtime_setup.py --python \"$(uv python find 3.11)\""
+            f"rerun python3 runtime_setup.py --python \"$(uv python find '{PYTHON_REQUEST}')\""
         )
     return payload
 
@@ -92,6 +111,13 @@ def _report(runtime) -> dict[str, object]:
 def ensure_runtime(source_python: Path) -> dict[str, object]:
     if not source_python.is_absolute() or not source_python.is_file():
         raise RuntimeError(f"source Python must be an existing absolute path: {source_python}")
+    version = _python_version(source_python)
+    if not _supported(version):
+        raise RuntimeError(
+            "the managed runtime needs Python 3.11.5 or newer 3.11, not "
+            f"{'.'.join(map(str, version))}: run uv python install '{PYTHON_REQUEST}', then "
+            f"python3 runtime_setup.py --python \"$(uv python find '{PYTHON_REQUEST}')\""
+        )
     uv = _uv()
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     env = {
@@ -99,6 +125,9 @@ def ensure_runtime(source_python: Path) -> dict[str, object]:
         "UV_CACHE_DIR": str(RUNTIME_DIR / "uv-cache"),
     }
     managed_python = VENV / "bin" / "python"
+    # A runtime made before the 3.11.5 floor cannot sync the current lock.
+    if managed_python.is_file() and not _supported(_python_version(managed_python)):
+        shutil.rmtree(VENV)
     if not managed_python.is_file():
         _run(
             [str(uv), "venv", "--python", str(source_python), str(VENV)],

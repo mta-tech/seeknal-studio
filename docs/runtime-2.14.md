@@ -4,17 +4,17 @@ Seeknal Studio uses a Studio-owned, isolated runtime for the published Seeknal 2
 
 ## Create or resynchronize the runtime
 
-Install `uv`, make a Python 3.11 or newer interpreter available, then run from the Studio root:
+Install `uv`, make Python 3.11.5 or a newer 3.11 available, then run from the Studio root:
 
 ```sh
-PYTHON_311="$(uv python find 3.11)"
+PYTHON_311="$(uv python find '>=3.11.5,<3.12')"
 python3 runtime_setup.py --python "$PYTHON_311"
 python3 runtime_setup.py --check
 ```
 
-The bootstrap script itself supports the macOS Python 3.9 interpreter. The interpreter passed with `--python` must satisfy Seeknal's Python 3.11 requirement. Do not invoke `.runtime/runtime_setup.py`; the script lives at the Studio root.
+The bootstrap script itself supports the macOS Python 3.9 interpreter. The interpreter passed with `--python` must be Python 3.11.5 or a newer 3.11, which the runtime lock needs; `runtime_setup.py` refuses other versions and rebuilds a runtime made with an older Python. Do not invoke `.runtime/runtime_setup.py`; the script lives at the Studio root.
 
-`runtime_setup.py` creates `.runtime/venv`, synchronizes `requirements-runtime.lock.txt` with required hashes, compiles the installed modules to bytecode (`uv pip sync --compile-bytecode`), and writes `.runtime/runtime-config.json`. The current lock resolves 154 distributions: the 152 recorded below plus `anthropic` and its dependency `docstring-parser`, added so the agent can use the Anthropic provider. The `--check` command is read-only and prints the selected interpreter, CLI, module origin, version, distribution version, provenance, and whether the installed modules have bytecode (`bytecode_compiled`, `modules_without_bytecode`); it exits 1 with a warning when they do not.
+`runtime_setup.py` creates `.runtime/venv`, synchronizes `requirements-runtime.lock.txt` with required hashes, compiles the installed modules to bytecode (`uv pip sync --compile-bytecode`), and writes `.runtime/runtime-config.json`. The current lock resolves 153 distributions: the 152 recorded below plus `anthropic` and its dependency `docstring-parser`, added so the agent can use the Anthropic provider, and without `async-timeout`, which Python 3.11.5 and newer do not need. The lock is compiled for Python 3.11.5 and newer. The `--check` command is read-only and prints the selected interpreter, CLI, module origin, version, distribution version, provenance, and whether the installed modules have bytecode (`bytecode_compiled`, `modules_without_bytecode`); it exits 1 with a warning when they do not.
 
 Bytecode matters because Studio runs its children with `PYTHONDONTWRITEBYTECODE=1`. Without precompiled modules every graph request cold-compiles Seeknal (about 50 s measured on a fresh clone, against about 6 s once bytecode exists) and can exceed the graph timeout. A runtime created before this change reports `bytecode_compiled: false`; rerun `python3 runtime_setup.py --python "$PYTHON_311"` to compile it in place. Remote SSH hosts compile their runtime the same way when it is first built.
 
@@ -43,7 +43,7 @@ The runtime receipt records:
 | Seeknal distribution and CLI | `2.14.0` |
 | Wheel | `seeknal-2.14.0-py3-none-any.whl` |
 | Wheel SHA-256 | `a39b786ea8b310b13386030d72a3f0993e9047caa06a44eb3091a530ed870e1c` |
-| Managed Python | `.runtime/venv/bin/python` (Python 3.11.4 in the recorded runtime) |
+| Managed Python | `.runtime/venv/bin/python` (Python 3.11.4 in the recorded runtime, before the lock needed 3.11.5) |
 | Dependency set | 152 hash-locked distributions |
 | Pydantic AI | `pydantic-ai-slim==1.107.9` |
 | Pydantic Deep | `pydantic-deep==0.3.31` |

@@ -35,12 +35,59 @@ class RuntimeSetupBytecodeTests(unittest.TestCase):
                     mock.patch.object(runtime_setup, "_uv", return_value=Path("/usr/bin/uv")), \
                     mock.patch.object(runtime_setup, "_run", side_effect=lambda command, env: commands.append(command)), \
                     mock.patch.object(runtime_setup, "resolve_runtime", return_value=fake_runtime(root)), \
-                    mock.patch.object(runtime_setup, "bytecode_status", return_value={"bytecode_compiled": True}):
+                    mock.patch.object(runtime_setup, "bytecode_status", return_value={"bytecode_compiled": True}), \
+                    mock.patch.object(runtime_setup, "_python_version", return_value=(3, 11, 11)):
                 report = runtime_setup.ensure_runtime(Path(sys.executable))
         sync = next(command for command in commands if command[1:3] == ["pip", "sync"])
         self.assertIn("--compile-bytecode", sync)
         self.assertIn("--require-hashes", sync)
         self.assertTrue(report["bytecode_compiled"])
+
+    def test_refuses_a_python_older_than_the_lock_supports(self):
+        commands = []
+        with mock.patch.object(runtime_setup, "_python_version", return_value=(3, 11, 4)), \
+                mock.patch.object(runtime_setup, "_uv", return_value=Path("/usr/bin/uv")), \
+                mock.patch.object(runtime_setup, "_run", side_effect=lambda command, env: commands.append(command)):
+            with self.assertRaisesRegex(RuntimeError, r"3\.11\.5 or newer.*3\.11\.4"):
+                runtime_setup.ensure_runtime(Path(sys.executable))
+        self.assertEqual([], commands)
+
+    def test_refuses_python_3_12(self):
+        with mock.patch.object(runtime_setup, "_python_version", return_value=(3, 12, 0)):
+            with self.assertRaisesRegex(RuntimeError, r"3\.11\.5 or newer.*3\.12\.0"):
+                runtime_setup.ensure_runtime(Path(sys.executable))
+
+    def test_rebuilds_a_runtime_made_with_an_older_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / "venv"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").write_text("")
+            source = Path(sys.executable)
+            commands = []
+            versions = {source: (3, 11, 11), venv / "bin" / "python": (3, 11, 4)}
+            with mock.patch.object(runtime_setup, "RUNTIME_DIR", root), \
+                    mock.patch.object(runtime_setup, "VENV", venv), \
+                    mock.patch.object(runtime_setup, "DEFAULT_CONFIG", root / "runtime-config.json"), \
+                    mock.patch.object(runtime_setup, "_uv", return_value=Path("/usr/bin/uv")), \
+                    mock.patch.object(runtime_setup, "_run", side_effect=lambda command, env: commands.append(command)), \
+                    mock.patch.object(runtime_setup, "resolve_runtime", return_value=fake_runtime(root)), \
+                    mock.patch.object(runtime_setup, "bytecode_status", return_value={"bytecode_compiled": True}), \
+                    mock.patch.object(runtime_setup, "_python_version", side_effect=lambda python: versions[python]):
+                runtime_setup.ensure_runtime(source)
+            self.assertEqual([str(Path("/usr/bin/uv")), "venv", "--python", str(source), str(venv)], commands[0])
+            self.assertFalse((venv / "bin" / "python").exists())
+
+    def test_unreadable_python_version_is_a_clear_error(self):
+        with mock.patch.object(runtime_setup.subprocess, "run", side_effect=OSError("exec format error")):
+            with self.assertRaisesRegex(RuntimeError, "cannot read the Python version"):
+                runtime_setup._python_version(Path("/not/python"))
+
+    def test_python_version_reads_the_interpreter(self):
+        self.assertEqual(tuple(sys.version_info[:3]), runtime_setup._python_version(Path(sys.executable)))
+
+    def test_remote_hosts_ask_for_a_supported_python(self):
+        self.assertIn('PYTHON_VERSION = ">=3.11.5,<3.12"', (ROOT / "remote_host.py").read_text())
 
     def test_remote_hosts_compile_bytecode_too(self):
         self.assertIn('"--compile-bytecode"', (ROOT / "remote_host.py").read_text())
