@@ -7,10 +7,10 @@ This guide runs Seeknal Studio from a source checkout and uses it in your web br
 - macOS or Linux. Windows is not supported.
 - `git`.
 - [`uv`](https://docs.astral.sh/uv/) on your `PATH` (or in `~/.local/bin`).
-- Python 3.11 for the managed runtime. Install it with uv if you do not have it:
+- Python 3.11.5 or a newer 3.11 for the managed runtime. Install it with uv if you do not have it:
 
   ```sh
-  uv python install 3.11
+  uv python install '>=3.11.5,<3.12'
   ```
 
 - Any `python3` (3.9 or newer) to run the setup and launch scripts.
@@ -23,10 +23,10 @@ Browser mode does not need the Webframe binary that the desktop window uses.
 ```sh
 git clone https://github.com/mta-tech/seeknal-studio.git
 cd seeknal-studio
-python3 runtime_setup.py --python "$(uv python find 3.11)"
+python3 runtime_setup.py --python "$(uv python find '>=3.11.5,<3.12')"
 ```
 
-`runtime_setup.py` creates `.runtime/venv`, installs the 154 hash-locked distributions including Seeknal 2.14.0, and compiles them to bytecode. The first run takes about 4 to 6 minutes, most of it downloading packages; later runs reuse the cache.
+`runtime_setup.py` creates `.runtime/venv`, installs the 153 hash-locked distributions including Seeknal 2.14.0, and compiles them to bytecode. The first run takes about 4 to 6 minutes, most of it downloading packages; later runs reuse the cache.
 
 Check the result at any time:
 
@@ -169,7 +169,7 @@ To run a project on another machine, open **Configuration → Workspaces → Add
 | Symptom | What to do |
 | --- | --- |
 | The first graph load is slow | Expected right after setup: 20–45 s while caches warm, then a few seconds. |
-| The graph shows "Seeknal bridge timed out during graph" | The runtime lacks bytecode. Run `python3 runtime_setup.py --python "$(uv python find 3.11)"`, check `--check` reports `"bytecode_compiled": true`, then select **Retry** in the graph. |
+| The graph shows "Seeknal bridge timed out during graph" | The runtime lacks bytecode. Run `python3 runtime_setup.py --python "$(uv python find '>=3.11.5,<3.12')"`, check `--check` reports `"bytecode_compiled": true`, then select **Retry** in the graph. |
 | The browser shows `403 Open Seeknal Studio from the app` | The tab has no Studio session. Open the link from the printed **Access link file** (it changes on every launch), in the same browser. Allow cookies for `127.0.0.1`. |
 | `cannot listen on 127.0.0.1:<port>` | Another process uses that port. Omit `--port`, or choose another one. |
 | `Seeknal SDK 2.14.0 runtime is unavailable` | Run the install command again; `--check` shows what is missing. |

@@ -7,9 +7,9 @@ The included projects use synthetic local CSV data. Studio does not connect to p
 **New here? Read [Getting started](docs/getting-started.md)** and the [1.0.1 release notes](docs/releases/v1.0.1.md). Quickstart on macOS or Linux with `git` and `uv`:
 
 ```sh
-uv python install 3.11
+uv python install '>=3.11.5,<3.12'
 git clone https://github.com/mta-tech/seeknal-studio.git && cd seeknal-studio
-python3 runtime_setup.py --python "$(uv python find 3.11)"   # about 4–6 minutes the first time
+python3 runtime_setup.py --python "$(uv python find '>=3.11.5,<3.12')"   # about 4–6 minutes the first time
 python3 launch.py --browser                                  # opens the demo in your browser
 # then choose an AI provider in Configuration → Owned local agent
 ```
@@ -51,18 +51,18 @@ Running Studio from this checkout currently expects:
 
 - the Studio-managed Seeknal 2.14.0 runtime at `.runtime/venv`;
 - for the desktop window only, the source-built Webframe binary at `../webframe-evaluation/bin/webframe` (or `SEEKNAL_WEBFRAME`). Browser mode (`--browser`) does not need it;
-- `uv` plus a Python 3.11 or newer interpreter to create the managed runtime; and
+- `uv` plus Python 3.11.5 or a newer 3.11 to create the managed runtime; and
 - for the AI agent, your own provider key in an owner-only file, or a local Ollama server. Studio has no built-in provider.
 
 Create or resynchronize the runtime from the hash-locked dependency set, then verify its identity:
 
 ```sh
-PYTHON_311="$(uv python find 3.11)"
+PYTHON_311="$(uv python find '>=3.11.5,<3.12')"
 python3 runtime_setup.py --python "$PYTHON_311"
 python3 runtime_setup.py --check
 ```
 
-`runtime_setup.py` can start under the macOS Python 3.9 bootstrap interpreter, but the selected SDK interpreter must satisfy Seeknal's Python 3.11 requirement. The default resolver uses `.runtime/runtime-config.json`, requires the published Seeknal distribution to be exactly 2.14.0, and fails closed if the runtime is missing, malformed, or resolves outside the managed environment. It never silently falls back to the adjacent editable Signal checkout.
+`runtime_setup.py` can start under the macOS Python 3.9 bootstrap interpreter, but the selected SDK interpreter must be Python 3.11.5 or a newer 3.11, which the runtime lock needs. The default resolver uses `.runtime/runtime-config.json`, requires the published Seeknal distribution to be exactly 2.14.0, and fails closed if the runtime is missing, malformed, or resolves outside the managed environment. It never silently falls back to the adjacent editable Signal checkout.
 
 The legacy `SEEKNAL_SIGNAL` setting is now an explicit override, not the default. `SEEKNAL_RUNTIME_PYTHON`, `SEEKNAL_SIGNAL`, or `SEEKNAL_STUDIO_RUNTIME_CONFIG` may select another runtime only when that interpreter independently proves Seeknal 2.14.0. These overrides apply only when running from the checkout; the packaged app uses its bundled runtime. Studio's jobs, lint worker, editor bridge and REPL inherit only an allowlist of `PYTHON*` variables (such as `PYTHONUNBUFFERED`), so a `PYTHONPATH` or `PYTHONWARNINGS` set in your shell does not reach them. See [docs/runtime-2.14.md](docs/runtime-2.14.md) for setup, provenance, override, test, and local app-bundle boundaries.
 
@@ -141,7 +141,7 @@ Studio ships without an AI provider. Until you choose one in **Configuration →
 
 The model and base URL are editable. A base URL must use `https` unless its host is this machine (`localhost`, `127.0.0.1`, `::1`), and may not contain credentials or a query. The key file must be a regular file, not a symlink, readable only by you (`chmod 600`), at most 4 KB, and hold the key alone on one line without spaces (so, for example, an SSH private key is refused). Only the backend reads it: the key value never enters browser state, status responses, logs, evidence files, or the app bundle. Settings are saved without the key in `~/Library/Application Support/Seeknal Studio/agent.json` (mode 0600; Studio uses the same path on Linux). A configuration saved by an earlier Studio version (an OpenAI-compatible endpoint with its own base URL) keeps working and appears as **Custom OpenAI-compatible**.
 
-The managed runtime includes the OpenAI, Anthropic and Google clients (OpenAI also serves Ollama and custom endpoints). A runtime created before the `anthropic` package was added to the lock needs `python3 runtime_setup.py --python "$(uv python find 3.11)"` once; until then the **Anthropic** preset fails verification with a message saying so.
+The managed runtime includes the OpenAI, Anthropic and Google clients (OpenAI also serves Ollama and custom endpoints). A runtime created before the `anthropic` package was added to the lock needs `python3 runtime_setup.py --python "$(uv python find '>=3.11.5,<3.12')"` once; until then the **Anthropic** preset fails verification with a message saying so.
 
 Before enabling the prompt box, Studio checks the configured model with a one-tool probe (the model must call `studio_probe`; for OpenAI-compatible endpoints it also checks `/models` when the endpoint has one), authenticates the worker handshake against the configured provider and model, matches the worker to the canonical selected project and its current fingerprint, and confirms a draft-only tool surface for each mode. The agent panel shows the active provider and model.
 
@@ -195,7 +195,7 @@ The fixed synthetic pilot remains isolated only while its verified authority fil
 In the workspace form, set **Location** to **SSH remote host**, enter the host as `user@host` or an `~/.ssh/config` alias (optional port), and the remote project directory (`/…` or `~/…`). Saving checks the host over SSH and stores the canonical remote path. Opening it works like VS Code Remote-SSH: the whole project-bound backend (pipeline jobs, graph, previews, SQL REPL, agent) runs on the host, next to the data.
 
 - Authentication uses your existing SSH keys and agent with `BatchMode=yes`. Studio never prompts for or stores passwords.
-- First open uploads the Studio backend to `~/.cache/seeknal-studio/server/<content-hash>/` and builds the pinned runtime (`requirements-runtime.lock.txt`, Seeknal 2.14.0, Python 3.11 via `uv`) under `~/.cache/seeknal-studio/runtimes/<lock-hash>/`. This took about 30 s on our Linux test host. Later opens take about 2 s. The host needs `python3` and `uv`.
+- First open uploads the Studio backend to `~/.cache/seeknal-studio/server/<content-hash>/` and builds the pinned runtime (`requirements-runtime.lock.txt`, Seeknal 2.14.0, Python 3.11.5 or a newer 3.11 via `uv`) under `~/.cache/seeknal-studio/runtimes/<lock-hash>/`. This took about 30 s on our Linux test host. Later opens take about 2 s. The host needs `python3` and `uv`.
 - The remote backend binds an OS-assigned loopback port on the host and accepts only requests carrying a random per-session token. The token is sent over the SSH channel, never on a command line. On this Mac, the SSH forward ends in a Unix socket inside the launcher's private 0700 directory. A local gateway serves the UI, the saved-workspace list, and switching, so you can always switch back to a local project.
 - The session sends a heartbeat every 10 s. If the host stops hearing it for 45 s, for example after the laptop sleeps or changes networks, it stops the backend and its workers. Only one backend at a time can hold a remote project.
 - Closing the window, quitting, or switching away stops the remote backend. After a lost connection the launcher reconnects at most once per 5 minutes. If opening or reconnecting fails, it reopens the last local project and shows the error.
@@ -302,7 +302,7 @@ The v1 builder checks uv, a standalone CPython 3.11.11 build and the arm64
 Webframe before creating the artifact, packages only the explicit synthetic demo
 sources, and records source hashes in `source-manifest.json`. Existing bundles
 are preserved. The app carries its own runtime: a python-build-standalone
-CPython 3.11 tree with the 154 locked distributions in
+CPython 3.11 tree with the 153 locked distributions in
 `Contents/Resources/runtime/python`, plus `uv` and a `seeknal` shim in
 `Contents/Resources/runtime/tools`. It does not use `.runtime/venv`, and it
 refuses to launch if its bundled runtime fails the identity check. By default

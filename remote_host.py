@@ -32,7 +32,7 @@ LOCK = HERE / "requirements-runtime.lock.txt"
 # Written to .complete once the runtime is synced and compiled. A runtime whose
 # marker predates bytecode compilation (just the version) is synced again.
 COMPLETE_MARKER = f"{SEEKNAL_VERSION}\nbytecode=compiled\n"
-PYTHON_VERSION = "3.11"
+PYTHON_VERSION = ">=3.11.5,<3.12"
 TOKEN_HEADER = "X-Seeknal-Studio-Token"
 
 
